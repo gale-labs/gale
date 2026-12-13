@@ -286,6 +286,17 @@ std::optional<json> JsPlugin::call(std::string_view hook, const json &body,
     JSContext *ctx = p.ctx;
     json meta = context;
     meta["options"] = options;
+    // Per-call values a module cannot compute itself: QuickJS gives a module
+    // scope no entropy and no clock. A provider protocol that needs a fresh
+    // request id reads `context.random_id`; the same call can mint more with
+    // `context.ids`. Values are plain strings, so a hook stays synchronous.
+    meta["random_id"] = hexId(16);
+    if (hook == "encode" || hook == "onRequest" || hook == "onProvider") {
+        json ids = json::array();
+        for (int i = 0; i < 8; ++i) ids.push_back(hexId(16));
+        meta["ids"] = std::move(ids);
+        meta["now"] = nowUnix();
+    }
     const auto input = dumpJson(json{{"body", body}, {"context", std::move(meta)}, {"state", state}});
     if (input.size() > kMaxBody) return fail();
     const std::string key{hook};
@@ -435,7 +446,7 @@ json JsPlugins::describe(PluginLogins *logins) const {
         if (p->enabled && p->provider && p->error.empty() && p->codex_login) out.back()["login"] = "codex";
         if (p->enabled && p->provider && p->error.empty() && p->oauth) {
             out.back()["login"] = "oauth2_pkce";
-            out.back()["login_endpoints"] = {{"authorize", p->oauth->authorize_url}, {"token", p->oauth->token_url},
+            out.back()["login_endpoints"] = {{"authorize", p->oauth->mode == "poll" ? p->oauth->state_url : p->oauth->authorize_url}, {"token", p->oauth->token_url},
                                              {"upstream", p->oauth->base_url}};
         }
         if (logins && out.back().contains("login")) out.back()["login_status"] = logins->status(p->codex_login ? "" : p->id);
@@ -532,6 +543,46 @@ bool isPluginPath(std::string_view path) {
            !path.starts_with("//") && std::ranges::all_of(path, [](unsigned char c) {
                return c > 0x20 && c < 0x7f && c != '#' && c != '\\';
            });
+}
+
+// Header names a plugin may set. Credential-bearing names are excluded: those
+// belong to the operator's provider config, never to a package the user
+// installed to reshape a request. Values stay printable ASCII so a newline can
+// not smuggle a second header past the transport.
+bool isPluginHeader(std::string_view name) {
+    if (name.empty() || name.size() > 64) return false;
+    static constexpr std::string_view kReserved[] = {"host", "content-length", "connection",
+        "transfer-encoding", "authorization", "proxy-authorization", "cookie", "set-cookie",
+        "x-api-key", "api-key", "x-refresh-token"};
+    const auto lower = toLower(name);
+    if (std::ranges::any_of(kReserved, [&](std::string_view r) { return lower == r; })) return false;
+    return std::ranges::all_of(name, [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               c == '-' || c == '_' || c == '.';
+    });
+}
+
+bool isPluginHeaderValue(std::string_view value) {
+    return value.size() <= 1024 && std::ranges::all_of(value, [](unsigned char c) {
+        return c >= 0x20 && c < 0x7f;
+    });
+}
+
+std::expected<std::map<std::string, std::string>, std::string>
+pluginHeaders(const json &encoded) {
+    std::map<std::string, std::string> out;
+    const auto node = encoded.find("headers");
+    if (node == encoded.end()) return out;
+    if (!node->is_object() || node->size() > 32) return std::unexpected("plugin headers must be an object of at most 32 names");
+    for (auto it = node->begin(); it != node->end(); ++it) {
+        const auto &value = it.value();
+        if (!isPluginHeader(it.key()) || !value.is_string() ||
+            !isPluginHeaderValue(value.get_ref<const std::string &>())) {
+            return std::unexpected("plugin header " + it.key() + " is not allowed");
+        }
+        out.emplace(it.key(), value.get<std::string>());
+    }
+    return out;
 }
 
 JsProviderStream::JsProviderStream(std::shared_ptr<const JsPlugin> plugin, json context)
@@ -690,3 +741,12 @@ std::string JsRequest::events(std::string_view chunk, const json &context) {
 std::string JsRequest::flushEvents() { return std::exchange(carry_, {}); }
 
 } // namespace gale::detail
+
+namespace gale {
+std::expected<std::map<std::string, std::string>, std::string>
+pluginRequestHeaders(std::string_view encoded) {
+    const auto doc = nlohmann::json::parse(encoded, nullptr, false);
+    if (!doc.is_object()) return std::unexpected("plugin encode result must be a JSON object");
+    return detail::pluginHeaders(doc);
+}
+} // namespace gale

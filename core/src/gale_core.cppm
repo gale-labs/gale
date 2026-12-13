@@ -1446,6 +1446,11 @@ AdminReply adminGet(std::string_view base_url, std::string_view path,
 
 // Public npm/GitHub installation source (not an arbitrary download URL).
 bool isRemotePluginSource(std::string_view source);
+// Validates the `headers` object a plugin's `encode` hook returned. `encoded` is
+// the hook's JSON result. Credential-bearing and transport-framing names are
+// refused; values must be single-line printable ASCII.
+std::expected<std::map<std::string, std::string>, std::string>
+pluginRequestHeaders(std::string_view encoded);
 inline constexpr std::size_t kMaxPluginArchive = 16 * 1024 * 1024;
 std::expected<std::vector<std::pair<std::string, std::string>>, std::string>
 readPluginZip(std::span<const std::byte> zip);

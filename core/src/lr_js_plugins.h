@@ -21,6 +21,10 @@ inline bool isPluginProtocolName(std::string_view name) {
 inline constexpr std::string_view kJsProtocolPrefix = "plugin:js-";
 inline constexpr std::size_t kMaxPluginUpload = 26 * 1024 * 1024; // JSON escaping can grow source by 6x.
 bool isPluginPath(std::string_view path);
+// Headers an `encode` result may add. Credential-bearing names are refused: the
+// operator owns those, not the package. Empty on a missing `headers` key.
+std::expected<std::map<std::string, std::string>, std::string>
+pluginHeaders(const nlohmann::json &encoded);
 ProviderProbe probePluginProvider(const ProviderConfig &provider, int timeout_sec,
                                   std::string_view models_path);
 // One GET over resolveSourceUrls(url, china_mirror). Only GitHub raw, jsDelivr

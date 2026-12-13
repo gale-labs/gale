@@ -6,6 +6,7 @@
 import gale.core;
 import nlohmann.json;
 
+
 namespace {
 using Files = std::initializer_list<std::pair<const char *, std::string_view>>;
 using Bytes = std::vector<std::byte>;
@@ -61,6 +62,34 @@ int main() {
     LR_CHECK_MSG(fs::is_regular_file(root / "src/index.mjs"), "nested entry is kept");
     LR_CHECK_MSG(!fs::exists(root / "README.md"), "only plugin files are installed");
     LR_CHECK_MSG(!gale::installLocalPlugin(config, source, "zip-demo"), "duplicate ID is rejected");
+
+    LR_GROUP("an encode result may add headers, but never a credential");
+    {
+        const auto headers = [](const nlohmann::json &doc) { return gale::pluginRequestHeaders(doc.dump()); };
+        const auto ok = headers({{"path", "/x"},
+            {"headers", {{"Accept", "application/json, text/event-stream"},
+                          {"X-Session-ID", "deadbeef"}, {"X-Conversation-Request-ID", "a1b2"}}}});
+        LR_CHECK_MSG(ok && ok->size() == 3, ok ? "size " + std::to_string(ok->size()) : ok.error());
+        if (ok) LR_CHECK_MSG((*ok).at("X-Session-ID") == "deadbeef", "header value lost");
+        const auto absent = headers({{"path", "/x"}});
+        LR_CHECK_MSG(absent && absent->empty(), "a missing headers key is not empty");
+        const auto empty = headers({{"headers", nlohmann::json::object()}});
+        LR_CHECK_MSG(empty && empty->empty(), "an empty headers object is not empty");
+        // Credentials and transport framing belong to the operator's config.
+        for (const auto *name : {"Authorization", "authorization", "X-Api-Key", "api-key", "Cookie",
+                                 "Host", "Content-Length", "Transfer-Encoding", "X-Refresh-Token"}) {
+            LR_CHECK_MSG(!headers({{"headers", {{name, "x"}}}}), std::string{"credential header accepted: "} + name);
+        }
+        // A newline would smuggle a second header past the transport.
+        LR_CHECK_MSG(!headers({{"headers", {{"X-Ok", "a\r\nX-Evil: 1"}}}}), "header injection accepted");
+        LR_CHECK_MSG(!headers({{"headers", {{"Bad Name", "x"}}}}), "invalid header name accepted");
+        LR_CHECK_MSG(!headers({{"headers", {{"X-Ok", 1}}}}), "non-string header value accepted");
+        LR_CHECK_MSG(!headers({{"headers", nlohmann::json::array()}}), "array headers accepted");
+        auto many = nlohmann::json::object();
+        for (int i = 0; i < 40; ++i) many["X-H" + std::to_string(i)] = "v";
+        LR_CHECK_MSG(!headers({{"headers", many}}), "unbounded header count accepted");
+        LR_CHECK_MSG(!gale::pluginRequestHeaders("not json"), "a non-JSON encode result was accepted");
+    }
 
     LR_GROUP("unsafe archives and non-registry URLs are refused");
     for (const auto &bad : {zip({{"../outside.mjs", "export default {}"}}),
