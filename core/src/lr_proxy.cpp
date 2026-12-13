@@ -4772,7 +4772,9 @@ std::expected<void, std::string> ProxyServer::start(const AppConfig &config) {
             const auto &error = installed.error();
             const int status = error == "Plugin is already installed" ? 409 :
                                error == "Unknown marketplace plugin" ? 404 :
-                               error == "Cannot download marketplace plugin" || error == "Marketplace plugin integrity check failed" ? 502 : 422;
+                               error == "Cannot download marketplace plugin" || error == "Marketplace plugin integrity check failed" ||
+                               error == "Cannot download plugin from the selected source" ||
+                               error == "Plugin package integrity check failed" ? 502 : 422;
             sendError(res, status, error, "invalid_request", "plugin_install_failed");
             return;
         }

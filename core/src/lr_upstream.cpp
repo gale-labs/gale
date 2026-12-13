@@ -809,33 +809,46 @@ bool allowedMarketUrl(std::string_view url) {
     return lower == "127.0.0.1" || lower == "localhost";
 }
 
+std::optional<std::string> downloadPluginBytes(const std::string &root, const std::string &path,
+                                               std::size_t max_bytes) {
+    const auto proxy = resolveUpstreamProxy();
+    if (proxy.scheme == "https" && !proxy.warning.empty()) return std::nullopt;
+    const ProviderConfig transport{.base_url = root, .timeout_sec = 5, .connect_timeout_sec = 4};
+    h::Client client{root};
+    if (!client.is_valid()) return std::nullopt;
+    // Reuse TLS and proxy policy, never gateway or provider credentials. No redirects.
+    configure(client, transport);
+    client.set_keep_alive(false);
+    client.set_max_timeout(std::chrono::seconds(12));
+    std::string body;
+    const auto res = client.Get(path,
+        [](const h::Response &reply) { return reply.status == 200; },
+        [&](const char *data, std::size_t length) {
+            if (length > max_bytes - body.size()) return false;
+            body.append(data, length);
+            return true;
+        });
+    if (res && res->status == 200 && !body.empty()) return body;
+    return std::nullopt;
+}
 } // namespace
+
+std::optional<std::string> detail::downloadPluginArchive(std::string_view host, const std::string &path,
+                                                         std::size_t max_bytes) {
+    if ((host != "registry.npmjs.org" && host != "codeload.github.com") || !path.starts_with('/')) {
+        return std::nullopt;
+    }
+    return downloadPluginBytes("https://" + std::string{host}, path, max_bytes);
+}
 
 std::expected<std::string, std::string> detail::downloadMarketUrl(std::string_view url, bool china_mirror,
                                                                  std::size_t max_bytes) {
     constexpr auto kError = "Cannot download marketplace plugin";
     if (!allowedMarketUrl(url)) return std::unexpected(kError);
-    const auto proxy = resolveUpstreamProxy();
-    if (proxy.scheme == "https" && !proxy.warning.empty()) return std::unexpected(kError);
     for (const auto &candidate : resolveSourceUrls(url, china_mirror)) {
         std::string root, prefix, scheme;
         if (!splitBaseUrl(candidate, root, prefix, scheme) || !allowedMarketUrl(candidate)) continue;
-        const ProviderConfig transport{.base_url = root, .timeout_sec = 5, .connect_timeout_sec = 4};
-        h::Client client{root};
-        if (!client.is_valid()) continue;
-        // Reuse TLS and proxy policy, never the gateway's or a provider's credentials.
-        configure(client, transport);
-        client.set_keep_alive(false);
-        client.set_max_timeout(std::chrono::seconds(12));
-        std::string body;
-        const auto res = client.Get(prefix,
-            [](const h::Response &reply) { return reply.status == 200; },
-            [&](const char *data, std::size_t length) {
-                if (length > max_bytes - body.size()) return false;
-                body.append(data, length);
-                return true;
-            });
-        if (res && res->status == 200 && !body.empty()) return body;
+        if (auto body = downloadPluginBytes(root, prefix, max_bytes)) return std::move(*body);
     }
     std::cerr << "gale: marketplace download failed: " << url << '\n';
     return std::unexpected(kError);

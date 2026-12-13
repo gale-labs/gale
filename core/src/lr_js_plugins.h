@@ -28,8 +28,9 @@ ProviderProbe probePluginProvider(const ProviderConfig &provider, int timeout_se
 // arbitrary fetcher. `max_bytes` caps the body; larger replies fail closed.
 std::expected<std::string, std::string> downloadMarketUrl(std::string_view url, bool china_mirror,
                                                           std::size_t max_bytes = 2 * 1024 * 1024);
-// The merged catalog: the live dist index when reachable, the built-in #embed
-// snapshot otherwise. Cached for ten minutes unless `force_refresh`.
+std::optional<std::string> downloadPluginArchive(std::string_view host, const std::string &path,
+                                                         std::size_t max_bytes);
+// The live dist index, or the last successful fetch. Cached for ten minutes unless `force_refresh`.
 nlohmann::json pluginMarketCatalog(bool china_mirror = false, bool force_refresh = false);
 // The entry for `id` in pluginMarketCatalog(), or null. Shared by install and
 // the per-plugin update check so both read the same validated shape.
