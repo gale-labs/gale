@@ -10,7 +10,7 @@ gale 的插件设计参考 [Magpie](https://github.com/yetone/magpie)：区分�
 
 ## 插件市场
 
-打开 **插件 → 发现**，可按名称搜索、按类型筛选、查看版本和源码，再确认安装。目录由 gale 维护并随程序内置，不是 Magpie 市场的实时镜像。当前包括 [Magpie 社区](https://github.com/magpie-community/plugins) 的 `model-map`、`system-prompt`、`word-guard`、`think-tags` 和 `param-override`，以及支持嵌入资源的构建自带的 `codex-subscription`（实验性）、`context-compactor` 和 `example-provider`（开发示例）。自带插件可离线安装，订阅授权和模型调用需要联网。
+打开 **插件 → 发现**，可搜索、筛选、查看版本和源码，再确认安装。目录和插件由 [gale-plugins](https://github.com/gale-labs/gale-plugins) 的 `dist` 分支分发，Gale 本体不打包市场插件。联网访问市场并下载后，已安装插件可以离线加载。也可手动下载插件包，用 `gale plugin add <本地目录>` 安装。
 
 社区脚本仅在确认安装时由服务端通过 HTTPS 下载，固定到指定 Git 提交并校验 SHA-256。市场不接受任意 URL、不运行 npm 安装脚本，也不会自动更新或覆盖同名插件。新插件安装后默认禁用，可到「已安装」配置参数并启用。网关仍只支持单用户，不兼容 Magpie 或 OpenCode 的订阅 Provider ABI。
 
@@ -48,11 +48,17 @@ Magpie 的做法可参考 [社区源码 `packages/`](https://github.com/magpie-c
 
 插件可在 `ui` 中声明 `actions`，每项包含 `key`、`label`、`method`（`GET` 或 `POST`）、固定相对 `path` 及可选的 `results`（顶层字段的 `key` 和 `label`）。原生插件行会为每项声明显示按钮；按钮不会发送表单参数，`POST` 先把按钮切换为 **确认**，再发送空 JSON 对象。宿主仅展示声明的数字或布尔字段，不返回原始上游正文。路径不允许查询参数、转义或跳转，管理界面输入与插件脚本都不能替换操作目的地。这套接口不实现 WorkBuddy 私有授权、设备登录、客户端伪装或账号池。
 
+## ZCode / GLM Coding Plan（API Key）
+
+打开 **插件 → 发现**，安装并启用 `zcode-coding-plan`。在 **中转站 → 从插件添加** 选对应账户的 **Z.ai**（国际版）或 **BigModel**（国内版），填写你的 Coding Plan API Key 并保存，再按需配置模型和路由。默认模型为 GLM-5.4 和 GLM-5.3-Flash，实际可用模型取决于套餐；不要在插件选项里保存密钥。
+
+预设使用 [ZCode 官方文档的编程套餐专属接口](https://zcode.z.ai/cn/docs/configuration)，仅用于编程，不回退到通用计费接口。不支持 Magpie 的 ZCode 浏览器登录、Start Plan、自动签到或直接运行 OpenCode 插件包。
+
 ## Codex 订阅登录（实验性）
 
 `codex-subscription` 由 gale 直接完成浏览器 OAuth 授权、按需刷新令牌、模型探测和 Responses 请求。**不需要安装 CLIProxyAPI、Magpie、Codex CLI 或其他网关。**
 
-1. 安装并启用 `codex-subscription`。没有嵌入市场资源的构建可用 CLI 安装 `plugins-market/codex-subscription` 目录。
+1. 安装并启用 `codex-subscription`。也可从 [gale-plugins](https://github.com/gale-labs/gale-plugins/tree/main/packages/codex-subscription) 下载目录后通过 CLI 本地安装。
 2. 在插件页点 **登录** 或 **重新登录**；原生登录对话框会显示并允许复制授权地址。在外部浏览器授权后，将地址栏中的完整 `http://localhost:1455/auth/callback?...` 网址粘回对话框，再点 **完成**。gale 不监听该回调端口，即使浏览器显示页面无法打开，也可以使用地址栏中的网址。不要把该网址分享给别人。要中止当前授权，在对话框里点 **取消登录**。
 3. 在 **中转站 → 从插件添加** 选择 Codex / ChatGPT Subscription。保留固定的上游地址，不填 API Key 或自定义请求头。保存后发现并选择实际可用的模型。
 
@@ -60,7 +66,7 @@ Magpie 的做法可参考 [社区源码 `packages/`](https://github.com/magpie-c
 
 **参考与验证范围：** 插件结构参考 Magpie；OAuth / PKCE 和 Responses 请求参考 [Pi 1.6.1](https://github.com/earendil-works/pi)、[OpenCode `e1d864a`](https://github.com/anomalyco/opencode/blob/e1d864a24dec1507160e430597eae53487358c21/packages/core/src/plugin/provider/openai.ts) 和 [CLIProxyAPI `dbe641f`](https://github.com/router-for-me/CLIProxyAPI/blob/dbe641f286a489ecb39e3c041c554371e6add864/internal/runtime/executor/codex_executor_stream.go)；模型目录请求参考 [Magpie `3cc0813`](https://github.com/yetone/magpie/blob/3cc08138e8bd591cd9f3b1966677d58864f13825/internal/provider/codex_models.go)。这些工具只作源码参考，不是运行依赖。**开发时没有可用的订阅账号，测试使用模拟令牌和 Responses 事件，未验证真实账号登录、模型列表或推理。** 订阅接口并非公共 OpenAI API，可能随上游变化。
 
-## 上下文压缩（内置中间件）
+## 上下文压缩（市场中间件）
 
 `context-compactor` 统计请求里的模型回复轮次，超过预算时把较早的对话压成一条摘要消息再发往上游，用来绕开上游的「单会话轮次上限」错误。它不调用模型，也不联网：摘要由被丢弃消息的片段拼接而成，属于有损但不改写原文的确定性压缩。
 

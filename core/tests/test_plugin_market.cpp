@@ -149,27 +149,29 @@ int main() {
         return doc.is_object() ? doc : json::object();
     };
 
-    // ── 1. dynamic catalog ──────────────────────────────────────────────────
-    LR_GROUP("the live index is read, normalized and merged with the pinned entries");
+    // ── 1. cold offline and dynamic catalog ──────────────────────────────
+    LR_GROUP("a cold start has no embedded entries; the remote index is normalized");
     {
-        const auto reply = get("/__gale/plugins/market?refresh=1");
-        const auto catalog = json::parse(desc(reply), nullptr, false);
-        LR_CHECK_MSG(reply && reply->status == 200 && catalog.is_object(), desc(reply));
-        LR_CHECK_EQ(catalog.value("offline", true), false);
-        bool found = false, curated = false;
-        for (const auto &entry : catalog["entries"]) {
-            if (entry.value("id", "") == "fixture-plugin") {
-                found = true;
-                LR_CHECK_EQ(entry.value("version", ""), std::string{"1.0.0"});
-                LR_CHECK_EQ(entry.value("official", false), true);
-                LR_CHECK_EQ(entry.value("summary", json::object()).value("zh", ""), std::string{"摘要"});
-                LR_CHECK_EQ(entry["files"][0].value("url", ""),
-                            std::format("{}files/fixture-plugin/index.mjs", base + "/dist/"));
-            }
-            if (entry.value("id", "") == "model-map") curated = true;
-        }
-        LR_CHECK_MSG(found, "the dynamic entry is in the catalog");
-        LR_CHECK_MSG(curated, "the pinned Magpie entries remain");
+        index_url.assign("http://127.0.0.1:1/dist/index.json");
+        auto response = get("/__gale/plugins/market");
+        auto catalog = json::parse(desc(response), nullptr, false);
+        LR_CHECK_MSG(response && response->status == 200 && catalog.is_object() &&
+                     catalog.value("offline", false) && catalog["entries"].empty(), desc(response));
+        const auto no_builtin = post("/__gale/plugins/market/install", {{"id", "example-provider"}});
+        LR_CHECK_MSG(no_builtin && no_builtin->status == 404, desc(no_builtin));
+
+        index_url.assign(base + "/dist/index.json");
+        response = get("/__gale/plugins/market?refresh=1");
+        catalog = json::parse(desc(response), nullptr, false);
+        LR_CHECK_MSG(response && response->status == 200 && catalog.is_object() &&
+                     !catalog.value("offline", true) && catalog["entries"].size() == 1, desc(response));
+        const auto &entry = catalog["entries"][0];
+        LR_CHECK_EQ(entry.value("id", ""), std::string{"fixture-plugin"});
+        LR_CHECK_EQ(entry.value("version", ""), std::string{"1.0.0"});
+        LR_CHECK_EQ(entry.value("official", false), true);
+        LR_CHECK_EQ(entry.value("summary", json::object()).value("zh", ""), std::string{"摘要"});
+        LR_CHECK_EQ(entry["files"][0].value("url", ""),
+                    std::format("{}files/fixture-plugin/index.mjs", base + "/dist/"));
     }
 
     // ── 2. install from the live index ──────────────────────────────────────
@@ -240,34 +242,20 @@ int main() {
                      "a traversing entry is not installed");
     }
 
-    // ── 5. offline fallback ────────────────────────────────────────────────
-    LR_GROUP("an unreachable index falls back to the built-in catalog");
+    // ── 5. offline cache ─────────────────────────────────────────────────
+    LR_GROUP("an outage retains the last fetched index and leaves installed files alone");
     {
+        publish("cached-plugin", "1.0.0", source_v1);
+        const auto fresh = json::parse(desc(get("/__gale/plugins/market?refresh=1")), nullptr, false);
+        LR_CHECK_MSG(!fresh.value("offline", true) && fresh["entries"].size() == 1, fresh.dump());
         index_url.assign("http://127.0.0.1:1/dist/index.json");
-        tagged_url.assign("http://127.0.0.1:1/dist/tagged.json");
-        const auto catalog = json::parse(
-            desc(get("/__gale/plugins/market?refresh=1")), nullptr, false);
-        LR_CHECK_EQ(catalog.value("offline", false), true);
-        bool curated = false;
-        for (const auto &entry : catalog["entries"]) {
-            if (entry.value("id", "") == "model-map") curated = true;
+        for (const auto *path : {"/__gale/plugins/market?refresh=1", "/__gale/plugins/market"}) {
+            const auto catalog = json::parse(desc(get(path)), nullptr, false);
+            LR_CHECK_MSG(catalog.value("offline", false) && catalog["entries"] == fresh["entries"], catalog.dump());
         }
-        LR_CHECK_MSG(curated, "the pinned Magpie entries survive offline");
-
-        // A built-in install has to leave the same .gale-meta.json the live path
-        // writes, or the console cannot show its provenance and the update
-        // policy falls back to defaults.
-        const auto builtin = post("/__gale/plugins/market/install", {{"id", "example-provider"}});
-        LR_CHECK_MSG(builtin && builtin->status == 201, desc(builtin));
-        if (builtin && builtin->status == 201) {
-            const auto stored = meta("example-provider");
-            LR_CHECK_MSG(stored.is_object() && !stored.empty(), "a built-in install writes meta");
-            LR_CHECK_EQ(stored.value("official", false), true);
-            LR_CHECK_MSG(!stored.value("version", "").empty(), "meta records a version");
-            LR_CHECK_EQ(stored.value("pinned", true), false);
-        }
+        LR_CHECK_MSG(std::filesystem::is_regular_file(plugin_dir / "index.mjs"),
+                     "catalog outages leave installed files untouched");
         index_url.assign(base + "/dist/index.json");
-        tagged_url.assign(base + "/dist/tagged.json");
     }
 
     // ── 6. auto-update policy through the API ──────────────────────────────

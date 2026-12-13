@@ -9,6 +9,12 @@ using json = nlohmann::json;
 
 int main() {
     lr_test::ProxyEnvironment environment;
+    // CI covers the host with local fixtures. A staged registry may be supplied
+    // explicitly to exercise the distributed provider and middleware packages.
+    const lr_test::EnvGuard index_url{"GALE_PLUGIN_INDEX_URL"};
+    const lr_test::EnvGuard tagged_url{"GALE_PLUGIN_TAGGED_URL"};
+    if (!std::getenv("GALE_PLUGIN_INDEX_URL")) index_url.assign("http://127.0.0.1:1/index.json");
+    if (!std::getenv("GALE_PLUGIN_TAGGED_URL")) tagged_url.assign("http://127.0.0.1:1/tagged.json");
     const lr_test::EnvGuard state{"GALE_STATE_DIR"};
     struct Temp {
         std::filesystem::path dir = std::filesystem::temp_directory_path() / ("lr-js-" + hexId(8));
@@ -82,6 +88,21 @@ export function stream(ctx) {
             res.set_content(target == "broken" ? "data: broken\n\n" : "event: token\r\ndata: token\r\n\r\n", "text/event-stream");
         }
         else res.set_content(R"({"answer":42})", "application/json");
+    });
+    upstream.Post("/api/coding/paas/v4/chat/completions", [](const auto &req, auto &res) {
+        const auto body = json::parse(req.body, nullptr, false);
+        if (req.get_header_value("Authorization") != "Bearer test-glm-key" ||
+            !body.is_object() || body.value("model", "") != "glm-5.4") {
+            res.status = 400;
+            return;
+        }
+        if (body.value("stream", false)) {
+            res.set_content("data: {\"model\":\"glm-5.4\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"coding SSE\"}}]}\n\n"
+                            "data: [DONE]\n\n", "text/event-stream");
+        } else {
+            res.set_content(R"({"model":"glm-5.4","choices":[{"index":0,"message":{"role":"assistant","content":"coding JSON"}}]})",
+                            "application/json");
+        }
     });
     const int port = upstream.bind_to_any_port("127.0.0.1");
     LR_CHECK_MSG(port > 0, "upstream could not bind");
@@ -301,15 +322,12 @@ export function stream(ctx) {
             LR_CHECK_MSG(disabled_ui && disabled_ui->status == 200 && disabled_panels &&
                          !desc(disabled_panels).contains("Fixture panel"), desc(disabled_panels));
 
-            LR_GROUP("marketplace lists pinned entries and installs the built-in provider disabled");
+            LR_GROUP("marketplace requires authentication and installs a distributed provider disabled");
             const std::string market_path = "/__gale/plugins/market";
             const auto market = get(market_path);
             const auto catalog_payload = json::parse(desc(market), nullptr, false);
             const auto market_entries = catalog_payload.is_object() ? catalog_payload.value("entries", json::array()) : json::array();
-            LR_CHECK_MSG(market && market->status == 200 && std::ranges::any_of(market_entries, [](const auto &entry) {
-                return entry.value("id", "") == "model-map" && entry.value("kind", "") == "middleware" &&
-                       entry.value("url", "").starts_with("https://github.com/magpie-community/plugins/tree/");
-            }), desc(market));
+            LR_CHECK_MSG(market && market->status == 200 && catalog_payload.is_object() && market_entries.is_array(), desc(market));
             const auto private_market = client.Get(market_path);
             LR_CHECK_MSG(private_market && private_market->status == 401, desc(private_market));
             const std::string market_install = market_path + "/install";
@@ -391,8 +409,15 @@ export function stream(ctx) {
             };
             const auto disabled_login = post(login + "start", {{"provider", "codex"}});
             LR_CHECK_MSG(disabled_login && disabled_login->status == 409, desc(disabled_login));
-            if (std::ranges::any_of(market_entries, [](const auto &entry) { return entry.value("id", "") == "codex-subscription"; })) {
-                const auto codex = post(market_install, {{"id", "codex-subscription"}});
+            {
+                const bool distributed = std::ranges::any_of(market_entries, [](const auto &entry) {
+                    return entry.value("id", "") == "codex-subscription";
+                });
+                const auto codex = distributed ? post(market_install, {{"id", "codex-subscription"}})
+                    : post(install_path, {{"id", "codex-subscription"}, {"files", json::array({
+                        {{"path", "gale.json"}, {"source", R"({"entry":"index.mjs","login":"codex"})"}},
+                        {{"path", "index.mjs"}, {"source", "export function codexRequest(body) { return body }"}},
+                    })}});
                 LR_CHECK_MSG(codex && codex->status == 201 && !codex->body.contains("\"login\":"), desc(codex));
                 const auto enabled = post("/__gale/plugins", {{"id", "codex-subscription"}, {"enabled", true}});
                 LR_CHECK_MSG(enabled && enabled->status == 200 && enabled->body.contains("\"login\":\"codex\""), desc(enabled));
@@ -424,6 +449,56 @@ export function stream(ctx) {
                 const auto cancelled_removed = post(login + "cancel", {{"id", pending.is_object() ? pending.value("id", "") : ""}});
                 LR_CHECK_MSG(pending_login && pending_login->status == 200 && removed_codex && removed_codex->status == 200 &&
                              cancelled_removed && cancelled_removed->status == 404, desc(cancelled_removed));
+            }
+
+            LR_GROUP("ZCode Coding Plan installs disabled and uses its API key over Chat and SSE");
+            if (std::ranges::any_of(market_entries, [](const auto &entry) { return entry.value("id", "") == "zcode-coding-plan"; })) {
+                const std::string id = "zcode-coding-plan";
+                const auto installed = post(market_install, {{"id", id}});
+                const auto initial = json::parse(desc(installed), nullptr, false);
+                LR_CHECK_MSG(installed && installed->status == 201 && initial.is_object() &&
+                             std::ranges::any_of(initial["plugins"], [&](const auto &item) {
+                                 return item.value("id", "") == id && !item.value("enabled", true);
+                             }), desc(installed));
+                const auto turned_on = post("/__gale/plugins", {{"id", id}, {"enabled", true}});
+                const auto state = json::parse(desc(turned_on), nullptr, false);
+                auto zcode_presets = json::array();
+                if (state.is_object()) {
+                    for (const auto &item : state["plugins"]) {
+                        if (item.value("id", "") == id && item.value("error", "-").empty())
+                            zcode_presets = item.value("providers", json::array());
+                    }
+                }
+                LR_CHECK_MSG(turned_on && turned_on->status == 200 && zcode_presets.size() == 2 &&
+                             zcode_presets[0].value("base_url", "") == "https://api.z.ai/api/coding/paas/v4" &&
+                             zcode_presets[1].value("base_url", "") == "https://open.bigmodel.cn/api/coding/paas/v4" &&
+                             !zcode_presets[0].contains("api_key"), desc(turned_on));
+                if (!zcode_presets.empty()) {
+                    auto mock_preset = zcode_presets.front();
+                    mock_preset["base_url"] = base + "/api/coding/paas/v4";
+                    mock_preset["api_key"] = "test-glm-key";
+                    auto example = appConfigFromJson(json{{"providers", json::array({mock_preset})}}.dump());
+                    LR_CHECK_MSG(example && example->providers.size() == 1, mock_preset.dump());
+                    if (example && !example->providers.empty()) {
+                        auto test_cfg = cfg;
+                        // Earlier assertions deliberately left the fixture protocol invalid.
+                        std::erase_if(test_cfg.providers, [](const auto &p) { return p.id == "script"; });
+                        std::erase_if(test_cfg.routes, [](const auto &r) {
+                            return r.model == "custom" || r.model == "broken-stream";
+                        });
+                        const auto relay = example->providers.front().id;
+                        test_cfg.providers.push_back(std::move(example->providers.front()));
+                        test_cfg.routes.push_back({.model = "coding-test", .targets = {{.provider = relay, .model = "glm-5.4"}}});
+                        const auto saved_zcode = client.Put("/__gale/config", key, toJsonString(test_cfg), "application/json");
+                        LR_CHECK_MSG(saved_zcode && saved_zcode->status == 200, desc(saved_zcode));
+                        const auto buffered = chat({{"model", "coding-test"}});
+                        LR_CHECK_MSG(buffered && buffered->status == 200 && buffered->body.contains("coding JSON"), desc(buffered));
+                        const auto streamed = chat({{"model", "coding-test"}, {"stream", true}});
+                        LR_CHECK_MSG(streamed && streamed->status == 200 && streamed->body.contains("coding SSE") &&
+                                     streamed->body.contains("[DONE]") && streamed->body.find("[DONE]") ==
+                                     streamed->body.rfind("[DONE]"), desc(streamed));
+                    }
+                }
             }
         }
     }

@@ -10,7 +10,7 @@ The gale plugin system takes inspiration from [Magpie](https://github.com/yetone
 
 ## Plugin marketplace
 
-Open **Plugins → Discover** to search, filter by type, inspect versions and sources, and confirm installation. Gale maintains and ships its own offline catalog rather than mirroring Magpie. It includes `model-map`, `system-prompt`, `word-guard`, `think-tags`, and `param-override` from [Magpie Community](https://github.com/magpie-community/plugins). Builds with embedded resources also include `codex-subscription` (experimental), `context-compactor`, and `example-provider` (development example). Both bundled plugins install offline; subscription authorization and inference require a network connection.
+Open **Plugins → Discover** to search, filter, inspect versions and sources, and confirm installation. The [gale-plugins](https://github.com/gale-labs/gale-plugins) `dist` branch publishes the catalog and packages; Gale itself does not embed marketplace plugins. Accessing the market and downloading packages requires a connection. Installed plugins can load offline, and a previously downloaded package can be installed with `gale plugin add <local directory>`.
 
 The server downloads community scripts over HTTPS only when you confirm installation. It pins each source revision and checks its SHA-256. The marketplace does not accept arbitrary URLs, run npm lifecycle scripts, auto-update plugins, or overwrite existing IDs. Installs are disabled by default; configure and enable them under Installed. The gateway remains single-user and does not implement the Magpie or OpenCode subscription Provider ABI.
 
@@ -48,11 +48,17 @@ Install and enable the plugin, then choose **Log in** or **Reconnect** in its na
 
 In `ui`, `actions` can declare a `key`, `label`, `method` (`GET` or `POST`), a fixed relative `path`, and optional `results` containing a `key` and `label` for each top-level field. The native plugin row draws one button per declared action. Actions do not submit form data; a `POST` button first changes to **Confirm**, then sends an empty JSON object. The host returns only declared numeric or boolean values, not the raw upstream body. Paths cannot contain query parameters or escapes, and redirects are disabled. Neither console input nor plugin code can select the action destination. This API does not implement WorkBuddy's private login, device flows, client impersonation, or account pools.
 
+## ZCode / GLM Coding Plan (API key)
+
+Open **Plugins → Discover**, install and enable `zcode-coding-plan`, then use **Relays → Add from plugin** and select **Z.ai** (international) or **BigModel** (China). Enter your Coding Plan API key in the relay, save, and configure the models and routes you need. The presets start with GLM-5.4 and GLM-5.3-Flash; availability depends on your plan. Do not put the key in plugin options.
+
+The presets use [ZCode's documented Coding Plan endpoints](https://zcode.z.ai/en/docs/configuration), for coding only, with no fallback to the general billed API. They do not run Magpie's OpenCode plugin package or provide ZCode browser login, Start Plan, or automatic check-in.
+
 ## Codex subscription login (experimental)
 
 With `codex-subscription`, gale handles browser OAuth, refreshes tokens on demand, discovers models, and makes Responses requests directly. **There is no CLIProxyAPI, Magpie, Codex CLI, or other gateway dependency.**
 
-1. Install and enable `codex-subscription`. Builds without embedded marketplace resources can install `plugins-market/codex-subscription` through the CLI.
+1. Install and enable `codex-subscription`. Alternatively, download the directory from [gale-plugins](https://github.com/gale-labs/gale-plugins/tree/main/packages/codex-subscription) and install it locally through the CLI.
 2. In Plugins, choose **Log in** or **Reconnect**. The native login dialog shows and can copy the authorization address. After authorizing in an external browser, paste the full `http://localhost:1455/auth/callback?...` address into the dialog and select **Complete**. Gale does not bind the callback port: the address is usable even if the browser says the page cannot be reached. Do not share that URL. Choose **Cancel login** in the dialog to abandon the pending authorization.
 3. Under **Providers → Add from plugin**, select Codex / ChatGPT Subscription. Keep the fixed upstream URL and leave the API key and custom headers empty. Save the relay, discover models, and select the ones you want to advertise.
 
@@ -60,7 +66,7 @@ Subscription tokens live only in gale's process memory. Restarting requires a ne
 
 **Sources and verification:** The plugin architecture follows Magpie. OAuth / PKCE and Responses behavior draw on [Pi 1.6.1](https://github.com/earendil-works/pi), [OpenCode `e1d864a`](https://github.com/anomalyco/opencode/blob/e1d864a24dec1507160e430597eae53487358c21/packages/core/src/plugin/provider/openai.ts), and [CLIProxyAPI `dbe641f`](https://github.com/router-for-me/CLIProxyAPI/blob/dbe641f286a489ecb39e3c041c554371e6add864/internal/runtime/executor/codex_executor_stream.go); model discovery follows [Magpie `3cc0813`](https://github.com/yetone/magpie/blob/3cc08138e8bd591cd9f3b1966677d58864f13825/internal/provider/codex_models.go). These are source references, not runtime dependencies. **No subscription account was available during development. Tests use simulated tokens and Responses events; live sign-in, model discovery, and inference are unverified.** The subscription endpoint is not the public OpenAI API and may change.
 
-## Context compactor (bundled middleware)
+## Context compactor (marketplace middleware)
 
 `context-compactor` counts the model turns in a request and, once the budget is crossed, collapses the older part of the conversation into one digest message before the request reaches the relay. It exists to get around an upstream's per-session turn limit without abandoning the session. It calls no model and touches no network: the digest is built from excerpts of the dropped messages, so the compression is lossy but deterministic and never rewrites the originals.
 

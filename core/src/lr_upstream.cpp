@@ -841,11 +841,4 @@ std::expected<std::string, std::string> detail::downloadMarketUrl(std::string_vi
     return std::unexpected(kError);
 }
 
-std::expected<std::string, std::string> detail::downloadMarketScript(std::string_view path) {
-    if (!isPluginPath(path) || !path.starts_with("/magpie-community/plugins/")) {
-        return std::unexpected("Cannot download marketplace plugin");
-    }
-    return downloadMarketUrl("https://raw.githubusercontent.com" + std::string{path}, false, 512 * 1024);
-}
-
 } // namespace gale

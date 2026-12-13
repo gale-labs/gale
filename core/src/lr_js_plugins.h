@@ -23,7 +23,6 @@ inline constexpr std::size_t kMaxPluginUpload = 26 * 1024 * 1024; // JSON escapi
 bool isPluginPath(std::string_view path);
 ProviderProbe probePluginProvider(const ProviderConfig &provider, int timeout_sec,
                                   std::string_view models_path);
-std::expected<std::string, std::string> downloadMarketScript(std::string_view path);
 // One GET over resolveSourceUrls(url, china_mirror). Only GitHub raw, jsDelivr
 // and loopback http are accepted, so a config field cannot turn this into an
 // arbitrary fetcher. `max_bytes` caps the body; larger replies fail closed.

@@ -20,7 +20,9 @@ def main():
         root = Path(temporary)
         config = root / 'fresh' / 'config.json'
         env = os.environ.copy() | {'GALE_CONFIG': str(config),
-            'GALE_STATE_DIR': str(root / 'state'), 'GALE_LANG': 'en'}
+            'GALE_STATE_DIR': str(root / 'state'), 'GALE_LANG': 'en',
+            'GALE_PLUGIN_INDEX_URL': 'http://127.0.0.1:1/index.json',
+            'GALE_PLUGIN_TAGGED_URL': 'http://127.0.0.1:1/tagged.json'}
         for key in ['GALE_PROXY', 'HTTPS_PROXY', 'https_proxy',
                     'HTTP_PROXY', 'http_proxy', 'NO_PROXY', 'no_proxy']:
             env.pop(key, None)
@@ -73,13 +75,9 @@ def main():
                 assert next(item['api_key'] for item in providers if item['id'] == 'stdin-check') == 'fake-only-key'
                 example = Path(__file__).resolve().parents[1] / 'examples' / 'plugins' / 'example-provider'
                 market = json.loads(run('--json', 'plugin', 'market'))
-                assert any(item['id'] == 'model-map' for item in market['entries']), market
-                if any(item['id'] == 'example-provider' for item in market['entries']):
-                    installed = json.loads(run('--json', 'plugin', 'install', 'example-provider'))
-                    assert installed['installed'] == 'example-provider', installed
-                else:
-                    run('plugin', 'add', str(example))
-                    run('--json', 'plugin', 'reload')
+                assert market['offline'] and market['entries'] == [], market
+                run('plugin', 'add', str(example))
+                run('--json', 'plugin', 'reload')
                 installed = json.loads(run('--json', 'plugin', 'on', 'example-provider'))
                 assert installed['supported'], installed
                 plugin = next(item for item in installed['plugins'] if item['id'] == 'example-provider')
