@@ -36,7 +36,7 @@ Magpie 的做法可参考 [社区源码 `packages/`](https://github.com/magpie-c
 
 ## 供应商授权与管理操作
 
-从 [OAuth Provider 示例](../../examples/plugins/example-oauth-provider/) 开始。示例使用保留的 `.test` 域名，不是可直接使用的供应商。服务商需要允许第三方客户端注册 OAuth 公共客户端，并支持授权码流程、PKCE S256 和 Bearer 令牌。`login` 声明包含：
+从 [OAuth Provider 示例](../../examples/plugins/example-oauth-provider/) 开始。示例使用保留的 `.test` 域名，不是可直接使用的供应商。默认授权码模式下，服务商需要允许第三方客户端注册 OAuth 公共客户端，并支持授权码流程、PKCE S256 和 Bearer 令牌。`login` 声明包含：
 
 | 字段 | 用途 |
 |---|---|
@@ -45,8 +45,17 @@ Magpie 的做法可参考 [社区源码 `packages/`](https://github.com/magpie-c
 | `client_id`、`scope` | 已注册的公共客户端 ID 和申请的权限；`scope` 可省略。不支持客户端密钥。 |
 | `redirect_uri` | 已注册的 HTTP 回环回调地址，包含端口和路径。授权后用户粘贴完整回调 URL；gale 不监听此端口。 |
 | `base_url`、`chat_path` | 固定的 HTTPS 上游及聊天路径。所有 `providers` 预设都必须使用该 `base_url`，`encode` 返回的路径必须等于 `chat_path`。可另声明根级 `models_path` 探测模型列表。 |
+| `mode` | 省略时使用 PKCE 回调。填 `"poll"` 时保留 `type: "oauth2_pkce"`，省略 `authorize_url`、`redirect_uri`，可省略 `client_id`。 |
+| `state_url` | 轮询模式必填，固定 HTTPS 登录初始化端点。`account_url` 为预留 HTTPS 地址，当前不会请求。 |
+| `refresh_mode` | 可选。留空表示标准刷新请求（`grant_type=refresh_token` 走表单）。`header` 表示服务商从请求头读取刷新令牌，此时必须同时给 `refresh_header` 指定头名。`none` 表示不刷新，访问令牌用到过期为止。 |
+| `refresh_header` | `refresh_mode` 为 `header` 时的头名，只允许字母、数字和连字符。 |
+| `refresh_extra` | 可选。刷新请求需要额外固定表单字段时给出，最多 16 个字符串键值。只能放常量，不能放凭据。 |
 
-安装、启用后，在原生插件行点 **登录** 或 **重新登录**。登录对话框显示授权地址，并提供「复制地址」；在外部浏览器完成授权后，把回调 URL 粘回对话框并点 **完成**。授权前核对授权页、令牌接口和接收凭据的上游地址。完成登录后在 **中转站 → 从插件添加** 选预设，保留上游地址，不填自定义密钥或请求头。每个插件保存一份内存凭据；服务商返回刷新令牌时，宿主在访问令牌将过期时刷新。更改登录声明、禁用或卸载插件、停止代理都会使该凭据失效。取消登录时点 **取消登录**，不会写入凭据。
+安装、启用后，在原生插件行点 **登录** 或 **重新登录**。登录对话框显示授权地址，并提供「复制地址」；默认模式下，在外部浏览器完成授权后，把回调 URL 粘回对话框并点 **完成**。授权前核对授权页、令牌接口和接收凭据的上游地址。完成登录后在 **中转站 → 从插件添加** 选预设，保留上游地址，不填自定义密钥或请求头。每个插件保存一份内存凭据；服务商返回刷新令牌时，宿主在访问令牌将过期时刷新。更改登录声明、禁用或卸载插件、停止代理都会使该凭据失效。取消登录时点 **取消登录**，不会写入凭据。
+
+**轮询登录（`login.mode: "poll"`）**。宿主向 `state_url` 发送 `POST {}`，读取 `state` 和 HTTPS 登录地址 `authUrl`。在浏览器打开该地址并授权，保持登录框打开即可，无需粘贴回调。桌面端每三秒检查一次，最长五分钟。每次检查由宿主发送 `GET token_url?state=…`。HTTP 202、204 或缺少 `accessToken` 的 200 JSON 对象表示等待中。成功时返回 `accessToken`、正整数秒数 `expiresIn` 和可选的 `refreshToken`。刷新仍按上表使用标准 OAuth 响应字段。
+
+设置 `ui.page: true` 并提供 `ui.title` 后，启用插件会在侧栏增加独立页面，可直接编辑和保存同一份插件选项。
 
 插件可在 `ui` 中声明 `actions`，每项包含 `key`、`label`、`method`（`GET` 或 `POST`）、固定相对 `path` 及可选的 `results`（顶层字段的 `key` 和 `label`）。原生插件行会为每项声明显示按钮；按钮不会发送表单参数，`POST` 先把按钮切换为 **确认**，再发送空 JSON 对象。宿主仅展示声明的数字或布尔字段，不返回原始上游正文。路径不允许查询参数、转义或跳转，管理界面输入与插件脚本都不能替换操作目的地。这套接口不实现 WorkBuddy 私有授权、设备登录、客户端伪装或账号池。
 
@@ -165,8 +174,8 @@ Provider 钩子的第一个参数包含 `request_id`、`kind`、`ingress_protoco
 
 | 导出 | 输入与返回值 |
 |---|---|
-| `encode(ctx)` | 必须实现。接收已设为上游模型的 OpenAI Chat `body`，返回 `{path: "/generate", body: {...}}`。路径必须指向已配置的上游。 |
-| `decode(ctx)` | 必须实现。接收上游成功响应的 `status` 和 JSON `body`，返回 OpenAI Chat completion 对象；代理再转成客户端所用协议。 |
+| `encode(ctx, env)` | 必须实现。`ctx` 是请求，`ctx.body` 已设为上游模型的 OpenAI Chat 正文；返回 `{path: "/generate", body: {...}, headers?: {...}}`。路径必须指向已配置的上游。`headers` 可为每次请求补上会话 ID、`Accept` 等头，但不能是凭据或传输分帧头（`Authorization`、`X-Api-Key`、`Cookie`、`Host`、`Content-Length` 等一律拒绝），名字与值都必须是单行可打印 ASCII，最多 32 个。`env` 提供 `options`、`state`、`random_id`、`ids`（8 个新 32 位十六进制串）和 `now`（Unix 秒）：模块作用域里 QuickJS 既不提供随机数也不提供时钟，需要每请求新值的协议从这里取。 |
+| `decode(ctx)` | 必须实现。接收上游成功响应的 `status` 和 JSON `body`，返回 OpenAI Chat completion 对象；代理再转成客户端所用协议。客户端请求非流式、上游返回 `text/event-stream` 时，`ctx.body` 为空值，`ctx.sse` 是完整的 SSE 文本。解码器负责合并增量并拒绝截断的响应。 |
 | `stream(ctx)` | 支持流式转发时必须实现。接收 SSE 的 `event`、`data` 字符串、上次保存的 `state`（若有）和 `eof`。返回 `null`，或包含可选 `chunk`（OpenAI Chat chunk）与 `state`（传给下一事件的 JSON 值）的对象。正常结束时代理发送终止标记；转换失败会中断已提交的流，不切换上游。 |
 | `models(provider, ctx)` | 可选。返回模型 ID 数组供管理探测，`provider.provider` 是中转站 ID，`provider.model_ids` 是已配置的模型。也可以在清单里声明 `models_path`，用于探测 OpenAI 形态的模型列表。 |
 

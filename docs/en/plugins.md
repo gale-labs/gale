@@ -34,7 +34,7 @@ For comparison, Magpie keeps its [community source in `packages/`](https://githu
 
 ## Provider authorization and management actions
 
-Start from the [OAuth Provider example](../../examples/plugins/example-oauth-provider/). It uses reserved `.test` domains and does not connect to a live provider. The service must allow public third-party OAuth clients and support authorization code flow with PKCE S256 and Bearer tokens. The `login` object accepts:
+Start from the [OAuth Provider example](../../examples/plugins/example-oauth-provider/). It uses reserved `.test` domains and does not connect to a live provider. For the default flow, the service must allow public third-party OAuth clients and support authorization code flow with PKCE S256 and Bearer tokens. The `login` object accepts:
 
 | Field | Purpose |
 |---|---|
@@ -43,8 +43,17 @@ Start from the [OAuth Provider example](../../examples/plugins/example-oauth-pro
 | `client_id`, `scope` | Registered public client ID and optional scopes. Client secrets are not supported. |
 | `redirect_uri` | Registered HTTP loopback callback with an explicit port and path. The user pastes the full URL after authorization; gale does not bind the callback port. |
 | `base_url`, `chat_path` | Fixed HTTPS upstream and chat path. Every provider preset must use the same `base_url`, and `encode` must return the declared `chat_path`. An optional top-level `models_path` can probe the model list. |
+| `mode` | Defaults to PKCE with a callback. For `"poll"`, keep `type: "oauth2_pkce"`, omit `authorize_url` and `redirect_uri`, and optionally omit `client_id`. |
+| `state_url` | Required for polling. A fixed HTTPS endpoint that starts sign-in. The optional HTTPS `account_url` is reserved and currently unused. |
+| `refresh_mode` | Optional. Empty is the standard refresh request (`grant_type=refresh_token` in the form body). `header` means the service reads the refresh token from a header, and requires `refresh_header`. `none` never renews; the access token is used until it expires. |
+| `refresh_header` | The header name for `refresh_mode: "header"`. Letters, digits and hyphens only. |
+| `refresh_extra` | Optional fixed form fields the refresh request needs, at most 16 string pairs. Constants only, never a credential. |
 
-Install and enable the plugin, then choose **Log in** or **Reconnect** in its native console row. The login dialog shows the authorization address and a **Copy address** button; after authorizing in an external browser, paste the callback URL into the dialog and choose **Complete**. Check the authorization, token, and upstream endpoints before proceeding. After signing in, add the relay through **Providers → Add from plugin**. Keep the declared URL and leave custom keys and headers empty. Each plugin has one in-memory credential. The host refreshes it near expiration when the service supplies a refresh token. Changing the login declaration, disabling or removing the plugin, or stopping the proxy invalidates the stored credential. **Cancel login** abandons the pending authorization without storing a credential.
+Install and enable the plugin, then choose **Log in** or **Reconnect** in its native console row. The login dialog shows the authorization address and a **Copy address** button. In the default flow, after authorizing in an external browser, paste the callback URL into the dialog and choose **Complete**. Check the authorization, token, and upstream endpoints before proceeding. After signing in, add the relay through **Providers → Add from plugin**. Keep the declared URL and leave custom keys and headers empty. Each plugin has one in-memory credential. The host refreshes it near expiration when the service supplies a refresh token. Changing the login declaration, disabling or removing the plugin, or stopping the proxy invalidates the stored credential. **Cancel login** abandons the pending authorization without storing a credential.
+
+**Polling sign-in (`login.mode: "poll"`)**. The host sends `POST {}` to `state_url` and reads `state` and an HTTPS `authUrl`. Open that address in a browser, approve access and leave the dialog open. No callback is needed. The desktop checks every three seconds for up to five minutes. Each check sends `GET token_url?state=…` from the host. HTTP 202, 204 or a 200 JSON object without `accessToken` means pending. Success requires `accessToken` and a positive integer `expiresIn` in seconds, with an optional `refreshToken`. Refresh responses still use standard OAuth fields.
+
+Set `ui.page: true` and provide `ui.title` to add a sidebar page when the plugin is enabled. This page edits and saves the same plugin options.
 
 In `ui`, `actions` can declare a `key`, `label`, `method` (`GET` or `POST`), a fixed relative `path`, and optional `results` containing a `key` and `label` for each top-level field. The native plugin row draws one button per declared action. Actions do not submit form data; a `POST` button first changes to **Confirm**, then sends an empty JSON object. The host returns only declared numeric or boolean values, not the raw upstream body. Paths cannot contain query parameters or escapes, and redirects are disabled. Neither console input nor plugin code can select the action destination. This API does not implement WorkBuddy's private login, device flows, client impersonation, or account pools.
 
@@ -163,8 +172,8 @@ Provider hooks receive `request_id`, `kind`, `ingress_protocol`, `model`, `strea
 
 | Export | Input and return value |
 |---|---|
-| `encode(ctx)` | Receives an OpenAI Chat `body` with the upstream model set. Return `{path: "/generate", body: {...}}`; the path must stay on the configured upstream. |
-| `decode(ctx)` | Receives the successful upstream response's `status` and JSON `body`. Return an OpenAI Chat completion object, which the proxy converts back to the client's protocol. |
+| `encode(ctx, env)` | Receives the request, with `ctx.body` already set to the upstream model. Return `{path: "/generate", body: {...}, headers?: {...}}`; the path must stay on the configured upstream. `headers` can add per-request values (a session id, `Accept`), but never a credential or a transport framing header (`Authorization`, `X-Api-Key`, `Cookie`, `Host`, `Content-Length` are refused): names and values must be single-line printable ASCII, at most 32 headers. `env` supplies `options`, `state`, `random_id`, `ids` (8 fresh 32-character hex strings) and `now` (Unix seconds) — a module scope gets no entropy and no clock from QuickJS, so a protocol needing per-request values reads them here. |
+| `decode(ctx)` | Receives the successful upstream response's `status` and JSON `body`. Return an OpenAI Chat completion object, which the proxy converts back to the client's protocol. For a buffered client receiving `text/event-stream` from the upstream, `ctx.body` is null and `ctx.sse` holds the complete SSE text. The decoder must assemble the completion and reject truncated streams. |
 | `stream(ctx)` | Optional; required for streaming. Receives the SSE `event` and `data` string, previous `state` if set, and `eof`. Return `null` or an object with optional `chunk` (an OpenAI Chat chunk) and `state` (a JSON value to pass to the next event). The proxy emits the stream terminator after successful completion. A conversion failure aborts a committed stream without trying another provider. |
 | `models(provider, ctx)` | Optional. Return an array of model IDs for the admin probe. `provider.provider` is the configured relay ID and `provider.model_ids` lists the configured models. Alternatively, set `models_path` in the manifest to probe an OpenAI-style model list. |
 

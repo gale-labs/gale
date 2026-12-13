@@ -491,6 +491,7 @@ curl http://127.0.0.1:8787/v1/images/generations \
 - `POST /__gale/plugins` 额外接受 `auto_update`：`""`（跟随默认策略）、`"on"` 或 `"off"`，写入该插件的 `.gale-meta.json`，其他取值返回 422。插件列表因此新增 `version`、`source`、`official`、`auto_update`、`auto_update_effective`、`pinned`、`latest_version`、`update_available` 字段。默认策略为：`official` 或 `source == "gale"`、未 `pinned`、且插件已启用时才自动更新；显式 `on`/`off` 覆盖默认，`pinned` 永远优先。
 - **自动更新线程**：网关启动后每小时执行一次 `check-updates`（等价于 `apply_auto: true`），随 `stop()` 干净退出。设置 `GALE_NO_PLUGIN_AUTO_UPDATE` 可完全关闭该线程。
 - `POST /__gale/plugins/login/start`：以 `{ "provider": "插件 ID" }` 为启用的 OAuth 插件发起授权；Codex 专用插件沿用 `"codex"`。返回 `status: "pending"`、本地会话 `id`、授权 `url` 和预期的 `redirect_uri`。插件列表中的 `login` 和 `login_endpoints` 描述可用的授权方式和端点，不含凭据。
+- 若登录启动响应含 `"mode":"poll"`，每次向下述完成端点提交会话 ID 和 `"callback":""` 即检查一次。`pending` 表示继续等待，桌面端间隔三秒重试。
 - `POST /__gale/plugins/login/complete`：接受 `{ "id": "…", "callback": "完整回调 URL" }`，`status` 为 `connected`、`failed` 或 `expired`。`POST /__gale/plugins/login/cancel` 接受 `{ "id": "…" }`。同一时刻只允许一个授权会话，最多有效五分钟。登录接口沿用本地上传的鉴权与回环限制，不返回订阅凭据或账户标识。
 - `POST /__gale/plugins/action`：以 `{ "id": "插件 ID", "action": "操作 ID" }` 调用启用的 OAuth 插件所声明的管理操作。成功返回 `{ "values": {…} }`，只含声明的数值或布尔值。未知操作返回 404，无法取得凭据返回 409，上游失败返回 502。与登录相同的鉴权及回环限制；不接受目标地址、HTTP 方法或正文覆盖。
 
