@@ -23,6 +23,7 @@ path = "src/gale_core.cppm"
 # decoder on this side, and doing it here keeps the proxy from having to pass a
 # compressed body through while it inspects it for `usage`.
 httplib = { workspace = true, features = ["tls", "zlib"] }
+libarchive = "3.8.7"
 
 [dependencies.nlohmann]
 json.workspace = true

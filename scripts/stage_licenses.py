@@ -21,7 +21,9 @@ def stage(output: Path, runtime_sources: Path | None = None):
         'compat-x-glfw/3.4', 'compat-x-glad/0.0.0-651a425', 'compat-x-khrplatform/2026.05.31',
         'compat-x-opengl/2026.05.31', 'compat-x-x11/1.8.13', 'compat-x-xcb/1.17.0',
         'compat-x-xorgproto/2025.1', 'compat-x-zlib/1.3.2', 'xim-x-zlib/1.3.1',
-        'xim-x-libffi/3.4.4', 'xim-x-pcre2/10.42']
+        'xim-x-libffi/3.4.4', 'xim-x-pcre2/10.42',
+        'compat-x-libarchive/3.8.7', 'compat-x-bzip2/1.0.8', 'compat-x-lz4/1.10.0',
+        'compat-x-xz/5.8.3', 'compat-x-zstd/1.5.7']
     manifest = []
     def record(target):
         manifest.append({'path': target.relative_to(output).as_posix(),

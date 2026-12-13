@@ -26,6 +26,11 @@ Core/CLI dependencies below are linked statically unless noted.
 | `compat.CLI11` | 2.7.2 | BSD-3-Clause | · | ✔ | · |
 | `compat.openssl` | 3.5.1 | Apache-2.0 | ✔ | ✔ | ✔ |
 | `compat.zlib` | 1.3.2 | Zlib | ✔ | ✔ | ✔ |
+| `compat.libarchive` | 3.8.7 | BSD-2-Clause and other notices in upstream COPYING | ✔ | ✔ | ✔ |
+| `compat.bzip2` | 1.0.8 | bzip2-1.0.6 | ✔ | ✔ | ✔ |
+| `compat.lz4` | 1.10.0 | BSD-2-Clause (library) | ✔ | ✔ | ✔ |
+| `compat.xz` | 5.8.3 | 0BSD (liblzma) | ✔ | ✔ | ✔ |
+| `compat.zstd` | 1.5.7 | BSD-3-Clause (chosen from BSD/GPL alternatives) | ✔ | ✔ | ✔ |
 | `gale-js.quickjs-ng` | 0.17.0 | MIT, Unicode-3.0 | ✔ | ✔ | ✔ |
 | `huxerui` | 0.5.5, rev `f52ce2e05427740d3348ccb21885c50ad290370d` | MIT | · | · | ✔ |
 
