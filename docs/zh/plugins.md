@@ -23,6 +23,8 @@ gale plugin install model-map
 
 ## 开发与分享插件
 
+已有 Magpie 或 OpenCode 插件？先看 [用 AI Agent 迁移到 Gale](magpie-plugin-migration.md)，其中有可复制的提示词和项目 Skill。
+
 从仓库中的示例开始：要改写请求或响应，参考 [alias.middleware.js](../../examples/plugins/alias.middleware.js)；要接入非标准聊天 API，参考 [example-provider](../../examples/plugins/example-provider/)，其中 `gale.json` 声明入口和中转站预设，`index.mjs` 实现模型列表、请求编码、响应解码和流式转换。上游已支持 gale 内置协议时，日常自用直接配置中转站即可，不必为它另写一个协议插件。
 
 1. 在自己的仓库保存 `gale.json`、JavaScript ES 模块、README 和许可证。README 写明所需版本、如何取得凭据、支持哪些接口、模型如何发现，以及哪些行为用真实服务验证过。用包内相对路径导入，不能依赖 Node.js 或 Bun API。
@@ -85,11 +87,18 @@ Magpie 的做法可参考 [社区源码 `packages/`](https://github.com/magpie-c
 
 ## JavaScript 插件
 
-Linux、macOS 和 Windows 使用同一套 Magpie 风格的 ES 模块接口。QuickJS-ng 随程序构建，不需要额外安装 Node.js、Bun 或 QuickJS。CLI 可安装 UTF-8 编码的本地 `.js` / `.mjs` 文件或插件目录。安装不会执行脚本，也不会覆盖同 ID 的插件，请审查源码后手动启用。
+Gale 在 Linux、macOS 和 Windows 上自带 QuickJS-ng。打开 **插件 → 已安装 → 安装插件**，输入来源或选择本地文件、目录。命令行 `gale plugin add <来源>` 支持相同输入：
 
-运行 `gale plugin add <路径>` 选取单个脚本或解压后的插件目录。安装后插件会立即出现在列表中，无需重新加载。只上传 JavaScript 和根目录的插件清单；每个文件最多 512 KiB，整个插件最多 128 个文件及 4 MiB。不支持直接安装压缩包、npm 包名或远程地址。
+- 公开 npm 包名，支持 `@scope/name` 和可选的 `@版本`，默认使用 `latest`。
+- 公开 GitHub 仓库的 HTTPS 地址。默认取默认分支，可追加 `#ref` 指定不含斜杠的分支名、标签名或提交 SHA。插件不在仓库根目录时，可使用 GitHub 的 `/tree/<提交 SHA>/<目录>` 地址。
+- 本地 ZIP、UTF-8 编码的 `.js` / `.mjs` 文件或解包目录。ZIP 内可以直接放插件文件，也可以套一层目录。
+
+安装不会执行脚本、安装 npm 依赖或覆盖同 ID 的插件。插件默认禁用，请审查源码后手动启用。压缩包最大 16 MiB（GitHub 仓库压缩包最大 32 MiB）；只安装 JavaScript 和插件根目录清单，每个文件最大 512 KiB，最多 128 个文件、共 4 MiB。
 
 ```bash
+gale plugin add @magpie-community/middleware-model-map
+gale plugin add 'https://github.com/owner/plugin#v1.0.0'
+gale plugin add ./plugin.zip
 gale plugin add ./examples/plugins/alias.middleware.js
 # 在另一个终端运行 gale serve；与下列命令使用同一份配置
 gale plugin reload
@@ -102,7 +111,7 @@ gale plugin remove alias
 
 在 **插件 → 已安装** 点垃圾桶并确认，即可删除安装文件和插件设置。若还有启用的中转站引用它，先禁用这些中转站并应用配置。卸载不会删除中转站或路由，也不会从市场下架插件。删除 `codex-subscription` 会清除本进程中的订阅凭据。
 
-插件位于配置文件同级的 `plugins/<id>/`。在「已安装」点参数按钮可编辑插件的 `options`，也可使用 `gale plugin options <id> '<JSON 对象>'`。加载变更对新请求生效；执行中的请求保留原插件版本。包入口来自 `gale.json` 的 `entry`，或 Magpie 包 `package.json` 的 `magpie.middleware` / `magpie.gateway`；支持包内相对 ES 模块导入，不支持 CommonJS、Node/Bun API 或直接安装 npm/GitHub 地址。可用 `plugin add <本地包目录>` 安装社区中间件，例如 `@magpie-community/middleware-model-map` 的源码目录；这不是对整个 Magpie/OpenCode 插件生态的兼容承诺。
+插件位于配置文件同级的 `plugins/<id>/`。在「已安装」点参数按钮可编辑插件的 `options`，也可使用 `gale plugin options <id> '<JSON 对象>'`。加载变更对新请求生效；执行中的请求保留原插件版本。包入口来自 `gale.json` 的 `entry`，或 Magpie 包 `package.json` 的 `magpie.middleware` / `magpie.gateway`；支持包内相对 ES 模块导入，不支持 CommonJS、Node/Bun API 或通过包名导入依赖。并非所有 Magpie/OpenCode 插件都兼容。
 
 ### 配置表单与页面面板
 

@@ -85,11 +85,18 @@ Configure it under **Plugins → Installed**. The budget is global: every sessio
 
 ## JavaScript plugins
 
-Linux, macOS, and Windows use the same Magpie-style ES module API and bundle QuickJS-ng; no additional Node.js, Bun, or QuickJS installation is needed. Both the desktop console and CLI accept local UTF-8 `.js`/`.mjs` files and package directories. Installation does not run scripts or overwrite existing plugin IDs. Review the source before enabling a plugin.
+Gale bundles QuickJS-ng on Linux, macOS, and Windows. In **Plugins → Installed → Install plugin**, enter a source or pick a local file or directory. The same sources work with `gale plugin add <source>`:
 
-Run `gale plugin add <path>` to install a script or an unpacked plugin directory. The installed plugin appears in the list immediately, disabled. Only JavaScript files and root plugin manifests are uploaded. Limits are 512 KiB per file, 128 files, and 4 MiB total. Archives, npm package names, and remote URLs are not accepted.
+- Public npm package name, including scoped packages and an optional `@version`. The default is `latest`.
+- Public HTTPS GitHub repository URL. It uses the default branch unless you add `#ref` with a simple branch or tag name, or a commit SHA. For a plugin in a monorepo, use a GitHub `/tree/<commit-sha>/<directory>` link.
+- Local ZIP file, UTF-8 `.js` / `.mjs` file, or unpacked plugin directory. A ZIP can contain files at the root or inside a single enclosing folder.
+
+Installation does not execute package scripts, resolve npm dependencies, or overwrite existing plugin IDs. Review the code and enable the plugin manually. Archive downloads and local ZIPs are capped at 16 MiB (32 MiB for GitHub); the installed JavaScript and root plugin manifests are limited to 512 KiB per file, 128 files, and 4 MiB total.
 
 ```bash
+gale plugin add @magpie-community/middleware-model-map
+gale plugin add 'https://github.com/owner/plugin#v1.0.0'
+gale plugin add ./plugin.zip
 gale plugin add ./examples/plugins/alias.middleware.js
 # Run gale serve in another terminal using the same configuration.
 gale plugin reload
@@ -102,7 +109,7 @@ gale plugin remove alias
 
 In **Plugins → Installed**, select the trash icon and confirm to delete the installed files and plugin settings. Disable any relays still using the plugin and apply the configuration first. Removal does not delete relays or routes, or delist the plugin from the marketplace. Removing `codex-subscription` clears its subscription credentials from process memory.
 
-Plugins live in `plugins/<id>/` next to the configuration file. The desktop console can reload, toggle, and edit installed plugins. New requests see changes; in-flight requests keep their plugin snapshot. Package entry points come from `entry` in `gale.json` or `magpie.middleware` / `magpie.gateway` in `package.json`. Relative ES module imports inside the package are supported; CommonJS, Node/Bun APIs, and direct npm/GitHub installs are not. You can install community middleware such as `@magpie-community/middleware-model-map` from its source directory; this is not full Magpie/OpenCode ABI compatibility.
+Plugins live in `plugins/<id>/` next to the configuration file. The desktop console can reload, toggle, and edit installed plugins. New requests see changes; in-flight requests keep their plugin snapshot. Package entry points come from `entry` in `gale.json` or `magpie.middleware` / `magpie.gateway` in `package.json`. Relative ES module imports inside the package are supported. CommonJS, Node/Bun APIs and bare package imports are not. Not every Magpie/OpenCode plugin is compatible.
 
 ### Configuration forms and page panels
 

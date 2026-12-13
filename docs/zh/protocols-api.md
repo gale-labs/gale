@@ -481,7 +481,7 @@ curl http://127.0.0.1:8787/v1/images/generations \
 
 - `GET /__gale/plugins`：返回 `{ "supported": true, "plugins": [...] }`，每项包含 `id`、`enabled`、`provider`、`error`、`failures`、`options`、`strategies` 和已加载的 `providers` 预设，可选 `ui` 声明。`GET /__gale/config` 的 `plugin_panels` 返回启用插件的 `{ "id": "…", "slot": "routes", "title": "…" }` 面板元数据，不写入配置。
 - `POST /__gale/plugins`：按 `id` 更新已安装插件的 `enabled` 或 `options`。已声明的界面字段类型不匹配时返回 422；禁用仍被启用中转站引用的协议插件时返回 409。参数是管理界面可见的普通配置，请勿放置密钥。
-- `POST /__gale/plugins/install`：上传 JSON `{ "id": "可选", "folder": "可选目录名", "files": [{ "path": "index.mjs", "source": "…" }] }`。文件名为包内相对路径。成功返回 201、插件列表及 `installed` ID，插件默认禁用。同名返回 409。不带 API 密钥时仅允许回环监听和本地 Host；不接受远程地址。
+- `POST /__gale/plugins/install`：上传 JSON `{ "id": "可选", "folder": "可选目录名", "files": [{ "path": "index.mjs", "source": "…" }] }`。文件名为包内相对路径。成功返回 201、插件列表及 `installed` ID，插件默认禁用。同名返回 409。不带 API 密钥时仅允许回环监听和本地 Host。也可改传 `{"source":"@scope/name@版本","id":"可选"}`，来源只接受公开 npm 包名或 HTTPS GitHub 仓库地址，不能同时传 `files` 或 `folder`。网关不会读取调用方指定的本地路径；本地 ZIP 由客户端解包后上传插件文件。
 - `POST /__gale/plugins/reload`：重新读取本机插件目录。详见 [插件文档](plugins.md)。
 - `POST /__gale/plugins/remove`：用 `{ "id": "插件 ID" }` 卸载，沿用安装接口的鉴权与回环限制。成功返回已更新的插件列表；未知 ID 返回 404，有启用的中转站引用时返回 409。不会修改中转站或路由配置。`cleanup_pending: true` 表示已卸载，但有文件未能清理。
 - `GET /__gale/plugins/market`：返回插件市场目录 `{ "entries": [...], "offline": false }`。每项包含 `id`、`name`、`kind`、`version`、`source`、`official`、源码 `url`、双语 `summary` 和 `files`（`path`、`url`、`sha256`）。数据来自 `dist` 分支的 `index.json`（`version: 1`）与可选的 `tagged.json`，内存缓存 10 分钟；`?refresh=1` 强制重新拉取。索引不可达时 `offline: true` 并保留进程内最近一次成功获取的目录；首次启动且未获取过时返回空目录。已安装插件不依赖市场目录。`server.china_mirror` 为真时先走 jsDelivr。下载仅允许 `raw.githubusercontent.com`、`cdn.jsdelivr.net` 与回环地址。
