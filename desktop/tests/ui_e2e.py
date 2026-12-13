@@ -730,7 +730,7 @@ def verify_plugin_login(x11, display, mock, shots):
 
     # 8. A login is started on request and cancelled on request. Neither
     #    step may be reached by merely opening the page.
-    started = press(x11, display, mock, 678, 306,
+    started = press(x11, display, mock, 724, 306,
                     lambda r: r["path"].endswith("/plugins/login/start"), "login start")
     assert started["method"] == "POST", started["method"]
     # `/plugins/login/start` names the provider; only the later complete and
@@ -748,7 +748,7 @@ def verify_plugin_login(x11, display, mock, shots):
     # 8b. The native OAuth dialog is exercised all the way through: start,
     # read the address on screen, paste the callback, and complete. This
     # is the flow described in plugins.md — cancel alone is not enough.
-    started = press(x11, display, mock, 678, 306,
+    started = press(x11, display, mock, 724, 306,
                     lambda r: r["path"].endswith("/plugins/login/start"), "login start again")
     assert json.loads(started["body"])["provider"] == "claude-code", started["body"]
     settle(display)
@@ -768,7 +768,7 @@ def verify_plugin_login(x11, display, mock, shots):
         screenshot(display, os.path.join(shots, "13c-login-complete.png"))
 
     mock.polls = 0
-    press(x11, display, mock, 678, 306,
+    press(x11, display, mock, 724, 306,
           lambda r: r["path"].endswith("/plugins/login/start"), "poll login")
     settle(display)
     if shots:
@@ -1078,7 +1078,7 @@ def main():
             if shots:
                 screenshot(display, os.path.join(shots, "13e-installed.png"))
             start = len(mock.requests)
-            x11.click(535, 306)      # the enable switch on the first row
+            x11.click(610, 306)      # the enable switch on the first row
             deadline = time.time() + 5.0
             while time.time() < deadline and toggled is None:
                 for request in list(mock.requests[start:]):
