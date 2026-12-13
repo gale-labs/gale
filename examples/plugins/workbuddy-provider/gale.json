@@ -1,0 +1,53 @@
+{
+  "entry": "index.mjs",
+  "enabled": false,
+  "options": {
+    "system_prompt": "You are a helpful assistant.",
+    "models": "global:deepseek-v4.1-flash",
+    "include_usage": true
+  },
+  "ui": {
+    "title": {
+      "en": "WorkBuddy",
+      "zh": "WorkBuddy"
+    },
+    "page": true,
+    "fields": [
+      {
+        "key": "system_prompt",
+        "type": "text",
+        "label": {
+          "en": "Direct API · fallback system prompt",
+          "zh": "直连 · 默认系统提示词"
+        }
+      },
+      {
+        "key": "models",
+        "type": "text",
+        "label": {
+          "en": "Direct API · model IDs for discovery (comma-separated)",
+          "zh": "直连 · 探测模型列表（英文逗号分隔，留空沿用中转站配置）"
+        }
+      },
+      {
+        "key": "include_usage",
+        "type": "boolean",
+        "label": {
+          "en": "Request final token usage",
+          "zh": "请求返回用量统计"
+        }
+      }
+    ]
+  },
+  "providers": [
+    {
+      "id": "workbuddy-ai",
+      "name": "WorkBuddy AI",
+      "base_url": "https://www.workbuddy.ai",
+      "models": [
+        "global:deepseek-v4.1-flash"
+      ],
+      "supports_stream": true
+    }
+  ]
+}
