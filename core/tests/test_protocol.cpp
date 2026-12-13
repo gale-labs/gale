@@ -215,6 +215,47 @@ void testGeminiAdaptation() {
     LR_CHECK(adapted_resp.find(R"("prompt_tokens":15)") != std::string::npos);
     LR_CHECK(adapted_resp.find(R"("completion_tokens":10)") != std::string::npos);
     LR_CHECK(adapted_resp.find(R"("total_tokens":25)") != std::string::npos);
+
+    // Tool use survives the round trip in both directions. Without the request
+    // half the model is never told a tool exists; without the response half the
+    // functionCall is dropped and a tool-using turn arrives as an empty answer.
+    std::string tool_req = R"({
+        "model": "gemini-1.5-pro",
+        "messages": [
+            {"role": "user", "content": "read /etc/hostname"},
+            {"role": "assistant", "content": null,
+             "tool_calls": [{"id": "call_1", "type": "function",
+                             "function": {"name": "read", "arguments": "{\"path\":\"/etc/hostname\"}"}}]},
+            {"role": "tool", "tool_call_id": "call_1", "name": "read", "content": "myhost"}
+        ],
+        "tools": [{"type": "function", "function": {
+            "name": "read", "description": "read a file",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}},
+                           "required": ["path"]}}}]
+    })";
+    const json tool_adapted = json::parse(adaptChatRequest(provider, "gemini-1.5-pro", tool_req, false));
+    LR_CHECK(tool_adapted.contains("tools"));
+    LR_CHECK(tool_adapted["tools"][0]["functionDeclarations"][0]["name"] == "read");
+    LR_CHECK(tool_adapted["tools"][0]["functionDeclarations"][0]["parameters"].contains("properties"));
+    LR_CHECK_MSG(tool_adapted.dump().find(R"("functionCall")") != std::string::npos,
+                 "the assistant turn's tool_call must become a functionCall part");
+    LR_CHECK_MSG(tool_adapted.dump().find(R"("functionResponse")") != std::string::npos,
+                 "the tool result must become a functionResponse part");
+    LR_CHECK(tool_adapted.dump().find("/etc/hostname") != std::string::npos);
+
+    std::string gemini_tool_resp = R"({
+        "candidates": [{"content": {"parts": [{"functionCall": {
+            "name": "read", "args": {"path": "/etc/hostname"}, "id": "call_9"}}],
+            "role": "model"}, "finishReason": "STOP"}],
+        "usageMetadata": {"promptTokenCount": 20, "candidatesTokenCount": 5, "totalTokenCount": 25}
+    })";
+    const json tool_resp = json::parse(adaptChatResponse(provider, gemini_tool_resp, "gemini-1.5-pro"));
+    LR_CHECK(tool_resp["choices"][0]["finish_reason"] == "tool_calls");
+    LR_CHECK(tool_resp["choices"][0]["message"].contains("tool_calls"));
+    LR_CHECK(tool_resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "read");
+    LR_CHECK_MSG(tool_resp["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].get<std::string>()
+                     .find("/etc/hostname") != std::string::npos,
+                 "the arguments must be JSON text, not an object");
 }
 
 void testOpenAiResponsesAdaptation() {
@@ -727,6 +768,42 @@ void testStreamProtocolAdapterGemini() {
     LR_CHECK(out2.find("data: [DONE]\n\n") != std::string::npos);
 
     LR_CHECK_EQ(adapter.finish(), "");
+
+    // A streamed functionCall must reach the client as tool_calls, otherwise a
+    // tool-using turn looks like a stream that ended with nothing in it.
+    StreamProtocolAdapter tool_adapter(provider, "gemini-1.5-pro", "req_gem_tool");
+    std::string tool_chunk =
+        "data: {\"candidates\": [{\"content\": {\"parts\": [{\"functionCall\": "
+        "{\"name\": \"read\", \"args\": {\"path\": \"/etc/hostname\"}, \"id\": \"call_7\"}}], "
+        "\"role\": \"model\"}, \"finishReason\": \"STOP\"}]}\n\n";
+    std::string tool_out = tool_adapter.feed(tool_chunk);
+    LR_CHECK_MSG(tool_out.find(R"("tool_calls")") != std::string::npos,
+                 "a streamed functionCall must become a tool_calls delta");
+    LR_CHECK(tool_out.find(R"("name":"read")") != std::string::npos);
+    LR_CHECK_MSG(tool_out.find("/etc/hostname") != std::string::npos,
+                 "the arguments must be JSON text so the client can parse them");
+    LR_CHECK(tool_out.find(R"("finish_reason":"tool_calls")") != std::string::npos);
+    LR_CHECK(tool_out.find("data: [DONE]\n\n") != std::string::npos);
+
+    // Parallel tool calls across separate SSE events must get distinct indices;
+    // reusing index 0 merges their arguments into broken JSON like `{...}{...}`.
+    StreamProtocolAdapter multi_adapter("gemini", "openai_responses", "gemini-1.5-pro", "req_gem_multi");
+    std::string multi_out;
+    multi_out += multi_adapter.feed(
+        "data: {\"candidates\": [{\"content\": {\"parts\": [{\"functionCall\": "
+        "{\"name\": \"read\", \"args\": {\"path\": \"/a\"}, \"id\": \"call_a\"}}], \"role\": \"model\"}}]}\n\n");
+    multi_out += multi_adapter.feed(
+        "data: {\"candidates\": [{\"content\": {\"parts\": [{\"functionCall\": "
+        "{\"name\": \"bash\", \"args\": {\"command\": \"ls\"}, \"id\": \"call_b\"}}], \"role\": \"model\"}}]}\n\n");
+    multi_out += multi_adapter.feed(
+        "data: {\"candidates\": [{\"content\": {\"parts\": []}, \"finishReason\": \"STOP\"}]}\n\n");
+    LR_CHECK_MSG(multi_out.find(R"("id":"fc_req_gem_multi_0")") != std::string::npos &&
+                     multi_out.find(R"("id":"fc_req_gem_multi_1")") != std::string::npos,
+                 "separate Gemini functionCall chunks must emit distinct function_call items");
+    LR_CHECK_MSG(multi_out.find(R"("name":"readbash")") == std::string::npos,
+                 "second tool call must not concatenate onto the first call's name");
+    LR_CHECK_MSG(multi_out.find(R"({"path":"/a"}{"command":"ls"})") == std::string::npos,
+                 "second tool call must not concatenate onto the first call's arguments");
 }
 
 void testStreamProtocolAdapterOpenAiPassthrough() {

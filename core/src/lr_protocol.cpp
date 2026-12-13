@@ -586,6 +586,25 @@ std::string adaptChatRequest(const ProviderConfig &provider,
                     if (m.contains("content") && m["content"].is_string()) {
                         system_inst = {{"parts", {{{"text", m["content"].get<std::string>()}}}}};
                     }
+                } else if (role == "tool") {
+                    // A tool result is a functionResponse part and belongs to the
+                    // user turn that answers the call. Dropping it left the model
+                    // seeing its own functionCall with no result behind it.
+                    const std::string result = m.contains("content") && m["content"].is_string()
+                                                   ? m["content"].get<std::string>()
+                                                   : dumpJson(m.value("content", json::object()));
+                    json response_body = json::object();
+                    response_body["result"] = result;
+                    json function_response = json::object();
+                    function_response["name"] = m.value("name", "");
+                    function_response["response"] = std::move(response_body);
+                    json part = json::object();
+                    part["functionResponse"] = std::move(function_response);
+                    if (!contents.empty() && contents.back().value("role", "") == "user") {
+                        contents.back()["parts"].push_back(std::move(part));
+                    } else {
+                        contents.push_back({{"role", "user"}, {"parts", json::array({std::move(part)})}});
+                    }
                 } else {
                     std::string gemini_role = (role == "assistant") ? "model" : "user";
                     json parts = json::array();
@@ -600,6 +619,19 @@ std::string adaptChatRequest(const ProviderConfig &provider,
                             }
                         }
                     }
+                    if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
+                        for (const auto &tc : m["tool_calls"]) {
+                            if (!tc.is_object() || !tc.contains("function")) continue;
+                            const auto &fn = tc["function"];
+                            json args = fn.contains("arguments") && fn["arguments"].is_string()
+                                            ? json::parse(fn["arguments"].get<std::string>(), nullptr, false)
+                                            : json::object();
+                            json call_part = json::object();
+                            call_part["name"] = fn.value("name", "");
+                            call_part["args"] = args.is_object() ? args : json::object();
+                            parts.push_back({{"functionCall", std::move(call_part)}});
+                        }
+                    }
                     if (!parts.empty()) {
                         contents.push_back({{"role", gemini_role}, {"parts", parts}});
                     }
@@ -612,6 +644,27 @@ std::string adaptChatRequest(const ProviderConfig &provider,
         gemini["contents"] = contents;
         if (!system_inst.empty()) {
             gemini["systemInstruction"] = system_inst;
+        }
+
+        // Without these the model is never told a tool exists, so it answers
+        // "I have no way to read files" instead of calling one.
+        if (req.contains("tools") && req["tools"].is_array() && !req["tools"].empty()) {
+            json decls = json::array();
+            for (const auto &t : req["tools"]) {
+                if (!t.is_object() || !t.contains("function") || !t["function"].is_object()) continue;
+                const auto &fn = t["function"];
+                json decl = {{"name", fn.value("name", "")}};
+                if (fn.contains("description") && fn["description"].is_string()) {
+                    decl["description"] = fn["description"];
+                }
+                if (fn.contains("parameters") && fn["parameters"].is_object()) {
+                    decl["parameters"] = fn["parameters"];
+                }
+                decls.push_back(std::move(decl));
+            }
+            if (!decls.empty()) {
+                gemini["tools"] = json::array({{{"functionDeclarations", std::move(decls)}}});
+            }
         }
 
         json gen_config = json::object();
@@ -1017,11 +1070,24 @@ std::string adaptChatResponse(const ProviderConfig &provider,
         message["role"] = "assistant";
         std::string text_content;
         std::string reasoning_content;
+        json tool_calls = json::array();
 
         if (root.contains("candidates") && root["candidates"].is_array() && !root["candidates"].empty()) {
             const auto &cand = root["candidates"][0];
             if (cand.contains("content") && cand["content"].contains("parts")) {
                 for (const auto &p : cand["content"]["parts"]) {
+                    // A functionCall part carries no text, and skipping it is
+                    // what made a tool-using answer arrive as an empty turn.
+                    if (p.contains("functionCall") && p["functionCall"].is_object()) {
+                        const auto &fc = p["functionCall"];
+                        json call = json::object();
+                        call["id"] = fc.value("id", "call_" + hexId(8));
+                        call["type"] = "function";
+                        call["function"] = {{"name", fc.value("name", "")},
+                                           {"arguments", fc.contains("args") ? dumpJson(fc["args"]) : "{}"}};
+                        tool_calls.push_back(std::move(call));
+                        continue;
+                    }
                     if (!p.contains("text")) {
                         continue;
                     }
@@ -1036,15 +1102,17 @@ std::string adaptChatResponse(const ProviderConfig &provider,
                 }
             }
             std::string finish = cand.value("finishReason", "STOP");
-            if (finish == "STOP") choice["finish_reason"] = "stop";
-            else if (finish == "MAX_TOKENS") choice["finish_reason"] = "length";
-            else choice["finish_reason"] = "stop";
+            if (finish == "MAX_TOKENS") choice["finish_reason"] = "length";
+            else choice["finish_reason"] = tool_calls.empty() ? "stop" : "tool_calls";
         } else {
             choice["finish_reason"] = "stop";
         }
         message["content"] = text_content;
         if (!reasoning_content.empty()) {
             message["reasoning_content"] = reasoning_content;
+        }
+        if (!tool_calls.empty()) {
+            message["tool_calls"] = std::move(tool_calls);
         }
         choice["message"] = message;
 
@@ -2082,6 +2150,20 @@ public:
                         const auto &cand = data["candidates"][0];
                         if (cand.contains("content") && cand["content"].contains("parts")) {
                             for (const auto &p : cand["content"]["parts"]) {
+                                // A functionCall carries no text; dropping it here
+                                // left the client with an empty stream and no
+                                // tool call to act on.
+                                if (p.contains("functionCall") && p["functionCall"].is_object()) {
+                                    const auto &fc = p["functionCall"];
+                                    json call = json::object();
+                                    call["index"] = tool_index_++;
+                                    call["id"] = fc.value("id", "call_" + hexId(8));
+                                    call["type"] = "function";
+                                    call["function"] = {{"name", fc.value("name", "")},
+                                                       {"arguments", fc.contains("args") ? dumpJson(fc["args"]) : "{}"}};
+                                    tool_calls_delta.push_back(std::move(call));
+                                    continue;
+                                }
                                 if (!p.contains("text")) {
                                     continue;
                                 }
@@ -2095,6 +2177,7 @@ public:
                         if (cand.contains("finishReason") && cand["finishReason"].is_string()) {
                             std::string fr = cand["finishReason"].get<std::string>();
                             finish_reason = (fr == "MAX_TOKENS") ? "length" : "stop";
+                            if (tool_index_ > 0) finish_reason = "tool_calls";
                             is_done = true;
                         }
                     }
@@ -2323,11 +2406,24 @@ public:
                 for (const auto &call : tool_calls_delta) appendChatCall(out, call);
                 if (is_done) out += completeResponse();
             } else if (to_proto_ == "gemini") {
-                if (!text_delta.empty()) {
+                json parts = json::array();
+                if (!text_delta.empty()) parts.push_back({{"text", text_delta}});
+                for (const auto &call : tool_calls_delta) {
+                    if (!call.contains("function")) continue;
+                    const auto &fn = call["function"];
+                    json args = fn.contains("arguments") && fn["arguments"].is_string()
+                                    ? json::parse(fn["arguments"].get<std::string>(), nullptr, false)
+                                    : json::object();
+                    json call_part = json::object();
+                    call_part["name"] = fn.value("name", "");
+                    call_part["args"] = args.is_object() ? args : json::object();
+                    parts.push_back({{"functionCall", std::move(call_part)}});
+                }
+                if (!parts.empty()) {
                     json gem = {
                         {"candidates", json::array({
                             {
-                                {"content", {{"parts", json::array({ {{"text", text_delta}} })}, {"role", "model"}}},
+                                {"content", {{"parts", std::move(parts)}, {"role", "model"}}},
                                 {"index", 0}
                             }
                         })}
