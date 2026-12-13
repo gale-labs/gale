@@ -121,6 +121,56 @@ int main() {
     ::setenv("GALE_LANG", "en", 1);
 #endif
 
+    LR_GROUP("new relay defaults use only the URL host");
+    {
+        Provider existing;
+        existing.id = "api-anthropic-com";
+        const auto relay = suggestRelay("https://API.Anthropic.com:443/v1?key=private", {existing});
+        LR_CHECK_EQ(relay.id, "api-anthropic-com-2");
+        LR_CHECK_EQ(relay.protocol, "anthropic");
+        LR_CHECK_EQ(suggestRelay("https://generativelanguage.googleapis.com", {}).protocol, "gemini");
+        LR_CHECK_EQ(suggestRelay("https://example.org/api.anthropic.com", {}).protocol, "openai");
+        LR_CHECK_EQ(suggestRelay("https://user:pass@example.org", {}).id, "");
+        LR_CHECK_EQ(normalizeRelayUrl("  relay.example/v1/chat/completions\n"),
+                    "https://relay.example/v1");
+        LR_CHECK_EQ(normalizeRelayUrl("localhost:11434/v1/"), "http://localhost:11434/v1");
+        LR_CHECK_EQ(normalizeRelayUrl("https://example.org/private/path"),
+                    "https://example.org/private/path");
+        LR_CHECK_EQ(normalizeRelayUrl("https://example.org/models?token=x"),
+                    "https://example.org/models?token=x");
+        LR_CHECK_EQ(normalizeRelayUrl(" \n\t"), "");
+    }
+
+    LR_GROUP("adding a relay can create routes without changing existing rules or secrets");
+    {
+        const std::string original = R"({"config":{"providers":[{"id":"old","api_key":"${OLD_KEY}"}],
+            "routes":[{"model":"gpt-*","targets":[{"provider":"old"}]}]}})";
+        ProviderDraft draft;
+        draft.id = "new";
+        draft.base_url = "https://relay.example/v1";
+        draft.api_key = "${NEW_KEY}";
+        draft.models = "gpt-4o\nnew-model\nnew-model";
+        const auto preview = routesForNewProvider(original, draft);
+        LR_CHECK_EQ(preview.proposals.size(), 1U);
+        LR_CHECK_EQ(preview.skipped, 1U);
+        std::string error;
+        const auto saved = Json::parse(addProviderWithRoutes(original, draft, true, error));
+        LR_CHECK_MSG(error.empty(), error);
+        const auto before = Json::parse(original);
+        LR_CHECK_MSG(saved["config"]["routes"][0] == before["config"]["routes"][0],
+                     saved["config"]["routes"].dump());
+        LR_CHECK_EQ(saved["config"]["routes"].size(), 2U);
+        LR_CHECK_EQ(saved["config"]["routes"][1]["model"].get<std::string>(), "new-model");
+        LR_CHECK_EQ(saved["config"]["routes"][1]["targets"][0]["provider"].get<std::string>(), "new");
+        LR_CHECK_EQ(saved["config"]["providers"][0]["api_key"].get<std::string>(), "${OLD_KEY}");
+        LR_CHECK_EQ(saved["config"]["providers"][1]["api_key"].get<std::string>(), "${NEW_KEY}");
+        const auto no_routes = Json::parse(addProviderWithRoutes(original, draft, false, error));
+        LR_CHECK_MSG(no_routes["config"]["routes"] == before["config"]["routes"], no_routes.dump());
+        const auto duplicate = addProviderWithRoutes(saved.dump(), draft, true, error);
+        LR_CHECK_MSG(!error.empty(), "duplicate relay must fail before adding routes");
+        LR_CHECK_MSG(Json::parse(duplicate) == saved, "failed addition must leave the document intact");
+    }
+
     // ── 1. authentication ──────────────────────────────────────────────────
     LR_GROUP("a refused request is reported as refused, not as an empty page");
     {

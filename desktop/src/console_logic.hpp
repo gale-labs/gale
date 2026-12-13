@@ -2974,6 +2974,73 @@ inline std::string uniqueProviderId(const std::vector<Provider> &providers, std:
 }
 
 // One relay's `enabled` flag, flipped in place. The card's switch saves at once,
+struct RelaySuggestion {
+    std::string id;
+    std::string protocol = "openai";
+};
+
+inline std::string normalizeRelayUrl(std::string_view input) {
+    const auto first = input.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos) {
+        return {};
+    }
+    std::string url{input.substr(first, input.find_last_not_of(" \t\r\n") - first + 1)};
+    if (!url.contains("://")) {
+        const auto host = url.substr(0, url.find_first_of(":/"));
+        const bool local = host == "localhost" || host == "127.0.0.1" || url.starts_with("[::1]");
+        url.insert(0, local ? "http://" : "https://");
+    }
+    // A copied request endpoint is useful input, while provider config stores its base.
+    if (!url.contains('?') && !url.contains('#')) {
+        while (url.ends_with('/')) {
+            url.pop_back();
+        }
+        for (const std::string_view endpoint : {"/chat/completions", "/responses", "/messages", "/models"}) {
+            if (url.ends_with(endpoint)) {
+                url.resize(url.size() - endpoint.size());
+                break;
+            }
+        }
+    }
+    return url;
+}
+
+// Only inspect the authority. Paths and query strings can contain private values.
+inline RelaySuggestion suggestRelay(std::string_view url, const std::vector<Provider> &providers) {
+    if (!url.starts_with("https://") && !url.starts_with("http://")) {
+        return {};
+    }
+    url.remove_prefix(url.find("://") + 3);
+    const auto authority = url.substr(0, url.find_first_of("/?#"));
+    if (authority.contains('@')) {
+        return {};
+    }
+    const auto host = authority.starts_with('[')
+                          ? lower(authority.substr(1, authority.find(']') - 1))
+                          : lower(authority.substr(0, authority.find(':')));
+    RelaySuggestion result;
+    if (host == "api.anthropic.com") {
+        result.protocol = "anthropic";
+    } else if (host == "generativelanguage.googleapis.com") {
+        result.protocol = "gemini";
+    }
+    for (char c : host) {
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+            result.id += c;
+        } else if (!result.id.empty() && result.id.back() != '-') {
+            result.id += '-';
+        }
+    }
+    if (result.id.ends_with('-')) {
+        result.id.pop_back();
+    }
+    if (!result.id.empty() &&
+        std::ranges::find(providers, result.id, &Provider::id) != providers.end()) {
+        result.id = uniqueProviderId(providers, result.id);
+    }
+    return result;
+}
+
 // so this writes the smallest possible change: every other field of every other
 // relay is re-sent exactly as the gateway sent it.
 inline std::string setProviderEnabled(std::string_view json, std::string_view id, bool enabled,
@@ -3447,6 +3514,14 @@ inline std::string mappingIssue(const std::vector<MappingProposal> &proposals,
 }
 
 inline std::string applyMapping(std::string_view json, const MappingPreview &preview,
+inline MappingPreview routesForNewProvider(std::string_view json, const ProviderDraft &draft) {
+    Provider provider;
+    provider.id = draft.id;
+    provider.enabled = draft.enabled;
+    provider.models = parseStringList(draft.models);
+    return buildMappingPreview({provider}, parsePage(2, 200, json).routes);
+}
+
                                 std::string &error) {
     error.clear();
     const Json root = Json::parse(json, nullptr, false);
@@ -3482,6 +3557,15 @@ inline std::string applyMapping(std::string_view json, const MappingPreview &pre
 }
 
 // A provider as the editor's initial draft: multi-value fields joined by
+inline std::string addProviderWithRoutes(std::string_view json, const ProviderDraft &draft,
+                                         bool create_routes, std::string &error) {
+    std::string document = addProvider(json, draft, error);
+    if (!error.empty() || !create_routes) {
+        return document;
+    }
+    return applyMapping(document, routesForNewProvider(json, draft), error);
+}
+
 // newlines, headers as `Name: value` lines. Round-tripping this back through
 // `addProvider`/`editProvider` reproduces the same document.
 inline ProviderDraft draftOf(const Provider &provider) {

@@ -141,6 +141,9 @@ class Mock:
                 # forgets, and "a rename survives the next save" would fail for
                 # a reason that has nothing to do with the window.
                 CONFIG["config"] = saved["config"]
+        if handler.command == "POST" and handler.path == "/__gale/probe":
+            return self.reply(handler, 200, {"reachable": True, "status": 200,
+                                             "latency_ms": 12, "models": ["already-routed", "fresh-model"]})
             return self.reply(handler, 200, {"ok": True, "saved": True})
         if handler.path == "/__gale/plugins/market/install":
             return self.reply(handler, 201, PLUGINS)
@@ -617,10 +620,57 @@ def window_env(display):
     return env
 
 
+def verify_relay_creation(x11, display, mock, shots):
+    """Detect models from an unsaved draft and save the relay with collision-safe routes."""
+    CONFIG["config"]["routes"].append({"model": "already-routed", "enabled": True,
+                                      "targets": [{"provider": "primary", "model": "gpt-4o"}]})
+    original_routes = json.loads(json.dumps(CONFIG["config"]["routes"]))
+    navigate(x11, display, mock, 249, "/__gale/config")
+    before_open = frame_value(display)
+    x11.click(863, 113)
+    wait_frame_change(display, before_open)
+    settle(display)
+    if shots:
+        screenshot(display, os.path.join(shots, "add-01-form.png"))
+    x11.click(200, 250)
+    x11.type("My Relay")
+    x11.click(650, 250)
+    x11.type("my-relay")
+    x11.click(400, 310)
+    x11.type("easy-relay.example/v1/chat/completions")
+    x11.click(400, 370)
+    x11.type("\u0024{NEW_RELAY_KEY}")
+    before_detection = frame_value(display)
+    detected = press(x11, display, mock, 460, 468,
+                     lambda r: r["path"] == "/__gale/probe", "draft model discovery")
+    request = json.loads(detected["body"])
+    assert request["base_url"] == "https://easy-relay.example/v1", request["base_url"]
+    assert request["api_key"] == "\u0024{NEW_RELAY_KEY}", "probe preserves the key reference"
+    wait_frame_change(display, before_detection)
+    settle(display)
+    if shots:
+        screenshot(display, os.path.join(shots, "add-02-models.png"))
+    saved = press(x11, display, mock, 849, 645,
+                  lambda r: r["method"] == "PUT", "save relay and routes")
+    config = json.loads(saved["body"])["config"]
+    relay = config["providers"][-1]
+    assert relay["id"] == "my-relay", relay["id"]
+    assert relay["name"] == "My Relay", relay["name"]
+    assert relay["models"] == ["already-routed", "fresh-model"], relay["models"]
+    assert relay["api_key"] == "\u0024{NEW_RELAY_KEY}"
+    assert config["providers"][1]["api_key"] == "\u0024{BACKUP_KEY}"
+    assert config["routes"][:-1] == original_routes, "existing routes survive unchanged"
+    route = config["routes"][-1]
+    assert route["model"] == "fresh-model", route
+    assert route["targets"] == [{"provider": relay["id"], "model": "fresh-model"}], route
+    print("PASS: relay detection, URL normalization, model selection, automatic routes and secret references")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary")
     parser.add_argument("--shots", default="")
+    parser.add_argument("--add-relay-only", action="store_true")
     args = parser.parse_args()
     shots = args.shots
     if shots:
