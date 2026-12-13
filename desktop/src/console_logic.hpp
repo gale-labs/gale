@@ -4192,9 +4192,9 @@ inline CacheReply parseCacheReply(int status, std::string_view body) {
     return out;
 }
 
-// ── plugins: install from a local path ──────────────────────────────────────
+// ── plugins: install from disk, npm or GitHub ──────────────────────────────────────
 
-// `POST /plugins/install` takes `{id?, folder?, files:{path: source}}`. The
+// `POST /plugins/install` takes `{id?, folder?, files:[{path, source}]}`. The
 // window reads the directory itself and sends its text files; there is no
 // server-side path access, so a remote console cannot make the gateway read a
 // file it was not given.
@@ -4207,11 +4207,11 @@ inline std::string pluginInstallRequest(std::string_view id, std::string_view fo
     if (!folder.empty()) {
         body["folder"] = folder;
     }
-    Json map = Json::object();
+    Json entries = Json::array();
     for (const auto &[path, source] : files) {
-        map[path] = source;
+        entries.push_back(Json{{"path", path}, {"source", source}});
     }
-    body["files"] = std::move(map);
+    body["files"] = std::move(entries);
     return body.dump();
 }
 

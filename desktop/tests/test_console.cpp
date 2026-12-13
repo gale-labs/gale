@@ -1494,8 +1494,9 @@ int main() {
         LR_CHECK_MSG(!parsed.is_discarded(), "the request is JSON");
         LR_CHECK_EQ(parsed["id"].get<std::string>(), std::string{"my-plugin"});
         LR_CHECK_EQ(parsed["files"].size(), std::size_t{2});
-        LR_CHECK_EQ(parsed["files"]["index.js"].get<std::string>(),
+        LR_CHECK_EQ(parsed["files"][0]["source"].get<std::string>(),
                     std::string{"export default {}"});
+        LR_CHECK_EQ(parsed["files"][0]["path"].get<std::string>(), std::string{"index.js"});
         LR_CHECK_MSG(!parsed.contains("folder"), "no empty folder key is sent");
 
         const std::string named = pluginInstallRequest({}, "from-disk", {{"a.js", "1"}});

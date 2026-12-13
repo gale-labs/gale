@@ -4100,6 +4100,25 @@ struct PluginInstall {
     std::optional<FileReference> source;
 };
 
+template <typename Source>
+Task<std::expected<std::vector<std::pair<std::string, std::string>>, std::string>> readPluginZipFile(Source file) {
+    auto opened = co_await file.OpenReadAsync();
+    if (!opened.Succeeded()) co_return std::unexpected(opened.Error().message);
+    auto stream = std::move(opened).Value();
+    Bytes bytes;
+    for (;;) {
+        auto chunk = co_await stream.ReadAsync(64 * 1024);
+        if (!chunk.Succeeded()) co_return std::unexpected(chunk.Error().message);
+        const auto &part = chunk.Value();
+        if (part.empty()) break;
+        if (part.size() > gale::kMaxPluginArchive - bytes.size()) {
+            co_return std::unexpected("Invalid or oversized plugin archive");
+        }
+        bytes.insert(bytes.end(), part.begin(), part.end());
+    }
+    co_return gale::readPluginZip(bytes);
+}
+
 [[huxerui::composable]]
 View PluginInstallCard(State<PluginInstall> install, State<std::string> key,
                        std::function<void()> on_changed) {
@@ -4113,23 +4132,27 @@ View PluginInstallCard(State<PluginInstall> install, State<std::string> key,
 
     return DialogCard(Column {
         SectionTitle(tr({"Install a plugin", "安装插件"}),
-                     tr({"Pick one `.js`/`.mjs` file or an unpacked directory. Its text is read here and "
-                         "sent to the gateway; the gateway never reads a path on its own.",
-                         "选择一个 `.js`/`.mjs` 文件或解包后的目录。文本内容在这里读取后发给网关；"
-                         "网关自己不会去读任何路径。"})),
+                     tr({"Enter an npm package name or a public GitHub repository URL, or choose a ZIP, "
+                         "JavaScript file, or unpacked directory. Plugins are installed disabled.",
+                         "输入 npm 包名或公开的 GitHub 仓库地址，或选择 ZIP、JavaScript 文件或解包目录。"
+                         "插件安装后默认禁用。"})),
         Row {
-            TextField(folder).Label(tr({"File or directory", "文件或目录"})).With(Grow())
-                .OnChanged([folder](const TextEditingValue &value) { folder = value; }),
+            TextField(folder).Label(tr({"Plugin source", "插件来源"})).With(Grow())
+                .OnChanged([folder, install](const TextEditingValue &value) {
+                    folder = value;
+                    if (value.text != install->folder) {
+                        install.Update([](PluginInstall &state) { state.source.reset(); });
+                    }
+                }),
             OutlinedBtn(
                 Button(tr({"Choose file...", "选择文件…"}))
                     .With(Enabled(picker->CanOpenFiles()))
                     .OnClick([=] {
-                        install.Update([](PluginInstall &state) { state.directory = false; });
                         tasks.Launch([=]() -> Task<void> {
                             std::optional<FileReference> chosen = co_await picker->OpenFileAsync(
-                                FilePickerFilter{.name = tr({"JavaScript plugin", "JavaScript 插件"}),
-                                                 .extensions = {"js", "mjs"},
-                                                 .content_types = {"text/javascript", "application/javascript"}});
+                                FilePickerFilter{.name = tr({"Plugin file", "插件文件"}),
+                                                 .extensions = {"js", "mjs", "zip"},
+                                                 .content_types = {"text/javascript", "application/javascript", "application/zip"}});
                             if (!chosen) {
                                 co_return;
                             }
@@ -4153,7 +4176,6 @@ View PluginInstallCard(State<PluginInstall> install, State<std::string> key,
                 Button(tr({"Choose folder...", "选择目录…"}))
                     .With(Enabled(picker->CanOpenDirectories(false)))
                     .OnClick([=] {
-                        install.Update([](PluginInstall &state) { state.directory = true; });
                         tasks.Launch([=]() -> Task<void> {
                             std::optional<FileReference> chosen = co_await picker->OpenDirectoryAsync();
                             if (!chosen) {
@@ -4202,19 +4224,31 @@ View PluginInstallCard(State<PluginInstall> install, State<std::string> key,
                     }
                     busy = true;
                     const std::optional<FileReference> source = install->source;
-                    const std::string path = folder->text;
-                    const bool is_directory = install->directory;
+                    const std::string path = gale::trim(folder->text);
+                    const bool remote = !source && gale::isRemotePluginSource(path) &&
+                        (path.contains("://") || !File{path}.Exists());
+                    const bool is_directory = !remote && (source ? install->directory : File{path}.IsDirectory());
                     install.Update([](PluginInstall &state) { state.error.clear(); });
                     tasks.Launch([=]() -> Task<void> {
                         // Reading is local; the request carries file contents so the
                         // gateway never resolves a path on its own.
                         std::vector<std::pair<std::string, std::string>> files;
-                        std::string problem;
+                        std::string problem, zip_folder;
                         const auto pluginFile = [](const std::string &name) {
                             return name.ends_with(".js") || name.ends_with(".mjs") ||
                                    name == "package.json" || name == "gale.json";
                         };
-                        if (source) {
+                        const auto lang = languageFlag() ? gale::i18n::Lang::Zh : gale::i18n::Lang::En;
+                        const auto filename = remote ? std::string{} : source ? source->Name() : File{path}.Name();
+                        if (remote) {
+                            // The gateway resolves only public npm and GitHub references.
+                        } else if (!is_directory && gale::toLower(filename).ends_with(".zip")) {
+                            zip_folder = filename.substr(0, filename.size() - 4);
+                            auto contents = source ? co_await readPluginZipFile(*source)
+                                                   : co_await readPluginZipFile(File{path});
+                            if (contents) files = std::move(*contents);
+                            else problem = gale::i18n::tr(contents.error(), lang);
+                        } else if (source) {
                             if (!is_directory) {
                                 const std::string name = source->Name();
                                 if (!name.ends_with(".js") && !name.ends_with(".mjs")) {
@@ -4279,7 +4313,7 @@ View PluginInstallCard(State<PluginInstall> install, State<std::string> key,
                                 }
                             }
                         }
-                        if (problem.empty() && files.empty()) {
+                        if (!remote && problem.empty() && files.empty()) {
                             problem = tr({"That path has no plugin files", "该路径下没有插件文件"});
                         }
                         if (!problem.empty()) {
@@ -4287,15 +4321,17 @@ View PluginInstallCard(State<PluginInstall> install, State<std::string> key,
                             install.Update([&](PluginInstall &state) { state.error = problem; });
                             co_return;
                         }
-                        Reply reply = co_await send(*http, credential, HttpMethod::Post,
-                                                    "/plugins/install",
-                                                    pluginInstallRequest(wanted, {}, files));
+                        const std::string body = remote ? Json{{"id", wanted}, {"source", path}}.dump()
+                                                        : pluginInstallRequest(wanted, zip_folder, files);
+                        Reply reply = co_await send(*http, credential, HttpMethod::Post, "/plugins/install", body);
                         busy = false;
                         if (!reply.ok()) {
+                            const auto error = Json::parse(reply.body, nullptr, false);
+                            const auto message = detail::text(detail::child(error, "error"), "message");
                             install.Update([&](PluginInstall &state) {
-                                state.error = reply.reachable()
-                                                  ? formatSaveReply(reply.status, reply.body)
-                                                  : reply.transport_error;
+                                state.error = !reply.reachable() ? reply.transport_error :
+                                    message.empty() ? formatSaveReply(reply.status, reply.body) :
+                                    std::string{gale::i18n::tr(message, lang)};
                             });
                             co_return;
                         }

@@ -23,8 +23,10 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 # ── the mock gateway ────────────────────────────────────────────────────────
@@ -144,7 +146,7 @@ class Mock:
         if handler.command == "POST" and handler.path == "/__gale/probe":
             return self.reply(handler, 200, {"reachable": True, "status": 200,
                                              "latency_ms": 12, "models": ["already-routed", "fresh-model"]})
-        if handler.path == "/__gale/plugins/market/install":
+        if handler.path in ("/__gale/plugins/market/install", "/__gale/plugins/install"):
             return self.reply(handler, 201, PLUGINS)
         if handler.path == "/__gale/plugins/check-updates":
             return self.reply(handler, 200, {"checked": [], "updated": [], "errors": [],
@@ -666,11 +668,39 @@ def verify_relay_creation(x11, display, mock, shots):
     print("PASS: relay detection, URL normalization, model selection, automatic routes and secret references")
 
 
+def verify_plugin_sources(x11, display, mock):
+    navigate(x11, display, mock, 380, "/__gale/plugins")
+    mock.wait_for(lambda r: r["path"] == "/__gale/plugins/market", what="market read")
+    settle(display)
+
+    def install(source):
+        before = frame_value(display)
+        x11.click(766, 111)  # Install plugin
+        wait_frame_change(display, before)
+        settle(display)
+        x11.click(310, 355)  # Plugin source
+        x11.type(source)
+        reply = press(x11, display, mock, 855, 470,
+                      lambda r: r["path"] == "/__gale/plugins/install", "plugin install")
+        assert reply["method"] == "POST"
+        return json.loads(reply["body"])
+
+    assert install("npm:example") == {"id": "", "source": "npm:example"}
+    with tempfile.TemporaryDirectory(prefix="gale-src-") as directory:
+        path = os.path.join(directory, "x.zip")
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("package/index.mjs", "export default {}")
+        body = install(path)
+        assert body == {"folder": "x", "files": [{"path": "index.mjs", "source": "export default {}"}]}, body
+    print("PASS: desktop installs from npm input and uploads ZIP contents without sending the local path")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary")
     parser.add_argument("--shots", default="")
     parser.add_argument("--add-relay-only", action="store_true")
+    parser.add_argument("--plugin-sources-only", action="store_true")
     args = parser.parse_args()
     shots = args.shots
     if shots:
@@ -719,6 +749,9 @@ def main():
         assert_no_fallback_paint(display, "simple overview")
         if shots:
             screenshot(display, os.path.join(shots, "03-overview.png"))
+        if args.plugin_sources_only:
+            verify_plugin_sources(x11, display, mock)
+            return
         if args.add_relay_only:
             verify_relay_creation(x11, display, mock, shots)
             return
