@@ -338,7 +338,7 @@ Task<PageData> loadPage(HttpClient &http, std::string key, std::size_t page) {
         out.error = reply.transport_error;
         co_return out;
     }
-    PageData out = parsePage(page, reply.status, reply.body);
+    PageData out = parsePage(page >= 6 ? 4 : page, reply.status, reply.body);
     // The plugin page shows the market beside the installed list. Both are read
     // in one load so the "installed" marker is decided from the same snapshot;
     // the market itself is read-only and never installs on its own.
@@ -4581,7 +4581,7 @@ View PluginFieldsForm(const std::vector<PluginField> &fields, State<std::vector<
 
 [[huxerui::composable]]
 View PluginOptionsCard(State<PluginOptions> editor, State<std::string> key,
-                       std::function<void()> on_changed) {
+                       std::function<void()> on_changed, bool standalone = false) {
     auto http = UseService<HttpClient>();
     auto busy = UseState(false);
     auto error = UseState(std::string{});
@@ -4687,7 +4687,7 @@ View PluginOptionsCard(State<PluginOptions> editor, State<std::string> key,
         editor->id == "model-map" ? View{MappingPreviewRow(text)} : View{},
         error->empty() ? View{} : ErrorText(error.Get()),
         Row {
-            OutlinedBtn(Button(tr({"Cancel", "取消"})).OnClick([=] {
+            standalone ? View{} : OutlinedBtn(Button(tr({"Cancel", "取消"})).OnClick([=] {
                 if (!busy) {
                     editor.Update([](PluginOptions &state) { state.open = false; });
                 }
@@ -4724,9 +4724,19 @@ View PluginOptionsCard(State<PluginOptions> editor, State<std::string> key,
     }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch)));
 }
 
+[[huxerui::composable]]
+View PluginPageEditor(Plugin plugin, State<std::string> key, std::function<void()> saved) {
+    auto editor = UseState(PluginOptions{.id = plugin.id, .options = plugin.options,
+        .fields = plugin.fields, .actions = plugin.actions, .form = !plugin.fields.empty()});
+    return ScrollView {
+        PluginOptionsCard(editor, key, saved, true),
+    }.With(ScrollBar(), Grow());
+}
+
 // ── plugins: login, cancel, status ──────────────────────────────────────────
 
 struct LoginFlow {
+    bool poll = false;
     bool open = false;
     std::string provider;
     std::string id;
@@ -4745,6 +4755,30 @@ View LoginCard(State<LoginFlow> flow, State<std::string> key, std::function<void
     const auto clipboard = UseApplication().Clipboard();
     const std::string credential = key;
 
+    Lifecycle([=] {
+        auto job = tasks.Launch([=]() -> Task<void> {
+            if (!flow->poll || flow->id.empty()) co_return;
+            const std::string id = flow->id;
+            while (flow->open && flow->id == id) {
+                co_await Delay(std::chrono::seconds(3));
+                if (!flow->open || flow->id != id || busy.Get()) continue;
+                Reply reply = co_await send(*http, credential, HttpMethod::Post,
+                                            "/plugins/login/complete", loginCompleteRequest(id, ""));
+                if (!flow->open || flow->id != id || busy.Get()) co_return;
+                const auto parsed = parseLoginReply(reply.status, reply.body);
+                if (parsed.error.empty() && parsed.status == "pending") continue;
+                flow.Update([&](LoginFlow &state) {
+                    state.error = parsed.error;
+                    state.status = parsed.status;
+                    state.open = parsed.status != "connected";
+                });
+                on_changed();
+                co_return;
+            }
+        });
+        return [job] { job.Cancel(); };
+    }, flow->poll, flow->id, flow->open);
+
     View status = Text(flow->status.empty() ? std::string{tr({"Waiting for the browser", "等待浏览器授权"})}
                                             : flow->status,
                        TextRole::Label);
@@ -4754,7 +4788,9 @@ View LoginCard(State<LoginFlow> flow, State<std::string> key, std::function<void
 
     return DialogCard(Column {
         SectionTitle(std::format("{} · {}", tr({"Plugin login", "插件登录"}), flow->provider),
-                     tr({"Open the address below, approve access, then paste the callback URL "
+                     flow->poll ? tr({"Open the address below and approve access. Gale checks every three seconds.",
+                                      "打开下面的地址并授权，Gale 每三秒检查一次登录状态。"})
+                                : tr({"Open the address below, approve access, then paste the callback URL "
                          "the browser was sent to. Nothing is read from the gateway until then.",
                          "打开下面的地址并授权，然后粘贴浏览器跳转到的回调地址。在此之前不会向网关读取任何内容。"})),
         SelectionArea {
@@ -4788,13 +4824,13 @@ View LoginCard(State<LoginFlow> flow, State<std::string> key, std::function<void
                       }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center));
                   }),
               }.With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Stretch)),
-        TextField(callback).Label(tr({"Callback URL", "回调地址"})).OnChanged(
+        flow->poll ? View{} : TextField(callback).Label(tr({"Callback URL", "回调地址"})).OnChanged(
             [callback](const TextEditingValue &value) { callback = value; }).Key("login-callback"),
         Row {
             OutlinedBtn(Button(tr({"Close", "关闭"})).OnClick([=] {
                 flow.Update([](LoginFlow &state) { state.open = false; });
             })),
-            Button(busy ? tr({"Finishing...", "处理中…"}) : tr({"Complete", "完成"}))
+            flow->poll ? View{} : Button(busy ? tr({"Finishing...", "处理中…"}) : tr({"Complete", "完成"}))
                 .With(Enabled(!busy && !flow->id.empty() && !callback->text.empty()))
                 .OnClick([=] {
                     if (busy) {
@@ -5037,6 +5073,7 @@ View PluginRow(const Plugin &plugin, State<std::string> key, State<LoginFlow> fl
                             busy = false;
                             const LoginReply parsed = parseLoginReply(reply.status, reply.body);
                             flow.Update([&](LoginFlow &state) {
+                                state.poll = parsed.poll;
                                 state.id = parsed.id;
                                 state.url = parsed.url;
                                 state.status = parsed.status;
@@ -5847,7 +5884,8 @@ View UpdatesPanel(const UpdateSnapshot &update, const Setting *auto_check_settin
 
 [[huxerui::composable]]
 View PageView(std::size_t index, State<std::string> key, State<std::array<std::size_t, 3>> counts,
-              State<int> warnings, State<GatewayState> gateway,
+              State<int> warnings, State<std::vector<PluginPage>> plugin_page_list,
+              State<GatewayState> gateway,
               State<std::size_t> settings_section, State<UpdateSnapshot> update_state,
               std::function<void(std::size_t)> on_navigate,
               std::function<void()> on_check_update,
@@ -5912,6 +5950,11 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
         warnings = static_cast<int>(page.issues.size()) +
                    (page.overview.breakers_open > 0 ? 1 : 0);
         gateway = gatewayState(page);
+        // The sidebar draws one destination per plugin page. Publishing here
+        // keeps the list and the page bodies from disagreeing after a reload.
+        if (!page.config_json.empty() && page.plugin_pages != plugin_page_list.Get()) {
+            plugin_page_list = page.plugin_pages;
+        }
     };
 
     Lifecycle(
@@ -5919,6 +5962,10 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
             busy = true;
             auto job = tasks.Launch([=]() -> Task<void> {
                 PageData loaded = co_await loadPage(*http, credential, index);
+                if (loaded.valid && loaded.config_json.empty() && (index == 0 || index == 4)) {
+                    Reply config = co_await send(*http, credential, HttpMethod::Get, "/config");
+                    if (config.status == 200) plugin_page_list = parsePage(1, config.status, config.body).plugin_pages;
+                }
                 publish(loaded);
                 data = std::move(loaded);
                 busy = false;
@@ -6428,6 +6475,25 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                                                        CrossAlign(CrossAxisAlignment::Stretch)),
                 }.With(ScrollBar(), Grow()),
             }.With(Spacing(14.0F), Grow(), CrossAlign(CrossAxisAlignment::Stretch));
+        } else if (index >= 6) {
+            // Everything past the fixed six is a plugin's own page. The body is
+            // the same options form the plugins page draws, opened on the one
+            // plugin that owns this destination: a second, divergent editor for
+            // the same settings is how the two get out of step.
+            const auto &list = plugin_page_list.Get();
+            const std::size_t slot = index - 6;
+            if (slot >= list.size()) {
+                body = ErrorText(tr({"This page is no longer available", "该页面已不存在"}));
+            } else {
+                const PluginPage owner = list[slot];
+                const auto found = std::ranges::find_if(data->plugins,
+                    [&owner](const Plugin &plugin) { return plugin.id == owner.id; });
+                if (found == data->plugins.end() || !found->enabled || !found->error.empty()) {
+                    body = ErrorText(tr({"This plugin is not available", "该插件当前不可用"}));
+                } else {
+                    body = PluginPageEditor(*found, key, saved).Key(found->id + ":" + found->options);
+                }
+            }
         } else {
             // Six sections live behind a left rail. The rail is inside the page
             // so the main sidebar keeps the six top-level destinations fixed.
@@ -6670,7 +6736,11 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
         }
     }
 
-    const std::string title = tr(pages[index]);
+    const std::string title = index < pages.size()
+        ? tr(pages[index])
+        : (index - pages.size() < plugin_page_list->size()
+               ? plugin_page_list->at(index - pages.size()).title
+               : std::string{"—"});
     Views header_row;
     header_row.Add(PageHeadline(title, {}).With(Grow()));
     if (index == 5) {
@@ -6887,7 +6957,7 @@ void InstallShell(ApplicationContext &context) {
 View Sidebar(State<std::size_t> selected, State<bool> dark, State<bool> chinese,
              State<std::array<std::size_t, 3>> counts, State<int> warnings,
              State<GatewayState> gateway, State<std::string> key,
-             State<UpdateSnapshot> update_state,
+             State<UpdateSnapshot> update_state, std::vector<PluginPage> plugin_pages,
              std::function<void()> on_service,
              std::function<void()> on_open_updates) {
     const ThemeSpec &theme = UseTheme();
@@ -6913,6 +6983,11 @@ View Sidebar(State<std::size_t> selected, State<bool> dark, State<bool> chinese,
             label += std::format("   \u26a0 {}", warnings.Get());
         }
         items.emplace_back(ImageVariant{icon(icons[i])}, label);
+    }
+    // One destination per plugin that declared `ui.page`, after the fixed six.
+    // The icon is generic: a plugin cannot ship artwork.
+    for (const auto &page : plugin_pages) {
+        items.emplace_back(ImageVariant{icon(Ico::Plugins)}, page.title);
     }
 
     const std::string address = consoleUrl(options.https, options.port);
@@ -7098,6 +7173,7 @@ View Console(State<bool> dark, State<bool> chinese) {
     auto key = UseState(std::string{});
     auto counts = UseState(std::array<std::size_t, 3>{});
     auto warnings = UseState(0);
+    auto plugin_pages = UseState(std::vector<PluginPage>{});
     auto gateway = UseState(GatewayState::Online);
     auto service = UseState(false);
     auto update_state = UseState(UpdateSnapshot{});
@@ -7208,13 +7284,14 @@ View Console(State<bool> dark, State<bool> chinese) {
 
     return Row {
         Sidebar(selected, dark, chinese, counts, warnings, gateway, key, update_state,
+                plugin_pages.Get(),
                 [service] { service = true; },
                 [selected, settings_section] {
                     settings_section = static_cast<std::size_t>(SettingsSection::Updates);
                     selected = std::size_t{5};
                 }),
         Divider(Axis::Vertical),
-        PageView(selected, key, counts, warnings, gateway, settings_section, update_state,
+        PageView(selected, key, counts, warnings, plugin_pages, gateway, settings_section, update_state,
                  [selected](std::size_t page) { selected = page; },
                  [triggerCheck] { triggerCheck(false); },
                  triggerInstall)

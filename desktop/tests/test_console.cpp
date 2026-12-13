@@ -369,6 +369,8 @@ int main() {
         // Reading a login state must never be a login: the page issues one GET
         // and nothing else, which `pagePath` is what guarantees.
         LR_CHECK_EQ(std::string{pagePath(4)}, std::string{"/plugins"});
+        LR_CHECK_EQ(std::string{pagePath(6)}, std::string{"/plugins"});
+        LR_CHECK_EQ(std::string{pagePath(7)}, std::string{"/plugins"});
     }
 
     // ── 6. settings ────────────────────────────────────────────────────────
@@ -791,6 +793,8 @@ int main() {
         LR_CHECK_EQ(started.status, std::string{"pending"});
         LR_CHECK_MSG(started.url.starts_with("https://"), "the authorize URL is returned");
         LR_CHECK_MSG(started.error.empty(), "a started login has no error");
+        const auto poll = parseLoginReply(200, R"({"id":"p","mode":"poll","status":"pending"})");
+        LR_CHECK_MSG(poll.poll && !started.poll, "poll and callback modes must remain distinct");
 
         const auto refused = parseLoginReply(409, R"({"error":"conflict","message":"A plugin login is already in progress"})");
         LR_CHECK_EQ(refused.error, std::string{"A plugin login is already in progress"});

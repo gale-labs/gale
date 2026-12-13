@@ -32,6 +32,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 # ── the mock gateway ────────────────────────────────────────────────────────
 
 CONFIG = {
+    "plugin_pages": [{"id": "claude-code", "title": {"en": "Fixture", "zh": "示例"}}],
     "path": "/tmp/gale-e2e/config.json",
     "exists": True,
     "config": {
@@ -118,6 +119,7 @@ class Mock:
         self.requests = []
         self.key = "test-key"
         self.lock = threading.Lock()
+        self.polls = None
         self.saved = None
 
     def handle(self, handler):
@@ -156,10 +158,16 @@ class Mock:
         if handler.path == "/__gale/plugins/remove":
             return self.reply(handler, 200, {"supported": True, "plugins": []})
         if handler.path == "/__gale/plugins/login/start":
+            if self.polls is not None:
+                return self.reply(handler, 200, dict(LOGIN, mode="poll", id="poll-id"))
             return self.reply(handler, 200, LOGIN)
         if handler.path == "/__gale/plugins/login/cancel":
             return self.reply(handler, 200, {"status": "signed_out"})
         if handler.path == "/__gale/plugins/login/complete":
+            if self.polls is not None:
+                self.polls += 1
+                if self.polls == 1:
+                    return self.reply(handler, 200, {"status": "pending"})
             return self.reply(handler, 200, {"status": "connected"})
         if handler.command == "POST" and handler.path == "/__gale/plugins":
             return self.reply(handler, 200, PLUGINS)
@@ -695,11 +703,94 @@ def verify_plugin_sources(x11, display, mock):
     print("PASS: desktop installs from npm input and uploads ZIP contents without sending the local path")
 
 
+def verify_plugin_login(x11, display, mock, shots):
+    navigate(x11, display, mock, 468, "/__gale/plugins")
+    if shots:
+        screenshot(display, os.path.join(shots, "11b-plugin-page.png"))
+
+    options = press(x11, display, mock, 858, 353,
+                    lambda r: r["method"] == "POST" and r["path"] == "/__gale/plugins",
+                    "standalone options save")
+    assert json.loads(options["body"]) == {"id": "claude-code", "options": {}}
+
+    # 7. Plugins: the installed list and the market are two reads, and the
+    #    market marks what is already installed instead of hiding it.
+    navigate(x11, display, mock, 380, "/__gale/plugins")
+    mock.wait_for(lambda r: r["path"] == "/__gale/plugins/market",
+                  what="market read")
+    settle(display)
+    # Opening the page reads the login state and nothing else. A login that
+    # started here would refresh a token the operator never asked for.
+    assert not [r for r in mock.requests if r["path"].endswith("/plugins/login/start")], \
+        "opening the plugin page must not start a login"
+    assert not [r for r in mock.requests if r["path"].endswith("/plugins/login/complete")], \
+        "opening the plugin page must not complete a login"
+    if shots:
+        screenshot(display, os.path.join(shots, "12-plugins.png"))
+
+    # 8. A login is started on request and cancelled on request. Neither
+    #    step may be reached by merely opening the page.
+    started = press(x11, display, mock, 678, 306,
+                    lambda r: r["path"].endswith("/plugins/login/start"), "login start")
+    assert started["method"] == "POST", started["method"]
+    # `/plugins/login/start` names the provider; only the later complete and
+    # cancel calls carry the session id the start answered with.
+    assert json.loads(started["body"])["provider"] == "claude-code", started["body"]
+    settle(display)
+    if shots:
+        screenshot(display, os.path.join(shots, "13-login-dialog.png"))
+
+    cancelled = press(x11, display, mock, 856, 476,
+                      lambda r: r["path"].endswith("/plugins/login/cancel"), "login cancel")
+    assert json.loads(cancelled["body"])["id"] == "s1", cancelled["body"]
+    settle(display)
+
+    # 8b. The native OAuth dialog is exercised all the way through: start,
+    # read the address on screen, paste the callback, and complete. This
+    # is the flow described in plugins.md — cancel alone is not enough.
+    started = press(x11, display, mock, 678, 306,
+                    lambda r: r["path"].endswith("/plugins/login/start"), "login start again")
+    assert json.loads(started["body"])["provider"] == "claude-code", started["body"]
+    settle(display)
+    x11.click(470, 428)          # the callback URL field in the login dialog
+    x11.type("http://127.0.0.1:1/cb?code=abc")
+    time.sleep(0.5)
+    if shots:
+        screenshot(display, os.path.join(shots, "13b-login-callback.png"))
+    completed = press(x11, display, mock, 145, 476,
+                      lambda r: r["path"].endswith("/plugins/login/complete"),
+                      "login complete")
+    assert json.loads(completed["body"])["id"] == "s1", completed["body"]
+    assert json.loads(completed["body"])["callback"] == "http://127.0.0.1:1/cb?code=abc", \
+        completed["body"]
+    settle(display)
+    if shots:
+        screenshot(display, os.path.join(shots, "13c-login-complete.png"))
+
+    mock.polls = 0
+    press(x11, display, mock, 678, 306,
+          lambda r: r["path"].endswith("/plugins/login/start"), "poll login")
+    settle(display)
+    if shots:
+        screenshot(display, os.path.join(shots, "13d-login-poll.png"))
+    deadline = time.time() + 12
+    while mock.polls < 2 and time.time() < deadline:
+        time.sleep(0.1)
+    assert mock.polls == 2, mock.polls
+    assert [json.loads(r["body"]) for r in mock.requests
+            if r["path"].endswith("/plugins/login/complete")][-2:] == [
+                {"id": "poll-id", "callback": ""}] * 2
+    mock.polls = None
+    settle(display)
+
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary")
     parser.add_argument("--shots", default="")
     parser.add_argument("--add-relay-only", action="store_true")
+    parser.add_argument("--plugin-login-only", action="store_true")
     parser.add_argument("--plugin-sources-only", action="store_true")
     args = parser.parse_args()
     shots = args.shots
@@ -749,6 +840,9 @@ def main():
         assert_no_fallback_paint(display, "simple overview")
         if shots:
             screenshot(display, os.path.join(shots, "03-overview.png"))
+        if args.plugin_login_only:
+            verify_plugin_login(x11, display, mock, shots)
+            return
         if args.plugin_sources_only:
             verify_plugin_sources(x11, display, mock)
             return
@@ -926,59 +1020,7 @@ def main():
         if shots:
             screenshot(display, os.path.join(shots, "11-logs-errors.png"))
 
-        # 7. Plugins: the installed list and the market are two reads, and the
-        #    market marks what is already installed instead of hiding it.
-        navigate(x11, display, mock, 380, "/__gale/plugins")
-        mock.wait_for(lambda r: r["path"] == "/__gale/plugins/market",
-                      what="market read")
-        settle(display)
-        # Opening the page reads the login state and nothing else. A login that
-        # started here would refresh a token the operator never asked for.
-        assert not [r for r in mock.requests if r["path"].endswith("/plugins/login/start")], \
-            "opening the plugin page must not start a login"
-        assert not [r for r in mock.requests if r["path"].endswith("/plugins/login/complete")], \
-            "opening the plugin page must not complete a login"
-        if shots:
-            screenshot(display, os.path.join(shots, "12-plugins.png"))
-
-        # 8. A login is started on request and cancelled on request. Neither
-        #    step may be reached by merely opening the page.
-        started = press(x11, display, mock, 730, 306,
-                        lambda r: r["path"].endswith("/plugins/login/start"), "login start")
-        assert started["method"] == "POST", started["method"]
-        # `/plugins/login/start` names the provider; only the later complete and
-        # cancel calls carry the session id the start answered with.
-        assert json.loads(started["body"])["provider"] == "claude-code", started["body"]
-        settle(display)
-        if shots:
-            screenshot(display, os.path.join(shots, "13-login-dialog.png"))
-
-        cancelled = press(x11, display, mock, 856, 476,
-                          lambda r: r["path"].endswith("/plugins/login/cancel"), "login cancel")
-        assert json.loads(cancelled["body"])["id"] == "s1", cancelled["body"]
-        settle(display)
-
-        # 8b. The native OAuth dialog is exercised all the way through: start,
-        # read the address on screen, paste the callback, and complete. This
-        # is the flow described in plugins.md — cancel alone is not enough.
-        started = press(x11, display, mock, 730, 306,
-                        lambda r: r["path"].endswith("/plugins/login/start"), "login start again")
-        assert json.loads(started["body"])["provider"] == "claude-code", started["body"]
-        settle(display)
-        x11.click(470, 428)          # the callback URL field in the login dialog
-        x11.type("http://127.0.0.1:1/cb?code=abc")
-        time.sleep(0.5)
-        if shots:
-            screenshot(display, os.path.join(shots, "13b-login-callback.png"))
-        completed = press(x11, display, mock, 145, 476,
-                          lambda r: r["path"].endswith("/plugins/login/complete"),
-                          "login complete")
-        assert json.loads(completed["body"])["id"] == "s1", completed["body"]
-        assert json.loads(completed["body"])["callback"] == "http://127.0.0.1:1/cb?code=abc", \
-            completed["body"]
-        settle(display)
-        if shots:
-            screenshot(display, os.path.join(shots, "13c-login-complete.png"))
+        verify_plugin_login(x11, display, mock, shots)
 
         # 9. Installing from the market is one POST naming the entry.
         # The tab strip is repainted after the login dialog closes, and a click
@@ -1036,7 +1078,7 @@ def main():
             if shots:
                 screenshot(display, os.path.join(shots, "13e-installed.png"))
             start = len(mock.requests)
-            x11.click(612, 306)      # the enable switch on the first row
+            x11.click(535, 306)      # the enable switch on the first row
             deadline = time.time() + 5.0
             while time.time() < deadline and toggled is None:
                 for request in list(mock.requests[start:]):

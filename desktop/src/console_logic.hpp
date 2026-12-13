@@ -448,6 +448,15 @@ struct PluginPanel {
     std::string title;
 };
 
+// A plugin that declared `ui.page`: it gets a destination of its own in the
+// sidebar. The body is the same options form the plugins page draws, so only
+// the identity and the title travel.
+struct PluginPage {
+    std::string id;
+    std::string title;
+    bool operator==(const PluginPage &) const = default;
+};
+
 // A relay a plugin can create. The gateway projects these from the plugin
 // manifest and refuses any field outside `id`/`name`/`base_url`/`models`/
 // `supports_stream`, so a preset can never smuggle credentials or headers in.
@@ -577,6 +586,8 @@ struct PageData {
     std::vector<ProviderPreset> presets;
     // `plugin_panels`: the slots plugins want drawn on other pages.
     std::vector<PluginPanel> panels;
+    // `plugin_pages`: plugins with a page of their own.
+    std::vector<PluginPage> plugin_pages;
     std::string config_path;
     // The redacted document exactly as the gateway sent it. Every edit re-sends
     // this document, so a secret the server withheld stays withheld: an empty
@@ -626,7 +637,7 @@ inline Label gatewayLabel(GatewayState state) {
 inline std::string_view pagePath(std::size_t page) {
     constexpr std::array paths{"/status", "/config", "/config", "/logs?since=0&limit=80",
                                "/plugins", "/config"};
-    return page > paths.size() ? std::string_view{} : std::string_view{paths[page]};
+    return page >= paths.size() ? std::string_view{"/plugins"} : std::string_view{paths[page]};
 }
 
 // A log read that starts after the newest entry this window already holds. The
@@ -1605,6 +1616,24 @@ inline PageData parsePage(std::size_t page, int status, std::string_view body) {
                 panel.title = panel.id;
             }
             out.panels.push_back(std::move(panel));
+        }
+    }
+    if (const auto pages = root.find("plugin_pages");
+        pages != root.end() && pages->is_array()) {
+        for (const auto &item : *pages) {
+            if (!item.is_object()) {
+                continue;
+            }
+            PluginPage entry;
+            entry.id = detail::text(item, "id");
+            entry.title = detail::localized(detail::child(item, "title"));
+            if (entry.id.empty()) {
+                continue;
+            }
+            if (entry.title.empty()) {
+                entry.title = entry.id;
+            }
+            out.plugin_pages.push_back(std::move(entry));
         }
     }
 
@@ -4429,6 +4458,7 @@ inline std::string loginCancelRequest(std::string_view id) {
 }
 
 struct LoginReply {
+    bool poll = false;
     std::string id;
     std::string url;
     std::string status;
@@ -4442,6 +4472,7 @@ inline LoginReply parseLoginReply(int status, std::string_view body) {
         reply.error = std::format("HTTP {}", status);
         return reply;
     }
+    reply.poll = detail::text(root, "mode") == "poll";
     reply.id = detail::text(root, "id");
     reply.url = detail::text(root, "url");
     reply.status = detail::text(root, "status");
