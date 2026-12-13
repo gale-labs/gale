@@ -696,19 +696,56 @@ std::expected<json, std::string> detail::exchangeCodexToken(std::string_view for
 }
 
 std::expected<json, std::string> detail::exchangePluginToken(std::string_view url, std::string_view form) {
+    return exchangePluginTokenHeader(url, form, {});
+}
+
+std::expected<json, std::string> detail::exchangePluginTokenHeader(std::string_view url, std::string_view form,
+    const std::vector<std::pair<std::string, std::string>> &headers) {
     constexpr auto error = "Plugin OAuth token exchange failed";
     std::string root, path, scheme;
     if (!splitBaseUrl(url, root, path, scheme) || scheme != "https" || !fixedPluginPath(path)) return std::unexpected(error);
-    const ProviderConfig transport{.base_url = root, .timeout_sec = 10, .connect_timeout_sec = 4};
+    auto transport = ProviderConfig{.base_url = root, .timeout_sec = 10, .connect_timeout_sec = 4};
+    // A provider that renews on its own endpoint reads the token from a header
+    // instead of the body. Names come from a validated manifest and are applied
+    // before the fixed set, so they can never displace the content type.
+    for (const auto &[name, value] : headers) {
+        if (!name.empty() && !value.empty()) transport.headers.insert_or_assign(name, value);
+    }
     std::string body;
     const auto res = codexHttp(transport, root, std::move(path), form,
                                "application/x-www-form-urlencoded", "application/json", [&](std::string_view chunk) {
         if (chunk.size() > 64 * 1024 - body.size()) return false;
         body += chunk;
         return true;
-    });
+    }, true);
     if (!res || res->status != 200) return std::unexpected(error);
     return json::parse(body, nullptr, false);
+}
+
+// Only the login manager consumes this response. Management actions must
+// continue filtering their results to declared numeric and boolean metrics.
+std::expected<json, std::string> detail::requestLoginPoll(std::string_view url, std::string_view state) {
+    constexpr auto error = "Plugin login request failed";
+    std::string root, path, scheme;
+    if (!splitBaseUrl(url, root, path, scheme) || scheme != "https" || !fixedPluginPath(path)) {
+        return std::unexpected(error);
+    }
+    const bool start = state.empty();
+    if (!start) path += "?state=" + httplib::encode_uri_component(std::string{state});
+    const ProviderConfig transport{.base_url = root, .timeout_sec = 15, .connect_timeout_sec = 5};
+    std::string body;
+    const auto res = codexHttp(transport, root, std::move(path), start ? "{}" : "", "application/json",
+        "application/json", [&](std::string_view chunk) {
+            if (chunk.size() > 64 * 1024 - body.size()) return false;
+            body += chunk;
+            return true;
+        }, start);
+    if (!res) return std::unexpected(error);
+    if (!start && (res->status == 202 || res->status == 204)) return json::object();
+    if (res->status != 200) return std::unexpected(error);
+    auto result = json::parse(body, nullptr, false);
+    if (!result.is_object()) return std::unexpected(error);
+    return result;
 }
 
 std::expected<json, std::string> detail::requestPluginAction(const ProviderConfig &transport, std::string_view path,

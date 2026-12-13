@@ -16,11 +16,28 @@ inline bool validCodexTransport(const ProviderConfig &provider) {
 // not a credential; the returned tokens never cross into the JS runtime.
 std::expected<nlohmann::json, std::string> exchangeCodexToken(std::string_view form);
 std::expected<nlohmann::json, std::string> exchangePluginToken(std::string_view url, std::string_view form);
+// Same exchange, plus headers a provider's refresh endpoint reads instead of
+// form fields. Names come from a validated manifest.
+std::expected<nlohmann::json, std::string> exchangePluginTokenHeader(std::string_view url, std::string_view form,
+    const std::vector<std::pair<std::string, std::string>> &headers);
 inline constexpr auto kInvalidPluginCallback = "Invalid plugin callback URL or state";
 inline constexpr auto kPluginTransportError = "OAuth provider requires its declared endpoint and no custom credentials or headers";
 
 struct PluginOAuth {
     std::string authorize_url, token_url, client_id, redirect_uri, scope, base_url, chat_path;
+    // How the refresh grant is spelled. Empty keeps the standard form
+    // (`grant_type=refresh_token&client_id=…&refresh_token=…`). A provider that
+    // renews on its own endpoint sets `refresh_mode` in the manifest:
+    //   "header"  sends the refresh token in `refresh_header` instead of the body
+    //   "none"    never renews; the token is used until it expires
+    // `refresh_extra` adds fixed body fields the provider requires.
+    std::string refresh_mode, refresh_header;
+    std::vector<std::pair<std::string, std::string>> refresh_extra;
+    // `login.mode = "poll"`: the browser flow returns no redirect. The host asks
+    // `state_url` for a sign-in page, opens it, then polls `token_url` until the
+    // provider answers with a token. `account_url` is reserved for account metadata. Empty `mode` keeps the standard
+    // authorization-code flow that expects a pasted callback.
+    std::string mode, state_url, account_url;
     bool operator==(const PluginOAuth &) const = default;
 };
 
@@ -32,11 +49,18 @@ std::expected<nlohmann::json, std::string> requestPluginAction(const ProviderCon
 ProviderProbe probeCodexModels(const ProviderConfig &transport, int timeout_sec);
 UpstreamResult postCodexBuffered(const ProviderConfig &transport, std::string_view body);
 
+std::expected<nlohmann::json, std::string> requestLoginPoll(std::string_view url, std::string_view state);
+
 class PluginLogins {
 public:
     using Exchange = std::expected<nlohmann::json, std::string> (*)(std::string_view);
     using OAuthExchange = std::expected<nlohmann::json, std::string> (*)(std::string_view, std::string_view);
-    explicit PluginLogins(Exchange exchange = exchangeCodexToken, OAuthExchange oauth_exchange = exchangePluginToken);
+    // A refresh a provider spells with headers instead of form fields.
+    using OAuthHeaderExchange = std::expected<nlohmann::json, std::string> (*)(std::string_view,
+        std::string_view, const std::vector<std::pair<std::string, std::string>> &);
+    explicit PluginLogins(Exchange exchange = exchangeCodexToken, OAuthExchange oauth_exchange = exchangePluginToken,
+                          OAuthHeaderExchange oauth_header_exchange = nullptr,
+                          OAuthExchange poll = requestLoginPoll);
     std::expected<nlohmann::json, std::string> start(std::string_view provider);
     std::expected<nlohmann::json, std::string> start(std::string_view id, const PluginOAuth &oauth);
     std::expected<nlohmann::json, std::string> complete(std::string_view id, std::string_view callback);
@@ -60,10 +84,18 @@ private:
         std::chrono::steady_clock::time_point expires;
     };
     std::expected<nlohmann::json, std::string> begin(std::string_view plugin, const PluginOAuth &oauth);
+    // Poll-mode sign-in: mint the page, then read the token when the browser
+    // finishes. Kept separate from `complete()` because there is no callback.
+    std::expected<nlohmann::json, std::string> beginPoll(std::string_view plugin, const PluginOAuth &oauth,
+                                                         std::chrono::steady_clock::time_point now);
+    std::expected<std::optional<Credential>, std::string> pollCredential(const PluginOAuth &oauth,
+                                                                        std::string_view state);
     std::expected<Credential, std::string> exchange(const PluginOAuth &oauth, bool codex, std::string form,
                                                     std::string_view fallback_refresh = {});
     Exchange exchange_;
     OAuthExchange oauth_exchange_;
+    OAuthExchange poll_;
+    OAuthHeaderExchange oauth_exchange_header_;
     std::mutex mutex_;
     std::optional<Session> session_;
     std::optional<Credential> credential_;

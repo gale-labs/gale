@@ -156,6 +156,89 @@ int main() {
     LR_CHECK_EQ(generic.status("fixture"), "signed_out");
     LR_CHECK_MSG(!generic.transport(relay, "fixture", oauth), "changed manifest did not clear credential");
 
+    LR_GROUP("a manifest may spell its own refresh grant");
+    {
+        // A provider that renews with a header instead of the form body, plus
+        // fixed non-credential body fields. The plugin still cannot name a
+        // credential: everything here is either the token the host holds or a
+        // constant the manifest wrote down.
+        auto headed = manifest;
+        headed["login"]["refresh_mode"] = "header";
+        headed["login"]["refresh_header"] = "X-Refresh-Token";
+        headed["login"]["refresh_extra"] = {{"client", "fixture"}};
+        const auto header_spec = pluginOAuth(headed, "fixture");
+        LR_CHECK_MSG(header_spec && *header_spec, headed.dump());
+        if (header_spec && *header_spec) {
+            LR_CHECK_EQ((*header_spec)->refresh_mode, std::string{"header"});
+            LR_CHECK_EQ((*header_spec)->refresh_header, std::string{"X-Refresh-Token"});
+            LR_CHECK_MSG((*header_spec)->refresh_extra.size() == 1, "refresh_extra was not read");
+        }
+        auto polling = headed;
+        auto &login_node = polling["login"];
+        login_node["mode"] = "poll";
+        login_node["state_url"] = "https://auth.example.test/start";
+        for (const auto *key : {"authorize_url", "redirect_uri", "client_id"}) login_node.erase(key);
+        const auto poll_spec = pluginOAuth(polling, "fixture");
+        LR_CHECK_MSG(poll_spec && *poll_spec, polling.dump());
+        if (poll_spec && *poll_spec) {
+            PluginLogins manager(mockExchange, mockOAuth,
+                [](std::string_view url, std::string_view body,
+                   const std::vector<std::pair<std::string, std::string>> &headers) -> std::expected<json, std::string> {
+                    if (url != "https://auth.example.test/token" || body != "client=fixture" ||
+                        headers.size() != 1 || headers.front().first != "X-Refresh-Token" ||
+                        headers.front().second != "fixture-refresh") return std::unexpected("wrong refresh request");
+                    return json{{"token_type", "bearer"}, {"access_token", "renewed"}, {"expires_in", 3600}};
+                },
+                [](std::string_view url, std::string_view state) -> std::expected<json, std::string> {
+                    static int checks = 0;
+                    if (url == "https://auth.example.test/start" && state.empty())
+                        return json{{"state", "test-state"}, {"authUrl", "https://auth.example.test/signin"}};
+                    if (url != "https://auth.example.test/token" || state != "test-state")
+                        return std::unexpected("wrong poll request");
+                    if (++checks == 1) return json::object();
+                    return json{{"accessToken", "initial"}, {"refreshToken", "fixture-refresh"}, {"expiresIn", 20}};
+                });
+            const auto started = manager.start("fixture", **poll_spec);
+            LR_CHECK_MSG(started && started->value("mode", "") == "poll", started ? started->dump() : started.error());
+            if (started) {
+                const auto id = started->value("id", "");
+                const auto pending = manager.complete(id, "");
+                LR_CHECK_MSG(pending && pending->value("status", "") == "pending", manager.status("fixture"));
+                const auto done = manager.complete(id, "");
+                LR_CHECK_MSG(done && done->size() == 1 && done->value("status", "") == "connected", manager.status("fixture"));
+                const auto refreshed = manager.transport(relay, "fixture", **poll_spec);
+                LR_CHECK_MSG(refreshed && refreshed->api_key == "renewed", "header refresh failed");
+            }
+        }
+        login_node.erase("state_url");
+        LR_CHECK_MSG(!pluginOAuth(polling, "fixture"), "missing state URL accepted");
+        // Renewal off: the token is used until it expires, never exchanged.
+        auto never = manifest;
+        never["login"]["refresh_mode"] = "none";
+        LR_CHECK_MSG(pluginOAuth(never, "fixture"), "refresh_mode none was refused");
+        // Anything else, or a header name that is not a token, is refused.
+        for (const auto &bad : {std::string{"body"}, std::string{"poll"}, std::string{""}}) {
+            auto broken = manifest;
+            broken["login"]["refresh_mode"] = bad;
+            if (bad.empty()) continue; // empty is the standard form, which is valid
+            LR_CHECK_MSG(!pluginOAuth(broken, "fixture"), "unknown refresh_mode accepted: " + bad);
+        }
+        auto headerless = manifest;
+        headerless["login"]["refresh_mode"] = "header";
+        LR_CHECK_MSG(!pluginOAuth(headerless, "fixture"), "refresh_mode header without a name accepted");
+        auto stray = manifest;
+        stray["login"]["refresh_header"] = "X-Refresh-Token";
+        LR_CHECK_MSG(!pluginOAuth(stray, "fixture"), "refresh_header without refresh_mode accepted");
+        auto badname = manifest;
+        badname["login"]["refresh_mode"] = "header";
+        badname["login"]["refresh_header"] = "X Refresh\r\nInjected";
+        LR_CHECK_MSG(!pluginOAuth(badname, "fixture"), "header injection accepted");
+        auto huge = manifest;
+        huge["login"]["refresh_extra"] = json::object();
+        for (int i = 0; i < 20; ++i) huge["login"]["refresh_extra"]["k" + std::to_string(i)] = "v";
+        LR_CHECK_MSG(!pluginOAuth(huge, "fixture"), "oversized refresh_extra accepted");
+    }
+
     LR_GROUP("fragmented Responses SSE and terminal snapshots");
     CodexEvents events;
     LR_CHECK_MSG(events.feed("data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\r") &&

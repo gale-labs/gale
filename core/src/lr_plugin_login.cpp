@@ -96,13 +96,43 @@ std::expected<std::optional<PluginOAuth>, std::string> pluginOAuth(const json &s
     const auto node = settings.find("login");
     if (node == settings.end() || (id == kCodexPlugin && *node == "codex")) return std::optional<PluginOAuth>{};
     if (id == kCodexPlugin || id == "codex" || !node->is_object() || node->value("type", json{}) != "oauth2_pkce") return std::unexpected(invalid);
+    std::vector<std::pair<std::string, std::string>> refresh_extra;
     for (auto it = node->begin(); it != node->end(); ++it) {
         const auto &key = it.key();
+        if (key == "refresh_extra") {
+            // Fixed non-credential body fields a provider's refresh endpoint
+            // demands. Strings only: a plugin manifest is not a code channel.
+            if (!it->is_object() || it->size() > 16) return std::unexpected(invalid);
+            for (auto extra = it->begin(); extra != it->end(); ++extra) {
+                if (extra.key().empty() || extra.key().size() > 64 || !extra->is_string() ||
+                    extra->get_ref<const std::string &>().size() > 256) return std::unexpected(invalid);
+                refresh_extra.emplace_back(extra.key(), extra->get<std::string>());
+            }
+            continue;
+        }
         if (!it->is_string() || (key != "type" && key != "authorize_url" && key != "token_url" && key != "client_id" &&
-            key != "redirect_uri" && key != "scope" && key != "base_url" && key != "chat_path")) return std::unexpected(invalid);
+            key != "redirect_uri" && key != "scope" && key != "base_url" && key != "chat_path" &&
+            key != "refresh_mode" && key != "refresh_header" &&
+            key != "mode" && key != "state_url" && key != "account_url")) return std::unexpected(invalid);
     }
     PluginOAuth oauth{field(*node, "authorize_url"), field(*node, "token_url"), field(*node, "client_id"),
         field(*node, "redirect_uri"), field(*node, "scope"), field(*node, "base_url"), field(*node, "chat_path")};
+    oauth.refresh_mode = field(*node, "refresh_mode");
+    oauth.refresh_header = field(*node, "refresh_header");
+    oauth.refresh_extra = std::move(refresh_extra);
+    oauth.mode = field(*node, "mode");
+    oauth.state_url = field(*node, "state_url");
+    oauth.account_url = field(*node, "account_url");
+    if (!oauth.mode.empty() && oauth.mode != "poll") return std::unexpected(invalid);
+    if (!oauth.refresh_mode.empty() && oauth.refresh_mode != "header" && oauth.refresh_mode != "none") {
+        return std::unexpected(invalid);
+    }
+    if (oauth.refresh_mode == "header" &&
+        (oauth.refresh_header.empty() || oauth.refresh_header.size() > 64 ||
+         !std::ranges::all_of(oauth.refresh_header, [](unsigned char c) {
+             return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-';
+         }))) return std::unexpected(invalid);
+    if (oauth.refresh_mode != "header" && !oauth.refresh_header.empty()) return std::unexpected(invalid);
     const auto valid_url = [](std::string_view value, bool redirect, bool require_path) {
         std::string root, path, scheme;
         if (!visible(value, 2048) || !value.starts_with(redirect ? "http://" : "https://") ||
@@ -122,10 +152,20 @@ std::expected<std::optional<PluginOAuth>, std::string> pluginOAuth(const json &s
         return slash == std::string_view::npos ? !require_path :
             fixedPluginPath(value.substr(slash)) && (!require_path || !path.empty());
     };
-    if (!valid_url(oauth.authorize_url, false, true) || !valid_url(oauth.token_url, false, true) ||
-        !valid_url(oauth.redirect_uri, true, true) || !valid_url(oauth.base_url, false, false) ||
-        !visible(oauth.client_id, 256) || !fixedPluginPath(oauth.chat_path) || oauth.scope.size() > 1024 ||
+    if (!valid_url(oauth.token_url, false, true) || !valid_url(oauth.base_url, false, false) ||
+        (oauth.mode != "poll" && (!valid_url(oauth.authorize_url, false, true) ||
+         !valid_url(oauth.redirect_uri, true, true) || !visible(oauth.client_id, 256))) || !fixedPluginPath(oauth.chat_path) || oauth.scope.size() > 1024 ||
         !std::ranges::all_of(oauth.scope, [](unsigned char c) { return c >= 0x20 && c < 0x7f; })) return std::unexpected(invalid);
+    // A poll flow has no redirect to paste, so `redirect_uri` and `client_id`
+    // carry nothing; what it does need is the endpoint that mints the sign-in
+    // page and the one that answers with a token.
+    if (oauth.mode == "poll") {
+        if (!oauth.authorize_url.empty() || !oauth.redirect_uri.empty() ||
+            !valid_url(oauth.state_url, false, true)) return std::unexpected(invalid);
+        if (!oauth.account_url.empty() && !valid_url(oauth.account_url, false, true)) return std::unexpected(invalid);
+    } else if (!oauth.state_url.empty() || !oauth.account_url.empty()) {
+        return std::unexpected(invalid);
+    }
     const auto presets = settings.find("providers");
     if (presets == settings.end() || !presets->is_array() || presets->empty() ||
         !std::ranges::all_of(*presets, [&](const json &p) { return p.is_object() && field(p, "base_url") == oauth.base_url; })) {
@@ -140,7 +180,9 @@ bool validPluginTransport(const ProviderConfig &provider, const PluginOAuth &oau
     return provider.base_url == oauth.base_url && provider.api_key.empty() && provider.headers.empty();
 }
 
-PluginLogins::PluginLogins(Exchange exchange, OAuthExchange oauth_exchange) : exchange_(exchange), oauth_exchange_(oauth_exchange) {}
+PluginLogins::PluginLogins(Exchange exchange, OAuthExchange oauth_exchange, OAuthHeaderExchange oauth_header_exchange, OAuthExchange poll)
+    : exchange_(exchange), oauth_exchange_(oauth_exchange), poll_(poll),
+      oauth_exchange_header_(oauth_header_exchange ? oauth_header_exchange : exchangePluginTokenHeader) {}
 
 std::expected<json, std::string> PluginLogins::start(std::string_view provider) {
     if (provider != "codex") return std::unexpected("Unknown login provider");
@@ -155,6 +197,7 @@ std::expected<json, std::string> PluginLogins::begin(std::string_view plugin, co
     std::unique_lock lock{mutex_, std::try_to_lock};
     const auto now = std::chrono::steady_clock::now();
     if (!lock || (session_ && session_->deadline > now)) return std::unexpected("A plugin login is already in progress");
+    if (oauth.mode == "poll") return beginPoll(plugin, oauth, now);
     auto id = randomToken(), state = randomToken(), verifier = randomToken();
     std::array<unsigned char, SHA256_DIGEST_LENGTH> digest{};
     if (id.empty() || state.empty() || verifier.empty() ||
@@ -176,9 +219,51 @@ std::expected<json, std::string> PluginLogins::begin(std::string_view plugin, co
     return json{{"status", "pending"}, {"id", std::move(id)}, {"url", oauth.authorize_url + '?' + form(params)}, {"redirect_uri", oauth.redirect_uri}};
 }
 
+// A poll login asks the provider for a sign-in page, then waits for the browser
+// to finish it. There is no redirect to paste: the provider answers the token
+// endpoint once the user is done, after browser approval.
+std::expected<json, std::string> PluginLogins::beginPoll(std::string_view plugin, const PluginOAuth &oauth,
+                                                        std::chrono::steady_clock::time_point now) {
+    constexpr auto unreachable = "Cannot start the provider sign-in";
+    auto id = randomToken();
+    if (id.empty()) return std::unexpected("Cannot create plugin login session");
+    auto started = poll_(oauth.state_url, {});
+    if (!started) return std::unexpected(unreachable);
+    const auto state = field(*started, "state"), url = field(*started, "authUrl");
+    if (!visible(state, 2048) || !visible(url, 2048) || !url.starts_with("https://")) return std::unexpected(unreachable);
+    session_ = Session{id, state, {}, now + 5min, std::string{plugin}, oauth};
+    return json{{"status", "pending"}, {"id", std::move(id)}, {"url", url}, {"mode", "poll"}};
+}
+
+// One poll of a pending poll-login. Returns a credential once the provider
+// answers with a token, and nullopt while the browser is still open.
+std::expected<std::optional<PluginLogins::Credential>, std::string>
+PluginLogins::pollCredential(const PluginOAuth &oauth, std::string_view state) {
+    auto reply = poll_(oauth.token_url, state);
+    if (!reply) return std::unexpected(reply.error());
+    const auto access = field(*reply, "accessToken"), refresh = field(*reply, "refreshToken");
+    if (access.empty()) return std::optional<Credential>{};
+    if (!visible(access, 16384) || access.front() == '$' || (!refresh.empty() && !visible(refresh, 16384))) {
+        return std::unexpected("Invalid plugin OAuth token response");
+    }
+    // `expiresIn` is seconds from now. The provider always sends one; a zero
+    // would mean "already expired", which is not a usable credential.
+    const auto ttl = reply->contains("expiresIn") && (*reply)["expiresIn"].is_number_integer()
+                         ? (*reply)["expiresIn"].get<std::int64_t>()
+                         : 0;
+    if (ttl <= 0 || ttl > 400 * 86400) return std::unexpected("Invalid plugin OAuth token response");
+    return std::optional<Credential>{Credential{access, refresh, {}, std::chrono::steady_clock::now() + std::chrono::seconds(ttl)}};
+}
+
 std::expected<PluginLogins::Credential, std::string> PluginLogins::exchange(const PluginOAuth &oauth, bool codex,
     std::string data, std::string_view fallback_refresh) {
-    auto reply = codex ? exchange_(data) : oauth_exchange_(oauth.token_url, data);
+    // A manifest that renews with its own spelling gets that shape; everything
+    // else keeps the standard form. `none` never renews at all.
+    auto reply = codex ? exchange_(data)
+        : !fallback_refresh.empty() && oauth.refresh_mode == "header"
+            ? oauth_exchange_header_(oauth.token_url, data,
+                  std::vector<std::pair<std::string, std::string>>{{oauth.refresh_header, std::string{fallback_refresh}}})
+            : oauth_exchange_(oauth.token_url, data);
     if (!reply) return std::unexpected(reply.error());
     const auto invalid = codex ? kInvalidToken : "Invalid plugin OAuth token response";
     if (!reply->is_object()) return std::unexpected(invalid);
@@ -203,6 +288,18 @@ std::expected<json, std::string> PluginLogins::complete(std::string_view id, std
     if (session_->deadline <= std::chrono::steady_clock::now()) {
         session_.reset();
         return json{{"status", "expired"}};
+    }
+    if (session_->oauth.mode == "poll") {
+        // The browser finishes on its own; the caller passes an empty string
+        // because there is no redirect to paste. One poll per call keeps the
+        // admin request short, and the client decides how long to keep asking.
+        const auto session = *session_;
+        auto credential = pollCredential(session.oauth, session.state);
+        if (!credential) return std::unexpected(credential.error());
+        if (!*credential) return json{{"status", "pending"}};
+        session_.reset();
+        credentials_.insert_or_assign(session.plugin, std::pair{session.oauth, std::move(**credential)});
+        return json{{"status", "connected"}};
     }
     const auto &redirect = session_->oauth.redirect_uri;
     constexpr auto invalid = kInvalidPluginCallback;
@@ -271,9 +368,21 @@ std::expected<ProviderConfig, std::string> PluginLogins::transport(const Provide
     if (it == credentials_.end() || it->second.first != oauth) return std::unexpected(missing);
     auto &credential = it->second.second;
     const auto now = std::chrono::steady_clock::now();
+    if (oauth.refresh_mode == "none") {
+        // The provider offers no renewal; use the token until it expires.
+        if (credential.expires <= std::chrono::steady_clock::now()) return std::unexpected(missing);
+        auto out = provider;
+        out.protocol = "openai";
+        out.api_key = credential.access;
+        return out;
+    }
     if (credential.expires <= now + 30s && !credential.refresh.empty()) {
-        auto token = exchange(oauth, false, form({{"grant_type", "refresh_token"}, {"client_id", oauth.client_id},
-            {"refresh_token", credential.refresh}}), credential.refresh);
+        auto fields = oauth.refresh_extra;
+        if (oauth.refresh_mode != "header") {
+            fields.insert(fields.begin(), {{"grant_type", "refresh_token"}, {"client_id", oauth.client_id},
+                                          {"refresh_token", credential.refresh}});
+        }
+        auto token = exchange(oauth, false, form(httplib::Params{fields.begin(), fields.end()}), credential.refresh);
         if (token) credential = std::move(*token);
         else if (credential.expires <= std::chrono::steady_clock::now()) return std::unexpected(token.error());
     }
