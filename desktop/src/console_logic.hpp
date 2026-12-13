@@ -300,6 +300,7 @@ struct Overview {
     // unless the caller merged that second answer in.
     std::vector<std::string> available_models;
     std::vector<AvailableModel> models_available;
+    bool models_unavailable = false;
     std::vector<TrafficBucket> hourly;
     std::vector<ModelStat> models;
     std::vector<RelayStat> relays;
@@ -2973,7 +2974,6 @@ inline std::string uniqueProviderId(const std::vector<Provider> &providers, std:
     }
 }
 
-// One relay's `enabled` flag, flipped in place. The card's switch saves at once,
 struct RelaySuggestion {
     std::string id;
     std::string protocol = "openai";
@@ -3041,6 +3041,7 @@ inline RelaySuggestion suggestRelay(std::string_view url, const std::vector<Prov
     return result;
 }
 
+// One relay's `enabled` flag, flipped in place. The card's switch saves at once,
 // so this writes the smallest possible change: every other field of every other
 // relay is re-sent exactly as the gateway sent it.
 inline std::string setProviderEnabled(std::string_view json, std::string_view id, bool enabled,
@@ -3513,7 +3514,6 @@ inline std::string mappingIssue(const std::vector<MappingProposal> &proposals,
     return {};
 }
 
-inline std::string applyMapping(std::string_view json, const MappingPreview &preview,
 inline MappingPreview routesForNewProvider(std::string_view json, const ProviderDraft &draft) {
     Provider provider;
     provider.id = draft.id;
@@ -3522,6 +3522,7 @@ inline MappingPreview routesForNewProvider(std::string_view json, const Provider
     return buildMappingPreview({provider}, parsePage(2, 200, json).routes);
 }
 
+inline std::string applyMapping(std::string_view json, const MappingPreview &preview,
                                 std::string &error) {
     error.clear();
     const Json root = Json::parse(json, nullptr, false);
@@ -3556,7 +3557,6 @@ inline MappingPreview routesForNewProvider(std::string_view json, const Provider
     return out.dump(2);
 }
 
-// A provider as the editor's initial draft: multi-value fields joined by
 inline std::string addProviderWithRoutes(std::string_view json, const ProviderDraft &draft,
                                          bool create_routes, std::string &error) {
     std::string document = addProvider(json, draft, error);
@@ -3566,6 +3566,7 @@ inline std::string addProviderWithRoutes(std::string_view json, const ProviderDr
     return applyMapping(document, routesForNewProvider(json, draft), error);
 }
 
+// A provider as the editor's initial draft: multi-value fields joined by
 // newlines, headers as `Name: value` lines. Round-tripping this back through
 // `addProvider`/`editProvider` reproduces the same document.
 inline ProviderDraft draftOf(const Provider &provider) {
@@ -4578,24 +4579,8 @@ inline std::string trendWindow(std::size_t buckets, int bucket_sec) {
     return std::format("{}m", total / 60);
 }
 
-// One bar's time label: how far back this bucket is from the newest one. Drawn
-// as an offset rather than a clock time because a restored history's timestamps
-// are the server's, and a reader comparing two runs wants the shape, not a
-// wall clock that may not match their own.
-inline std::string trendOffsetLabel(std::size_t position, std::size_t total, int bucket_sec) {
-    if (total == 0 || position >= total) {
-        return "—";
-    }
-    const long long back = static_cast<long long>(total - 1 - position) * bucket_sec;
-    if (back <= 0) {
-        return tr({"now", "现在"});
-    }
-    return std::format("-{}", humanUptime(static_cast<double>(back)));
-}
-
-// A wall-clock label for one bucket. The chart itself only needs offsets, but
-// the bucket detail names the moment a spike happened.
-inline std::string clockLabel(double unix_seconds) {
+// Format the stored bucket timestamp in the desktop's local timezone.
+inline std::string clockLabel(double unix_seconds, bool include_date = false) {
     if (unix_seconds <= 0.0) {
         return "—";
     }
@@ -4606,6 +4591,10 @@ inline std::string clockLabel(double unix_seconds) {
 #else
     localtime_r(&when, &parts);
 #endif
+    if (include_date) {
+        return std::format("{:02}/{:02} {:02}:{:02}", parts.tm_mon + 1, parts.tm_mday,
+                           parts.tm_hour, parts.tm_min);
+    }
     return std::format("{:02}:{:02}", parts.tm_hour, parts.tm_min);
 }
 
@@ -4613,7 +4602,8 @@ inline std::string clockLabel(double unix_seconds) {
 // carried, and what that cost. Kept pure so the chart's selection is testable
 // without a window.
 inline std::string bucketDetail(const TrafficBucket &bucket) {
-    return std::format("{} · {} {} · {} {} · {} {} · {} · {}", clockLabel(bucket.hour_unix),
+    return std::format("{} · {} {} · {} {} · {} {} · {} · {}", std::format("{} – {}", clockLabel(bucket.hour_unix, true),
+                                   clockLabel(bucket.hour_unix + bucket.bucket_sec, true)),
                        humanCount(bucket.requests), tr({"requests", "请求"}),
                        humanCount(bucket.successes), tr({"ok", "成功"}),
                        humanCount(bucket.failures), tr({"failed", "失败"}),

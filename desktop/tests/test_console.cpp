@@ -283,8 +283,15 @@ int main() {
         LR_CHECK_EQ(trendBar(0, 20, 10), std::string{".........."});
         LR_CHECK_EQ(trendBar(10, 20, 10), std::string{"#####....."});
         LR_CHECK_EQ(trendBar(5, 0, 4), std::string{"    "});
-        LR_CHECK_EQ(trendOffsetLabel(2, 3, 3600), std::string{"now"});
-        LR_CHECK_EQ(trendOffsetLabel(1, 3, 3600), std::string{"-1h 0m"});
+        TrafficBucket historical;
+        historical.hour_unix = 1765587600;
+        historical.bucket_sec = 3600;
+        const auto historical_detail = bucketDetail(historical);
+        LR_CHECK_MSG(historical_detail.starts_with(clockLabel(historical.hour_unix, true)),
+                     historical_detail);
+        LR_CHECK_MSG(historical_detail.contains(clockLabel(historical.hour_unix + 3600, true)),
+                     historical_detail);
+        LR_CHECK_EQ(clockLabel(0, true), std::string{"—"});
     }
 
     // ── 4. providers ───────────────────────────────────────────────────────

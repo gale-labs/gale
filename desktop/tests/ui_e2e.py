@@ -54,9 +54,8 @@ CONFIG = {
     "validation": {"ok": True, "issues": []},
 }
 
-# The overview is deliberately full: the old console's trend, relay health and
-# model table all come from this one document. A sparse mock cannot prove that
-# those panels render; it can only prove that the key prompt went away.
+# Monitoring uses the same status response as the overview. Include history,
+# relay health and model statistics so the detailed panels have data to draw.
 STATUS = {"version": "0.5.1", "running": True, "uptime_sec": 3723,
           "total_requests": 12, "total_success": 11, "total_failure": 1,
           "active_requests": 0, "bytes_out": 204800,
@@ -141,10 +140,10 @@ class Mock:
                 # forgets, and "a rename survives the next save" would fail for
                 # a reason that has nothing to do with the window.
                 CONFIG["config"] = saved["config"]
+            return self.reply(handler, 200, {"ok": True, "saved": True})
         if handler.command == "POST" and handler.path == "/__gale/probe":
             return self.reply(handler, 200, {"reachable": True, "status": 200,
                                              "latency_ms": 12, "models": ["already-routed", "fresh-model"]})
-            return self.reply(handler, 200, {"ok": True, "saved": True})
         if handler.path == "/__gale/plugins/market/install":
             return self.reply(handler, 201, PLUGINS)
         if handler.path == "/__gale/plugins/check-updates":
@@ -168,7 +167,8 @@ class Mock:
             return self.reply(handler, 200, LOGS)
         page = {"/__gale/status": STATUS, "/__gale/config": CONFIG,
                 "/__gale/plugins": PLUGINS,
-                "/__gale/plugins/market": MARKET}
+                "/__gale/plugins/market": MARKET,
+                "/v1/models": {"object": "list", "data": [{"id": "gpt-4o"}]}}
         if handler.path in page:
             return self.reply(handler, 200, page[handler.path])
         return self.reply(handler, 404, {"error": "not found"})
@@ -712,12 +712,23 @@ def main():
         authed = mock.wait_for(lambda r: r["auth"] == f"Bearer {mock.key}",
                                what="authorized read")
         assert authed["path"] == "/__gale/status", authed["path"]
+        models = mock.wait_for(lambda r: r["path"] == "/v1/models", what="model catalog")
+        assert models["auth"] == authed["auth"], "the model read carries the gateway key"
         wait_frame_change(display, before_connect)
         settle(display)
-        # The window update reaches the compositor in two paints on this X11
-        # path: the first frame still showed the key prompt even though the
-        # authorized read had already arrived. Scroll down, back up, and only
-        # then capture each half, so neither PNG can be the pre-connect page.
+        assert_no_fallback_paint(display, "simple overview")
+        if shots:
+            screenshot(display, os.path.join(shots, "03-overview.png"))
+        if args.add_relay_only:
+            verify_relay_creation(x11, display, mock, shots)
+            return
+        press(x11, display, mock, 820, 420,
+              lambda r: r["path"] == "/__gale/config", "manage routes from model card")
+        navigate(x11, display, mock, 204, "/__gale/status")
+        before_details = frame_value(display)
+        x11.click(836, 332)          # Monitoring at the bottom of the traffic card
+        wait_frame_change(display, before_details)
+        settle(display)
         lower_base = frame_value(display)
         x11.mouse_wheel(500, 450, 34)
         wait_frame_change(display, lower_base)

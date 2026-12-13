@@ -197,10 +197,6 @@ AutostartState autostart_state = AutostartState::Disabled;
 // writes an entry that reproduces this launch instead of a bare default one.
 DesktopArgs last_args;
 
-std::string base() {
-    return consoleUrl(options.https, options.port, "/__gale");
-}
-
 // Core resolves the config and state paths from the environment, which is what
 // makes `--config` behave exactly like the CLI's flag instead of growing a
 // second resolution rule here.
@@ -280,9 +276,9 @@ struct Reply {
     bool unauthorized() const { return reachable() && (status == 401 || status == 403); }
 };
 
-Task<Reply> send(HttpClient &http, std::string key, HttpMethod method, std::string path,
-                 std::string body = {}) {
-    HttpRequest request{.url = base() + path, .method = method};
+Task<Reply> sendRequest(HttpClient &http, std::string key, HttpMethod method, std::string path,
+                        std::string body) {
+    HttpRequest request{.url = consoleUrl(options.https, options.port, path), .method = method};
     request.headers.push_back({"Accept", "application/json"});
     if (!key.empty()) {
         request.headers.push_back({"Authorization", "Bearer " + key});
@@ -309,6 +305,11 @@ Task<Reply> send(HttpClient &http, std::string key, HttpMethod method, std::stri
     }
     reply.body = std::move(text.Value());
     co_return reply;
+}
+
+Task<Reply> send(HttpClient &http, std::string key, HttpMethod method, std::string path,
+                 std::string body = {}) {
+    return sendRequest(http, std::move(key), method, "/__gale" + path, std::move(body));
 }
 
 Task<Reply> probe(HttpClient &http, std::string key, std::string id) {
@@ -345,7 +346,8 @@ Task<PageData> loadPage(HttpClient &http, std::string key, std::size_t page) {
         // The overview names the models a client can ask for, which only
         // `/v1/models` knows. `/status` is telemetry; merging the two here keeps
         // the page on one paint and one snapshot per read.
-        Reply models = co_await send(http, credential, HttpMethod::Get, "/v1/models");
+        Reply models = co_await sendRequest(http, credential, HttpMethod::Get, "/v1/models", {});
+        out.overview.models_unavailable = !models.reachable() || models.status != 200;
         if (models.reachable() && models.status == 200) {
             out.overview.models_available = detail::parseModels(models.status, models.body);
             out.overview.available_models.clear();
@@ -1317,18 +1319,17 @@ View KeyPrompt(State<std::string> key, std::function<void()> on_connected, std::
 // Bars are requests and the error tone on top is failures, so a window with a
 // bad hour is visible without reading a number.
 //
-// Selecting an interval is a row of chips under the chart rather than a click on
-// the canvas: a canvas click arrives in window coordinates, so it would have to
-// subtract the node's own origin to find the bar, and that origin moves with the
-// page scroll.
+// Hover targets share the canvas plot's column widths and exclude its axis gutters.
 [[huxerui::composable]]
-View TrafficPanel(const Overview &overview) {
+View TrafficPanel(const Overview &overview, std::function<void()> on_details = {}) {
     const ThemeSpec &theme = UseTheme();
     const Color grid = theme.colors.outline;
     const Color fill = theme.colors.primary;
     const Color mark = toneOf(theme, ToneRole::Warn).fg;
     const Color label = theme.colors.on_surface_variant;
-    auto selected = UseState<std::size_t>(std::numeric_limits<std::size_t>::max());
+    const Color tooltip_background = theme.colors.on_surface;
+    const Color tooltip_foreground = theme.colors.surface;
+    auto hovered = UseState<std::size_t>(std::numeric_limits<std::size_t>::max());
 
     std::uint64_t requests = 0;
     std::uint64_t failures = 0;
@@ -1342,7 +1343,8 @@ View TrafficPanel(const Overview &overview) {
     // and zero at the baseline, which is what makes a bar's height readable as
     // a number rather than only as a comparison.
     View chart = Canvas([buckets = overview.hourly, peak = trendPeak(overview.hourly), grid,
-                         fill, mark, label](PaintContext &paint, Size size) {
+                         fill, mark, label, selected = hovered.Get(),
+                         tooltip_background, tooltip_foreground](PaintContext &paint, Size size) {
         if (size.width < 60.0F || size.height < 40.0F) {
             return;
         }
@@ -1419,8 +1421,7 @@ View TrafficPanel(const Overview &overview) {
         const float peak_x = slot * static_cast<float>(tallest) + slot / 2.0F;
         paint.DrawCircle({peak_x, std::max(3.0F, plot_h - height_of(peak) - 6.0F)}, 3.0F, mark);
         const auto tick = [&](std::size_t index, bool right_aligned) {
-            const std::string text = trendOffsetLabel(index, buckets.size(),
-                                                      buckets[index].bucket_sec);
+            const std::string text = clockLabel(buckets[index].hour_unix);
             constexpr float kWidth = 56.0F;
             const float x = right_aligned
                                 ? plot_w - kWidth
@@ -1430,14 +1431,55 @@ View TrafficPanel(const Overview &overview) {
         };
         tick(0, false);
         tick(buckets.size() - 1, true);
+        if (selected < buckets.size()) {
+            const auto &bucket = buckets[selected];
+            const float width = std::min(280.0F, plot_w);
+            const float center = slot * (static_cast<float>(selected) + 0.5F);
+            const float left = std::clamp(center - width / 2.0F, 0.0F, plot_w - width);
+            paint.DrawRect({left, 2.0F, width, 66.0F}, tooltip_background, CornerRadii{6.0F});
+            const std::array<std::string, 3> lines{
+                std::format("{} – {}", clockLabel(bucket.hour_unix, true),
+                            clockLabel(bucket.hour_unix + bucket.bucket_sec, true)),
+                std::format("{} {} · {} {} · {} {}", humanCount(bucket.requests),
+                            tr({"requests", "请求"}), humanCount(bucket.successes),
+                            tr({"ok", "成功"}), humanCount(bucket.failures), tr({"failed", "失败"})),
+                std::format("{} · {}", humanBytes(bucket.bytes_out), usd(bucket.cost_usd)),
+            };
+            for (std::size_t line = 0; line < lines.size(); ++line) {
+                paint.DrawText({left + 8.0F, 9.0F + 17.0F * static_cast<float>(line),
+                                width - 16.0F, 17.0F}, lines[line],
+                               TextStyle{.font = Font::System(11.5F),
+                                         .foreground = tooltip_foreground});
+            }
+        }
     }).With(Frame{.height = 140.0F}, Grow());
+
+    View interactive_chart = Stack {
+        std::move(chart),
+        Row {
+            ForEach(overview.hourly, [&](const TrafficBucket &bucket) {
+                const auto index = static_cast<std::size_t>(&bucket - overview.hourly.data());
+                return Canvas([](PaintContext &, Size) {})
+                    .On<ViewEvents::Hover>([hovered, index](const HoverEvent &event) {
+                        if (event.type == HoverEventType::Enter) {
+                            hovered = index;
+                        } else if (event.type == HoverEventType::Leave && hovered.Get() == index) {
+                            hovered = std::numeric_limits<std::size_t>::max();
+                        }
+                    })
+                    .With(Grow())
+                    .Key(static_cast<std::uint64_t>(bucket.hour_unix));
+            }),
+        }.With(Spacing(0.0F), CrossAlign(CrossAxisAlignment::Stretch),
+               Padding(EdgeInsets{.right = 34.0F, .bottom = 18.0F})),
+    }.With(Frame{.height = 140.0F},
+           Align(HorizontalAlignment::Stretch, VerticalAlignment::Stretch));
 
     return Card(Column {
         Row {
             SectionTitle(tr({"Traffic", "流量趋势"}),
-                         std::format("{} {}", tr({"window", "窗口"}),
-                                     trendWindow(overview.hourly.size(),
-                                                 overview.traffic_bucket_sec)))
+                         std::format("{} {}", tr({"Per interval", "每组"}),
+                                     trendWindow(1, overview.traffic_bucket_sec)))
                 .With(Grow()),
             BadgePill(std::format("{} {}", humanCount(requests), tr({"requests", "请求"})),
                       ToneRole::Info),
@@ -1449,26 +1491,12 @@ View TrafficPanel(const Overview &overview) {
                          tr({"Send one request and this chart starts recording.",
                              "发送一个请求，这张图就开始记录。"}))
                   .With(Frame{.height = 160.0F}, Grow())
-            : std::move(chart),
-        overview.hourly.empty()
-            ? View{}
-            : Flow {
-                  ForEach(overview.hourly, [&](const TrafficBucket &bucket) {
-                      const std::size_t index = static_cast<std::size_t>(
-                          &bucket - overview.hourly.data());
-                      const bool on = selected.Get() == index;
-                      return Chip(trendOffsetLabel(index, overview.hourly.size(),
-                                                   bucket.bucket_sec),
-                                  on)
-                          .OnChanged([=](bool) {
-                              selected = selected.Get() == index
-                                             ? std::numeric_limits<std::size_t>::max()
-                                             : index;
-                          });
-                  }),
-              }.With(Spacing(6.0F)),
-        selected.Get() < overview.hourly.size()
-            ? Caption(bucketDetail(overview.hourly[selected.Get()]))
+            : std::move(interactive_chart),
+        on_details
+            ? View{Row {
+                  TextBtn(Button(std::format("{} ›", tr({"Monitoring", "运行详情"})))
+                              .OnClick(on_details)),
+              }.With(MainAlign(MainAxisAlignment::End))}
             : View{},
     }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)));
 }
@@ -1738,11 +1766,29 @@ View ExactTokenCard(std::string total, std::string prompt, std::string completio
 // the answer to "can my client ask for this name", which the usage table does
 // not give: a model can be routed and never have been called yet.
 [[huxerui::composable]]
-View AvailableModelsPanel(const Overview &overview) {
+View AvailableModelsPanel(const Overview &overview, std::function<void()> on_routes = {}) {
     const ThemeSpec &theme = UseTheme();
+    View header = Row {
+        SectionTitle(tr({"Available models", "可用模型"}),
+                     overview.models_available.empty()
+                         ? std::string{}
+                         : std::format("{} {} · {}", overview.models_available.size(),
+                                       tr({"names", "个名称"}), "/v1/models"))
+            .With(Grow()),
+        on_routes ? View{OutlinedBtn(Button(tr({"Manage routes", "管理路由"}))
+                                         .OnClick(on_routes))}
+                  : View{},
+    }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center));
+    if (overview.models_unavailable) {
+        return Card(Column {
+            std::move(header),
+            ErrorText(tr({"Could not load the model list. Try refreshing.",
+                          "无法读取模型列表，请尝试刷新。"})),
+        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)));
+    }
     if (overview.models_available.empty()) {
         return Card(Column {
-            SectionTitle(tr({"Available models", "可用模型"}), {}),
+            std::move(header),
             EmptyState(Ico::Sparkles, tr({"No model is routed yet", "还没有路由任何模型"}),
                        tr({"Add a route on the Routes page; its model name appears here and "
                            "at /v1/models.",
@@ -1750,38 +1796,35 @@ View AvailableModelsPanel(const Overview &overview) {
         }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)));
     }
     return Card(Column {
-        SectionTitle(tr({"Available models", "可用模型"}),
-                     std::format("{} {} · {}", overview.models_available.size(),
-                                 tr({"names", "个名称"}), "/v1/models")),
+        std::move(header),
         Column {
             ForEach(overview.models_available, [&](const AvailableModel &model) {
                 std::string chain;
                 for (const auto &hop : model.targets) {
                     chain += chain.empty() ? hop : " → " + hop;
                 }
-                return Row {
-                    Row {
-                        Text(model.id, TextRole::Body)
-                            .Style(TextStyle{.font = Font::Monospace(13.0F),
-                                             .foreground = theme.colors.on_surface})
-                            .LineLimit(1)
-                            .Overflow(TextOverflow::Ellipsis),
+                return Column {
+                    Text(model.id, TextRole::Body)
+                        .Style(TextStyle{.font = Font::Monospace(13.0F),
+                                         .foreground = theme.colors.on_surface})
+                        .LineLimit(1)
+                        .Overflow(TextOverflow::Ellipsis),
+                    Flow {
                         BadgePill(model.enabled ? tr({"enabled", "启用"})
                                                 : tr({"disabled", "停用"}),
                                   model.enabled ? ToneRole::Ok : ToneRole::Info),
                         model.policy.empty()
                             ? View{}
                             : BadgePill(model.policy, ToneRole::Info),
-                    }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center), Grow()),
+                    }.With(Spacing(6.0F)),
                     chain.empty() ? View{}
                                   : Text(chain, TextRole::Label)
                                         .Style(TextStyle{
                                             .font = Font::Monospace(11.5F),
                                             .foreground = theme.colors.on_surface_variant})
                                         .LineLimit(1)
-                                        .Overflow(TextOverflow::Ellipsis)
-                                        .With(Frame{.width = 220.0F}),
-                }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center), Padding(8.0F),
+                                        .Overflow(TextOverflow::Ellipsis),
+                }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch), Padding(8.0F),
                        Background(theme.colors.surface_container),
                        CornerRadius(theme.shapes.small));
             }),
@@ -1827,26 +1870,33 @@ View EndpointCard(std::string config_path) {
     }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)));
 }
 
-// The overview. Every number here comes from one `GET /status`; a panel that is
-// missing means this window chose not to draw it, not that the gateway withheld
-// it.
-//
-// Nothing is hidden at zero traffic. An empty gateway is the state a new user
-// sees first, so it gets the same layout with an instruction inside the chart
-// instead of a blank page.
+// Keep the monitoring dashboard available behind a single action.
 [[huxerui::composable]]
 View OverviewPage(const PageData &data, State<std::string> key, State<bool> token_open,
-                  double uptime_boost, std::function<void(std::string)> on_logs) {
+                  double uptime_boost, std::function<void(std::size_t)> navigate,
+                  std::function<void(std::string)> on_logs) {
     const ThemeSpec &theme = UseTheme();
     const Overview &overview = data.overview;
-    const std::string tokens =
-        humanCount(overview.tokens_prompt + overview.tokens_completion);
+    auto details = UseState(false);
+    const std::string tokens = humanCount(overview.tokens_prompt + overview.tokens_completion);
+    if (!details.Get()) {
+        return ScrollView {
+            Column {
+                TrafficPanel(overview, [details] { details = true; }),
+                AvailableModelsPanel(overview, [navigate] { navigate(2); }),
+            }.With(Spacing(16.0F), CrossAlign(CrossAxisAlignment::Stretch),
+                   Padding(EdgeInsets{.right = 14.0F})),
+        }.With(ScrollBar(), Grow());
+    }
     const double share = overview.total_requests == 0
                              ? 1.0
                              : static_cast<double>(overview.total_success) /
                                    static_cast<double>(overview.total_requests);
     return ScrollView {
         Column {
+            Row {
+                OutlinedBtn(Button(tr({"Back to overview", "返回概览"})).OnClick([details] { details = false; })),
+            },
             Row {
                 StatTile(tr({"Total requests", "总请求数"}),
                          humanCount(overview.total_requests),
@@ -2529,6 +2579,8 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
     auto tab = UseState<std::size_t>(0);
     auto discovery = UseState(ProviderDiscovery{});
     auto picked = UseState(std::vector<std::string>{});
+    auto create_routes = UseState(true);
+    auto reveal_key = UseState(false);
     auto tasks = UseTaskScope();
     const std::string credential = key;
 
@@ -2579,8 +2631,6 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
     auto region = UseState(TextEditingValue::FromText(initial.region));
     auto project = UseState(TextEditingValue::FromText(initial.project));
     auto credentials_file = UseState(TextEditingValue::FromText(initial.credentials_file));
-    auto create_routes = UseState(true);
-    auto reveal_key = UseState(false);
     auto note = UseState(TextEditingValue::FromText(initial.note));
     auto models = UseState(TextEditingValue::FromText(initial.models));
     auto groups = UseState(TextEditingValue::FromText(initial.groups));
@@ -2742,6 +2792,9 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                                manual_protocol = true;
                                protocol = TextEditingValue::FromText(choices[creating ? position - 1 : position]);
                            }
+                           if (!discovery->models.empty()) models = TextEditingValue::FromText(initial.models);
+                           discovery = ProviderDiscovery{};
+                           picked = std::vector<std::string>{};
                        }));
     advanced.Add(Row {
         Switch(tr({"Enabled", "启用"}), enabled).OnChanged(
@@ -2792,9 +2845,6 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
         }
         connection.Add(Row { std::move(cloud) }.With(Spacing(10.0F)));
     }
-                           if (!discovery->models.empty()) models = TextEditingValue::FromText(initial.models);
-                           discovery = ProviderDiscovery{};
-                           picked = std::vector<std::string>{};
     if (vertex) {
         connection.Add(TextField(project)
                            .Label(tr({"Project", "项目"}))
@@ -2861,7 +2911,8 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                     .Label(tr({"Models, one per line", "模型，每行一个"}))
                     .LineLimits(TextFieldLineLimits::MultiLine(3, 8))
                     .OnChanged([models](const TextEditingValue &value) { models = value; }));
-    pricing.Add(Row {
+    auto &discovery_section = compact ? connection : pricing;
+    discovery_section.Add(Column {
         TonalBtn(
             Button(discovery->busy ? tr({"Discovering...", "发现中…"})
                                    : tr({"Detect connection & models", "检测连接与模型"}))
@@ -2896,6 +2947,10 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                         if (found.models.empty()) {
                             found.error = tr({"The relay listed no models", "该中转站没有返回模型"});
                         }
+                        if (compact && !found.models.empty()) {
+                            picked = found.models;
+                            models = TextEditingValue::FromText(joinStringList(found.models));
+                        }
                         discovery = std::move(found);
                     });
                 }),
@@ -2916,6 +2971,7 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                     next.erase(found);
                 }
                 picked = std::move(next);
+                if (compact) models = TextEditingValue::FromText(joinStringList(picked.Get()));
             }));
         }
         discovery_section.Add(TonalCard(Column {
@@ -2953,12 +3009,13 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                 true)},
         }));
     }
-                        if (compact && !found.models.empty()) {
-                            picked = found.models;
-                            models = TextEditingValue::FromText(joinStringList(found.models));
-                        }
-    auto &discovery_section = compact ? connection : pricing;
-    discovery_section.Add(Column {
+    if (compact) {
+        connection.Add(TextBtn(Button(tr({"Enter models manually", "手动填写模型"})).OnClick([=] {
+            tab = 1;
+            show_advanced = true;
+        }), true));
+    }
+    pricing.Add(Row {
         TextField(price_in).Label(tr({"Price in $/1M", "输入价 $/百万"}))
             .With(Grow())
             .OnChanged([price_in](const TextEditingValue &value) { price_in = value; }),
@@ -2977,7 +3034,6 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
             TonalBtn(Button(tr({"Add model price", "新增模型价格"})).OnClick([=] {
                 price_rows.Update([](ModelPriceRows &state) {
                     state.push_back({.id = detail::nextRowId(), .fields = {}});
-                if (compact) models = TextEditingValue::FromText(joinStringList(picked.Get()));
                 });
             }), true),
         }.With(MainAlign(MainAxisAlignment::Start)),
@@ -3009,12 +3065,6 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
             .With(Grow())
             .OnChanged([rpm](const TextEditingValue &value) { rpm = value; }),
     }.With(Spacing(10.0F)));
-    if (compact) {
-        connection.Add(TextBtn(Button(tr({"Enter models manually", "手动填写模型"})).OnClick([=] {
-            tab = 1;
-            show_advanced = true;
-        }), true));
-    }
 
     // ── tab 4: advanced ────────────────────────────────────────────────────
     advanced.Add(TextField(headers)
@@ -3040,6 +3090,20 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                      .Label(tr({"Note", "备注"}))
                      .LineLimits(TextFieldLineLimits::MultiLine(1, 3))
                      .OnChanged([note](const TextEditingValue &value) { note = value; }));
+
+    const ProviderDraft pending_draft = draft();
+    const auto route_preview = routesForNewProvider(data.config_json, pending_draft);
+    View route_controls;
+    if (creating && !pending_draft.models.empty()) {
+        route_controls = Column {
+            Checkbox(tr({"Create routes automatically", "自动创建路由"}), create_routes)
+                .OnChanged([create_routes](bool value) { create_routes = value; }),
+            Caption(std::format("{} {} · {} {}", route_preview.proposals.size(),
+                                tr({"new routes", "条新路由"}), route_preview.skipped,
+                                tr({"models already covered", "个模型已有路由"}))),
+        }.With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Stretch),
+               Enabled(!busy && !discovery->busy));
+    }
 
     Views body;
     if (tab.Get() == 0) {
@@ -3079,6 +3143,14 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
         std::move(route_controls),
         error->empty() ? View{} : ErrorText(error.Get()),
         Row {
+            compact ? View{TextBtn(Button(tr({"More options", "更多选项"})).OnClick([=] {
+                tab = 3;
+                show_advanced = true;
+            }).With(Enabled(!busy && !discovery->busy)), true)}
+                    : creating ? View{TextBtn(Button(tr({"Simple view", "简洁模式"})).OnClick([=] {
+                          tab = 0;
+                          show_advanced = false;
+                      }).With(Enabled(!busy && !discovery->busy)), true)} : View{},
             OutlinedBtn(Button(tr({"Cancel", "取消"})).OnClick(close)),
             Button(busy ? tr({"Saving...", "保存中…"})
                         : creating ? tr({"Add relay", "添加中转站"}) : tr({"Save", "保存"}))
@@ -3088,6 +3160,7 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                         return;
                     }
                     const ProviderDraft pending = draft();
+                    const bool add_routes = create_routes.Get();
                     busy = true;
                     error = std::string{};
                     tasks.Launch([=]() -> Task<void> {
@@ -3099,20 +3172,6 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                             busy = false;
                             error = problem;
                             co_return;
-    const ProviderDraft pending_draft = draft();
-    const auto route_preview = routesForNewProvider(data.config_json, pending_draft);
-    View route_controls;
-    if (creating && !pending_draft.models.empty()) {
-        route_controls = Column {
-            Checkbox(tr({"Create routes automatically", "自动创建路由"}), create_routes)
-                .OnChanged([create_routes](bool value) { create_routes = value; }),
-            Caption(std::format("{} {} · {} {}", route_preview.proposals.size(),
-                                tr({"new routes", "条新路由"}), route_preview.skipped,
-                                tr({"models already covered", "个模型已有路由"}))),
-        }.With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Stretch),
-               Enabled(!busy && !discovery->busy));
-    }
-
                         }
                         Reply reply = co_await saveConfig(*http, credential, document);
                         busy = false;
@@ -3144,14 +3203,6 @@ View SummaryTile(std::string label, std::string value) {
                .top = 6.0F, .right = 12.0F, .bottom = 6.0F, .left = 12.0F}),
            Background(theme.colors.surface_container_low), CornerRadius(theme.shapes.medium),
            Border{.color = theme.colors.outline, .width = 1.0F});
-            compact ? View{TextBtn(Button(tr({"More options", "更多选项"})).OnClick([=] {
-                tab = 3;
-                show_advanced = true;
-            }).With(Enabled(!busy && !discovery->busy)), true)}
-                    : creating ? View{TextBtn(Button(tr({"Simple view", "简洁模式"})).OnClick([=] {
-                          tab = 0;
-                          show_advanced = false;
-                      }).With(Enabled(!busy && !discovery->busy)), true)} : View{},
 }
 
 // The page's toolbar: one search box, one status segment, and the groups the
@@ -3160,7 +3211,6 @@ View SummaryTile(std::string label, std::string value) {
 [[huxerui::composable]]
 View ProviderToolbar(State<std::string> query, State<std::string> status,
                      State<std::string> group, const std::vector<Provider> &providers,
-                    const bool add_routes = create_routes.Get();
                      std::size_t visible, const std::vector<ProviderPreset> &presets,
                      State<ProviderEditor> editor) {
     auto text = UseState(TextEditingValue::FromText(query.Get()));
@@ -5969,7 +6019,7 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
             // Clicking a relay's log button jumps to the log page already
             // filtered to it, so the operator lands on the answer instead of
             // repeating the search by hand.
-            body = OverviewPage(data.Get(), key, token_open, uptime_boost.Get(),
+            body = OverviewPage(data.Get(), key, token_open, uptime_boost.Get(), on_navigate,
                                 [=](std::string provider) {
                 provider_filter = std::move(provider);
                 query = provider_filter.Get();
