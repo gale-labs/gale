@@ -68,11 +68,17 @@ void register_plugins(CLI::App &root, Context &ctx) {
     plugins->require_subcommand(1);
     struct Args { std::string source, id, options; };
     auto args = std::make_shared<Args>();
-    auto *add = plugins->add_subcommand("add", tr("Install a local JavaScript file or package (disabled)"));
-    add->add_option("path", args->source, tr("Local JavaScript file or package directory"))->required();
+    auto *add = plugins->add_subcommand("add", tr("Install from npm, GitHub, or a local file or directory (disabled)"));
+    add->add_option("source", args->source, tr("npm package name, GitHub repository URL, or local ZIP, JavaScript file or directory"))->required();
     add->add_option("--id", args->id, tr("Plugin id"));
     add->callback([&, args] {
-        auto result = gale::installLocalPlugin(configPathFor(ctx), gale::pathFromUtf8(args->source), args->id);
+        const auto source = gale::trim(args->source);
+        const auto path = gale::pathFromUtf8(source);
+        std::error_code ec;
+        const bool remote = gale::isRemotePluginSource(source) &&
+            (source.contains("://") || !std::filesystem::exists(std::filesystem::symlink_status(path, ec)));
+        auto result = remote ? gale::installRemotePlugin(configPathFor(ctx), source, args->id)
+                             : gale::installLocalPlugin(configPathFor(ctx), path, args->id);
         if (!result) { printError(tr(result.error())); ctx.exitCode = kExitFail; }
         else printNote(tr("Plugin installed disabled; reload plugins and enable it after reviewing its code"), ctx.quiet);
     });
