@@ -48,7 +48,10 @@ export function onUsage(row) {
 export const strategies = { reverse: { order: (_pool, seats) => seats.map(x => x.index).reverse() } };
 export function models() { return ['script-model']; }
 export function encode(ctx) { return {path: '/vendor', body: {target: ctx.upstream_model, stream: ctx.stream}}; }
-export function decode(ctx) { return {model: ctx.model, custom: ctx.body.answer}; }
+export function decode(ctx) {
+  if (ctx.body === null && ctx.sse === 'data: answer\n\n') return {custom: 'buffered'};
+  return {model: ctx.model, custom: ctx.body.answer};
+}
 export function stream(ctx) {
   if (ctx.eof) return null;
   if (ctx.data === 'broken') throw new Error('conversion failed');
@@ -87,6 +90,7 @@ export function stream(ctx) {
         if (body.value("stream", false)) {
             res.set_content(target == "broken" ? "data: broken\n\n" : "event: token\r\ndata: token\r\n\r\n", "text/event-stream");
         }
+        else if (target == "broken") res.set_content("data: answer\n\n", "text/event-stream; charset=utf-8");
         else res.set_content(R"({"answer":42})", "application/json");
     });
     upstream.Post("/api/coding/paas/v4/chat/completions", [](const auto &req, auto &res) {
@@ -186,7 +190,8 @@ export function stream(ctx) {
             const auto catalog_response = get("/__gale/config");
             const auto catalog = json::parse(desc(catalog_response), nullptr, false);
             const auto presets = catalog.is_object() ? catalog.value("plugin_providers", json::array()) : json::array();
-            LR_CHECK_MSG(catalog.is_object() && catalog["config"]["providers"].size() == 2,
+            LR_CHECK_MSG(catalog_response && catalog_response->status == 200 && catalog.is_object() &&
+                         catalog.value("config", json::object()).value("providers", json::array()).size() == 2,
                          "enabling a plugin must not add relays: " + catalog.dump());
             LR_CHECK_MSG(presets.size() == 2 && presets[0].value("key", "") == "fixture/script" &&
                          presets[0].value("supports_stream", false) && !presets[1].value("supports_stream", true) &&
@@ -210,6 +215,10 @@ export function stream(ctx) {
             LR_CHECK_MSG(result && result->status == 200 && result->body.contains("\"custom\":42"), desc(result));
             const auto sse = chat({{"model", "custom"}, {"stream", true}});
             LR_CHECK_MSG(sse && sse->status == 200 && sse->body.contains("token") && sse->body.contains("[DONE]"), desc(sse));
+            const auto buffered_sse = chat({{"model", "broken-stream"}});
+            LR_CHECK_MSG(buffered_sse && buffered_sse->status == 200 &&
+                         buffered_sse->get_header_value("Content-Type").starts_with("application/json") &&
+                         buffered_sse->body.contains("\"custom\":\"buffered\""), desc(buffered_sse));
             const int before_broken = calls.load();
             const auto broken = chat({{"model", "broken-stream"}, {"stream", true}});
             LR_CHECK_MSG(calls == before_broken + 1 && (!broken || !broken->body.contains("[DONE]")),
@@ -316,6 +325,8 @@ export function stream(ctx) {
                 {"options", {{"mapping", {{"fast", "served"}}}, {"extra", 12}}}});
             LR_CHECK_MSG(saved_ui && saved_ui->status == 200 && desc(saved_ui).contains("\"extra\":12"), desc(saved_ui));
             const auto panels = get("/__gale/config");
+            const auto pages = json::parse(desc(panels)).value("plugin_pages", json::array());
+            LR_CHECK_MSG(pages.size() == 1 && pages.front().value("id", "") == "ui-demo", pages.dump());
             LR_CHECK_MSG(panels && desc(panels).contains("Fixture panel") && !desc(panels).contains("\"extra\""), desc(panels));
             const auto disabled_ui = post("/__gale/plugins", {{"id", "ui-demo"}, {"enabled", false}});
             const auto disabled_panels = get("/__gale/config");

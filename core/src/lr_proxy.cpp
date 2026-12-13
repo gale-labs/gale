@@ -3228,6 +3228,10 @@ struct ProxyServer::Impl {
                 }
             }
             std::string payload = attempt_body;
+            // Headers an `encode` hook added. Applied once the forwarded config
+            // exists, so a per-request value (a session id, a per-call Accept)
+            // wins over a static provider.headers default.
+            std::map<std::string, std::string> plugin_headers;
             // How many Responses fields the relay below did not get to see, so
             // the log line can say the workaround actually fired instead of
             // leaving the operator to guess whether it did.
@@ -3264,6 +3268,14 @@ struct ProxyServer::Impl {
                 args["body"]["model"] = upstream_model;
                 json hook_state = json::object();
                 auto encoded = plugin->call("encode", args, json::object(), hook_state);
+                auto extra_headers = encoded && encoded->is_object() ? detail::pluginHeaders(*encoded)
+                                                                    : std::expected<std::map<std::string, std::string>, std::string>{};
+                if (!extra_headers) {
+                    recordSystem(plugin->id + " / encode: " + extra_headers.error(), "warn");
+                    last_error = "plugin protocol could not encode the request";
+                    last_status = 502;
+                    continue;
+                }
                 if (encoded && encoded->is_object() && encoded->contains("path") &&
                     (*encoded)["path"].is_string() &&
                     detail::isPluginPath((*encoded)["path"].get_ref<const std::string &>()) &&
@@ -3271,6 +3283,7 @@ struct ProxyServer::Impl {
                     encoded->contains("body") && (*encoded)["body"].is_object()) {
                     path = (*encoded)["path"].get<std::string>();
                     payload = dumpJson((*encoded)["body"]);
+                    plugin_headers = std::move(*extra_headers);
                 } else {
                     recordSystem(plugin->id + " / encode: expected a valid path and JSON body", "warn");
                     last_error = "plugin protocol could not encode the request";
@@ -3334,6 +3347,9 @@ struct ProxyServer::Impl {
                 }
                 forwarded_provider = std::move(*transport);
             } else if (plugin) forwarded_provider.protocol = "openai";
+            for (auto &[name, value] : plugin_headers) {
+                forwarded_provider.headers.insert_or_assign(std::move(name), std::move(value));
+            }
             if (ctx.stream) {
                 last_status = relayStream(ctx, res, forwarded_provider, candidate, path, payload, attempt,
                                           budget, last_error, ingress_protocol, request_type, media,
@@ -3410,7 +3426,14 @@ struct ProxyServer::Impl {
             } else if (plugin && good) {
                 auto &args = plugin_context;
                 args["status"] = result.status;
-                args["body"] = json::parse(result.body, nullptr, false);
+                // Stream-only providers can still serve a buffered client.
+                // Keep framing intact for the provider-specific decoder.
+                if (toLower(contentTypeOf(result)).starts_with("text/event-stream")) {
+                    args["body"] = nullptr;
+                    args["sse"] = result.body;
+                } else {
+                    args["body"] = json::parse(result.body, nullptr, false);
+                }
                 json hook_state = json::object();
                 auto converted = args["body"].is_discarded() ? std::nullopt
                     : plugin->call("decode", args, json::object(), hook_state);
@@ -4848,6 +4871,8 @@ std::expected<void, std::string> ProxyServer::start(const AppConfig &config) {
             if (!allowPluginWrite(req, res, "login")) return;
             const auto body = req.body.size() <= 16 * 1024 ? json::parse(req.body, nullptr, false) : json{};
             const char *key = action == "start" ? "provider" : "id";
+            // A poll login has no callback to paste, so `complete` accepts an
+            // empty string for it; every other action carries exactly one field.
             if (!body.is_object() || body.size() != (action == "complete" ? 2u : 1u) ||
                 !body.contains(key) || !body[key].is_string() ||
                 (action == "complete" && (!body.contains("callback") || !body["callback"].is_string()))) {
@@ -5018,6 +5043,7 @@ std::expected<void, std::string> ProxyServer::start(const AppConfig &config) {
         std::vector<std::string> strategies;
         auto presets = json::array();
         auto panels = json::array();
+        auto pages = json::array();
         for (const auto &p : impl_->js_plugins.snapshot()) {
             if (!p->error.empty()) continue;
             if (p->provider) {
@@ -5028,11 +5054,18 @@ std::expected<void, std::string> ProxyServer::start(const AppConfig &config) {
             if (p->enabled && p->ui.contains("panels")) {
                 for (const auto &slot : p->ui["panels"]) panels.push_back({{"id", p->id}, {"slot", slot}, {"title", p->ui["title"]}});
             }
+            // A plugin that declared `ui.page` gets a destination of its own.
+            // Only the title and id travel: the page body is the same options
+            // form the plugins page draws, so there is nothing else to send.
+            if (p->enabled && p->ui.is_object() && p->ui.value("page", false) && p->ui.contains("title")) {
+                pages.push_back({{"id", p->id}, {"title", p->ui["title"]}});
+            }
         }
         root["plugin_protocols"] = std::move(protocols);
         root["plugin_strategies"] = std::move(strategies);
         root["plugin_providers"] = std::move(presets);
         root["plugin_panels"] = std::move(panels);
+        root["plugin_pages"] = std::move(pages);
         res.status = 200;
         res.set_content(dumpJson(root, 2), "application/json");
     });
