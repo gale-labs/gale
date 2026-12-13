@@ -4872,9 +4872,11 @@ std::expected<void, std::string> ProxyServer::start(const AppConfig &config) {
             const auto body = req.body.size() <= 16 * 1024 ? json::parse(req.body, nullptr, false) : json{};
             const char *key = action == "start" ? "provider" : "id";
             // A poll login has no callback to paste, so `complete` accepts an
-            // empty string for it; every other action carries exactly one field.
-            if (!body.is_object() || body.size() != (action == "complete" ? 2u : 1u) ||
+            // empty string for it. `start` may name the relay it signs in for,
+            // which is how one plugin holds a token per account.
+            if (!body.is_object() || body.size() > (action == "complete" ? 2u : 2u) ||
                 !body.contains(key) || !body[key].is_string() ||
+                (body.contains("account") && !body["account"].is_string()) ||
                 (action == "complete" && (!body.contains("callback") || !body["callback"].is_string()))) {
                 sendError(res, 400, "Expected a JSON login request", "invalid_request", "plugin_login_failed");
                 return;
@@ -4887,9 +4889,22 @@ std::expected<void, std::string> ProxyServer::start(const AppConfig &config) {
                     if (!impl_->js_plugins.supportsCodexLogin()) return std::unexpected("Enable the Codex subscription plugin first");
                     return impl_->plugin_logins.start(value);
                 }
+                // A relay id signs in for that one relay, so the same plugin can
+                // hold a token per account. A bare plugin id keeps the older
+                // one-token-per-plugin shape.
+                const auto account = body.value("account", std::string{});
+                if (!account.empty()) {
+                    // `snapshotConfig()` returns a copy, so the relay is taken by
+                    // value: a pointer into that temporary would dangle before
+                    // the comparison runs.
+                    const auto config = impl_->snapshotConfig();
+                    const auto *relay = config.provider(account);
+                    if (!relay || relay->protocol != std::string{detail::kJsProtocolPrefix} + value)
+                        return std::unexpected("Unknown login provider");
+                }
                 const auto plugin = impl_->js_plugins.provider(std::string{detail::kJsProtocolPrefix} + value);
                 if (!plugin || !plugin->oauth) return std::unexpected("Unknown login provider");
-                return impl_->plugin_logins.start(plugin->id, *plugin->oauth);
+                return impl_->plugin_logins.start(plugin->id, *plugin->oauth, account);
             }();
             if (!result) {
                 const auto &error = result.error();

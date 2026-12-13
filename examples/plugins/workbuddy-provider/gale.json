@@ -49,5 +49,14 @@
       ],
       "supports_stream": true
     }
-  ]
+  ],
+  "login": {
+    "type": "oauth2_pkce",
+    "mode": "poll",
+    "state_url": "https://www.workbuddy.ai/v2/plugin/auth/state?platform=CLI",
+    "token_url": "https://www.workbuddy.ai/v2/plugin/auth/token",
+    "account_url": "https://www.workbuddy.ai/v2/plugin/login/account",
+    "base_url": "https://www.workbuddy.ai",
+    "chat_path": "/v2/chat/completions"
+  }
 }

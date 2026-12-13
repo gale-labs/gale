@@ -2281,7 +2281,8 @@ std::string initialsOf(std::string_view name) {
 [[huxerui::composable]]
 View ProviderCard(const Provider &provider, std::size_t index, PageData data,
                   State<std::string> key, State<ProviderEditor> editor,
-                  State<ProviderRemoval> removal, std::function<void()> on_changed) {
+                  State<ProviderRemoval> removal, std::function<void()> on_changed,
+                  std::function<void(std::string, std::string)> on_login = {}) {
     const ThemeSpec &theme = UseTheme();
     auto http = UseService<HttpClient>();
     const auto clipboard = UseApplication().Clipboard();
@@ -2404,6 +2405,14 @@ View ProviderCard(const Provider &provider, std::size_t index, PageData data,
         Flow { std::move(chips) }.With(Spacing(6.0F)),
         Divider(),
         Row {
+            // A relay that signs in through its plugin gets its own button here:
+            // one plugin can hold a token per relay, so the relay is the thing
+            // being signed in, not the plugin.
+            provider.protocol.starts_with("plugin:js-") && on_login
+                ? TonalBtn(Button(tr({"Sign in", "登录"})).OnClick([=] {
+                      on_login(provider.protocol.substr(10), id);
+                  }), true)
+                : View{},
             TonalBtn(
                 Button(tr({"Probe", "探测"})).With(Enabled(!busy)).OnClick([=] {
                     if (busy) {
@@ -4739,6 +4748,9 @@ struct LoginFlow {
     bool poll = false;
     bool open = false;
     std::string provider;
+    // The relay this sign-in belongs to, when the plugin serves several. The
+    // credential is stored for that relay, not for the plugin as a whole.
+    std::string account;
     std::string id;
     std::string url;
     std::string status;
@@ -4755,9 +4767,38 @@ View LoginCard(State<LoginFlow> flow, State<std::string> key, std::function<void
     const auto clipboard = UseApplication().Clipboard();
     const std::string credential = key;
 
+    // A relay's Sign in button opens this card with a placeholder id; the
+    // request that mints the real session is sent here, so every entry point
+    // goes through one start path.
+    Lifecycle([=] {
+        std::function<void()> nothing = [] {};
+        if (!flow->open || flow->id.empty() || !flow->id.starts_with("starting-") ||
+            flow->provider.empty()) {
+            return nothing;
+        }
+        const std::string plugin = flow->provider;
+        const std::string account = flow->account;
+        auto job = tasks.Launch([=]() -> Task<void> {
+            Reply reply = co_await send(*http, credential, HttpMethod::Post,
+                                        "/plugins/login/start",
+                                        loginStartRequest(plugin, account));
+            const auto parsed = parseLoginReply(reply.status, reply.body);
+            flow.Update([&](LoginFlow &state) {
+                state.poll = parsed.poll;
+                state.id = parsed.id;
+                state.url = parsed.url;
+                state.status = parsed.status;
+                state.error = parsed.error;
+                state.open = parsed.error.empty();
+            });
+        });
+        std::function<void()> cancel = [job] { job.Cancel(); };
+        return cancel;
+    }, flow->open, flow->id, flow->provider);
+
     Lifecycle([=] {
         auto job = tasks.Launch([=]() -> Task<void> {
-            if (!flow->poll || flow->id.empty()) co_return;
+            if (!flow->poll || flow->id.empty() || flow->id.starts_with("starting-")) co_return;
             const std::string id = flow->id;
             while (flow->open && flow->id == id) {
                 co_await Delay(std::chrono::seconds(3));
@@ -6130,7 +6171,13 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                     const std::size_t position = visible_providers[k];
                     const Provider &provider = data->providers[position];
                     pair.Add(ProviderCard(provider, position, data.Get(), key, edit,
-                                          provider_removal, saved)
+                                          provider_removal, saved,
+                                          [=](std::string plugin_id, std::string relay_id) {
+                                              flow = LoginFlow{.open = true,
+                                                               .provider = plugin_id,
+                                                               .account = relay_id,
+                                                               .id = "starting-" + relay_id};
+                                          })
                                  .Key(provider.id)
                                  .With(Grow()));
                 }

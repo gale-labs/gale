@@ -4445,8 +4445,12 @@ inline std::string validatePluginOptions(const std::vector<PluginField> &fields,
 
 // ── plugin login ────────────────────────────────────────────────────────────
 
-inline std::string loginStartRequest(std::string_view provider) {
-    return Json{{"provider", provider}}.dump();
+inline std::string loginStartRequest(std::string_view provider, std::string_view account = {}) {
+    Json body{{"provider", provider}};
+    // A relay id signs in for that one relay, so one plugin can hold a token
+    // per account. An empty account keeps the one-token-per-plugin shape.
+    if (!account.empty()) body["account"] = account;
+    return body.dump();
 }
 
 inline std::string loginCompleteRequest(std::string_view id, std::string_view callback) {

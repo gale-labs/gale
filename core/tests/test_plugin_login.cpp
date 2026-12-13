@@ -50,6 +50,22 @@ std::expected<json, std::string> mockOAuth(std::string_view url, std::string_vie
 }
 } // namespace
 
+namespace {
+int multi_tokens = 0;
+std::expected<json, std::string> multiPoll(std::string_view url, std::string_view state) {
+    if (url == "https://auth.example.test/start" && state.empty())
+        return json{{"state", "multi-state"}, {"authUrl", "https://auth.example.test/signin"}};
+    if (url != "https://auth.example.test/token" || state != "multi-state")
+        return std::unexpected("wrong poll request");
+    return json{{"accessToken", "token-" + std::to_string(++multi_tokens)},
+                {"refreshToken", "refresh-" + std::to_string(multi_tokens)}, {"expiresIn", 3600}};
+}
+std::expected<json, std::string> noHeaderRefresh(std::string_view, std::string_view,
+    const std::vector<std::pair<std::string, std::string>> &) {
+    return std::unexpected("no header refresh in this fixture");
+}
+} // namespace
+
 int main() {
     LR_GROUP("authorization code, state, PKCE, refresh and origin restrictions");
     PluginLogins login(mockExchange);
@@ -210,6 +226,34 @@ int main() {
                 LR_CHECK_MSG(refreshed && refreshed->api_key == "renewed", "header refresh failed");
             }
         }
+        // One plugin, two relays, one token each: the second sign-in must not
+        // overwrite the first, and each relay reads back its own credential.
+        {
+            // The hook types are plain function pointers, so the counter lives
+            // in a file-static rather than in a capture.
+            multi_tokens = 0;
+            PluginLogins multi(mockExchange, mockOAuth, noHeaderRefresh, multiPoll);
+            const auto first = multi.start("fixture", **poll_spec, "relay-a");
+            LR_CHECK_MSG(first && first->value("mode", "") == "poll", first ? first->dump() : first.error());
+            if (first) {
+                const auto done = multi.complete(first->value("id", ""), "");
+                LR_CHECK_MSG(done && done->value("status", "") == "connected", multi.status("relay-a"));
+            }
+            const auto second = multi.start("fixture", **poll_spec, "relay-b");
+            LR_CHECK_MSG(second && second->value("mode", "") == "poll", second ? second->dump() : second.error());
+            if (second) {
+                const auto done = multi.complete(second->value("id", ""), "");
+                LR_CHECK_MSG(done && done->value("status", "") == "connected", multi.status("relay-b"));
+            }
+            ProviderConfig relay_a{.base_url = oauth.base_url, .id = "relay-a"};
+            ProviderConfig relay_b{.base_url = oauth.base_url, .id = "relay-b"};
+            const auto a = multi.transport(relay_a, "fixture", **poll_spec);
+            const auto b = multi.transport(relay_b, "fixture", **poll_spec);
+            LR_CHECK_MSG(a && b && a->api_key != b->api_key, "the two relays share one credential");
+            if (a && b) LR_CHECK_MSG(a->api_key == "token-1" && b->api_key == "token-2",
+                                     a->api_key + " / " + b->api_key);
+        }
+
         login_node.erase("state_url");
         LR_CHECK_MSG(!pluginOAuth(polling, "fixture"), "missing state URL accepted");
         // Renewal off: the token is used until it expires, never exchanged.

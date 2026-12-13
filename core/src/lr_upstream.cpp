@@ -727,11 +727,21 @@ std::expected<json, std::string> detail::exchangePluginTokenHeader(std::string_v
 std::expected<json, std::string> detail::requestLoginPoll(std::string_view url, std::string_view state) {
     constexpr auto error = "Plugin login request failed";
     std::string root, path, scheme;
-    if (!splitBaseUrl(url, root, path, scheme) || scheme != "https" || !fixedPluginPath(path)) {
+    if (!splitBaseUrl(url, root, path, scheme) || scheme != "https") {
         return std::unexpected(error);
     }
+    // A manifest may carry one fixed query on a poll endpoint; it is a
+    // validated constant (`?platform=CLI`), never caller input. `state` is
+    // added by the host, so it cannot be smuggled in through this query.
+    std::string fixed_query;
+    if (const auto mark = path.find('?'); mark != std::string_view::npos) {
+        fixed_query = path.substr(mark);
+        path.erase(mark);
+    }
+    if (!fixedPluginPath(path)) return std::unexpected(error);
     const bool start = state.empty();
     if (!start) path += "?state=" + httplib::encode_uri_component(std::string{state});
+    else path += fixed_query;
     const ProviderConfig transport{.base_url = root, .timeout_sec = 15, .connect_timeout_sec = 5};
     std::string body;
     const auto res = codexHttp(transport, root, std::move(path), start ? "{}" : "", "application/json",
@@ -745,6 +755,42 @@ std::expected<json, std::string> detail::requestLoginPoll(std::string_view url, 
     if (res->status != 200) return std::unexpected(error);
     auto result = json::parse(body, nullptr, false);
     if (!result.is_object()) return std::unexpected(error);
+    // Providers that wrap replies in `{code, msg, data}` are common in the
+    // device-flow world. Accept that envelope as well as a bare object, but
+    // only when the code says success: a failure code is never a token.
+    if (result.contains("code") && result.contains("data") && result["data"].is_object()) {
+        const auto code = result["code"];
+        const int value = code.is_number_integer() ? code.get<int>() : -1;
+        if (value != 0) return json::object(); // still pending / refused: no credential yet
+        return result["data"];
+    }
+    return result;
+}
+
+std::expected<json, std::string> detail::requestLoginAccount(std::string_view url, std::string_view token,
+                                                             std::string_view state) {
+    constexpr auto error = "Plugin login account request failed";
+    std::string root, path, scheme;
+    if (!splitBaseUrl(url, root, path, scheme) || scheme != "https" ||
+        token.empty() || state.empty()) return std::unexpected(error);
+    if (const auto mark = path.find('?'); mark != std::string_view::npos) path.erase(mark);
+    if (!fixedPluginPath(path)) return std::unexpected(error);
+    path += "?state=" + httplib::encode_uri_component(std::string{state});
+    auto transport = ProviderConfig{.base_url = root, .timeout_sec = 15, .connect_timeout_sec = 5};
+    transport.headers["Authorization"] = "Bearer " + std::string{token};
+    std::string body;
+    const auto res = codexHttp(transport, root, std::move(path), "", "application/json",
+        "application/json", [&](std::string_view chunk) {
+            if (chunk.size() > 64 * 1024 - body.size()) return false;
+            body += chunk;
+            return true;
+        });
+    if (!res || res->status != 200) return std::unexpected(error);
+    auto result = json::parse(body, nullptr, false);
+    if (!result.is_object()) return std::unexpected(error);
+    if (result.contains("code") && result.contains("data") && result["data"].is_object()) {
+        return result["code"] == 0 ? result["data"] : json::object();
+    }
     return result;
 }
 

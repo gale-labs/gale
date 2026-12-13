@@ -152,6 +152,30 @@ std::expected<std::optional<PluginOAuth>, std::string> pluginOAuth(const json &s
         return slash == std::string_view::npos ? !require_path :
             fixedPluginPath(value.substr(slash)) && (!require_path || !path.empty());
     };
+    // A poll endpoint may carry one fixed query (`?platform=CLI`) that the
+    // service needs. It is a constant in a validated manifest, never caller
+    // input, and the `state` the host adds cannot be injected through it.
+    const auto validPollUrl = [&](std::string_view value) {
+        const auto query = value.find('?');
+        if (query == std::string_view::npos) return valid_url(value, false, true);
+        auto path = value.substr(0, query);
+        if (!valid_url(path, false, true)) return false;
+        const auto fragment = value.find('#', query);
+        const auto params = value.substr(query + 1, fragment == std::string_view::npos
+            ? std::string_view::npos : fragment - query - 1);
+        if (params.empty() || params.size() > 128 || params.contains('?')) return false;
+        return std::ranges::all_of(params | std::views::split('&'), [](const auto &part) {
+            const std::string_view pair{part.begin(), part.end()};
+            const auto eq = pair.find('=');
+            const auto allow = [](std::string_view v) {
+                return !v.empty() && std::ranges::all_of(v, [](unsigned char c) {
+                    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                           (c >= '0' && c <= '9') || c == '_' || c == '-';
+                });
+            };
+            return eq != std::string_view::npos && allow(pair.substr(0, eq)) && allow(pair.substr(eq + 1));
+        });
+    };
     if (!valid_url(oauth.token_url, false, true) || !valid_url(oauth.base_url, false, false) ||
         (oauth.mode != "poll" && (!valid_url(oauth.authorize_url, false, true) ||
          !valid_url(oauth.redirect_uri, true, true) || !visible(oauth.client_id, 256))) || !fixedPluginPath(oauth.chat_path) || oauth.scope.size() > 1024 ||
@@ -161,8 +185,8 @@ std::expected<std::optional<PluginOAuth>, std::string> pluginOAuth(const json &s
     // page and the one that answers with a token.
     if (oauth.mode == "poll") {
         if (!oauth.authorize_url.empty() || !oauth.redirect_uri.empty() ||
-            !valid_url(oauth.state_url, false, true)) return std::unexpected(invalid);
-        if (!oauth.account_url.empty() && !valid_url(oauth.account_url, false, true)) return std::unexpected(invalid);
+            !validPollUrl(oauth.state_url)) return std::unexpected(invalid);
+        if (!oauth.account_url.empty() && !validPollUrl(oauth.account_url)) return std::unexpected(invalid);
     } else if (!oauth.state_url.empty() || !oauth.account_url.empty()) {
         return std::unexpected(invalid);
     }
@@ -186,18 +210,20 @@ PluginLogins::PluginLogins(Exchange exchange, OAuthExchange oauth_exchange, OAut
 
 std::expected<json, std::string> PluginLogins::start(std::string_view provider) {
     if (provider != "codex") return std::unexpected("Unknown login provider");
-    return begin({}, kCodexOAuth);
+    return begin({}, kCodexOAuth, {});
 }
 
-std::expected<json, std::string> PluginLogins::start(std::string_view id, const PluginOAuth &oauth) {
-    return begin(id, oauth);
+std::expected<json, std::string> PluginLogins::start(std::string_view id, const PluginOAuth &oauth,
+                                                    std::string_view account) {
+    return begin(id, oauth, account);
 }
 
-std::expected<json, std::string> PluginLogins::begin(std::string_view plugin, const PluginOAuth &oauth) {
+std::expected<json, std::string> PluginLogins::begin(std::string_view plugin, const PluginOAuth &oauth,
+                                                    std::string_view account) {
     std::unique_lock lock{mutex_, std::try_to_lock};
     const auto now = std::chrono::steady_clock::now();
     if (!lock || (session_ && session_->deadline > now)) return std::unexpected("A plugin login is already in progress");
-    if (oauth.mode == "poll") return beginPoll(plugin, oauth, now);
+    if (oauth.mode == "poll") return beginPoll(plugin, oauth, account, now);
     auto id = randomToken(), state = randomToken(), verifier = randomToken();
     std::array<unsigned char, SHA256_DIGEST_LENGTH> digest{};
     if (id.empty() || state.empty() || verifier.empty() ||
@@ -215,7 +241,8 @@ std::expected<json, std::string> PluginLogins::begin(std::string_view plugin, co
         params.emplace("codex_cli_simplified_flow", "true");
         params.emplace("originator", "gale");
     }
-    session_ = Session{id, std::move(state), std::move(verifier), now + 5min, std::string{plugin}, oauth};
+    session_ = Session{id, std::move(state), std::move(verifier), now + 5min, std::string{plugin},
+                       std::string{account}, oauth};
     return json{{"status", "pending"}, {"id", std::move(id)}, {"url", oauth.authorize_url + '?' + form(params)}, {"redirect_uri", oauth.redirect_uri}};
 }
 
@@ -223,6 +250,7 @@ std::expected<json, std::string> PluginLogins::begin(std::string_view plugin, co
 // to finish it. There is no redirect to paste: the provider answers the token
 // endpoint once the user is done, after browser approval.
 std::expected<json, std::string> PluginLogins::beginPoll(std::string_view plugin, const PluginOAuth &oauth,
+                                                        std::string_view account,
                                                         std::chrono::steady_clock::time_point now) {
     constexpr auto unreachable = "Cannot start the provider sign-in";
     auto id = randomToken();
@@ -231,7 +259,7 @@ std::expected<json, std::string> PluginLogins::beginPoll(std::string_view plugin
     if (!started) return std::unexpected(unreachable);
     const auto state = field(*started, "state"), url = field(*started, "authUrl");
     if (!visible(state, 2048) || !visible(url, 2048) || !url.starts_with("https://")) return std::unexpected(unreachable);
-    session_ = Session{id, state, {}, now + 5min, std::string{plugin}, oauth};
+    session_ = Session{id, state, {}, now + 5min, std::string{plugin}, std::string{account}, oauth};
     return json{{"status", "pending"}, {"id", std::move(id)}, {"url", url}, {"mode", "poll"}};
 }
 
@@ -252,7 +280,15 @@ PluginLogins::pollCredential(const PluginOAuth &oauth, std::string_view state) {
                          ? (*reply)["expiresIn"].get<std::int64_t>()
                          : 0;
     if (ttl <= 0 || ttl > 400 * 86400) return std::unexpected("Invalid plugin OAuth token response");
-    return std::optional<Credential>{Credential{access, refresh, {}, std::chrono::steady_clock::now() + std::chrono::seconds(ttl)}};
+    // The account endpoint answers with the uid request headers need. It is
+    // declared by the manifest and called with the fresh token as a bearer.
+    std::string account;
+    if (!oauth.account_url.empty()) {
+        auto named = requestLoginAccount(oauth.account_url, access, state);
+        if (named) account = field(*named, "uid");
+    }
+    return std::optional<Credential>{Credential{access, refresh, std::move(account),
+        std::chrono::steady_clock::now() + std::chrono::seconds(ttl)}};
 }
 
 std::expected<PluginLogins::Credential, std::string> PluginLogins::exchange(const PluginOAuth &oauth, bool codex,
@@ -298,7 +334,8 @@ std::expected<json, std::string> PluginLogins::complete(std::string_view id, std
         if (!credential) return std::unexpected(credential.error());
         if (!*credential) return json{{"status", "pending"}};
         session_.reset();
-        credentials_.insert_or_assign(session.plugin, std::pair{session.oauth, std::move(**credential)});
+        credentials_.insert_or_assign(session.account.empty() ? session.plugin : session.account,
+                                      std::pair{session.oauth, std::move(**credential)});
         return json{{"status", "connected"}};
     }
     const auto &redirect = session_->oauth.redirect_uri;
@@ -321,7 +358,8 @@ std::expected<json, std::string> PluginLogins::complete(std::string_view id, std
         {"code", query.find("code")->second}, {"code_verifier", session.verifier}, {"redirect_uri", session.oauth.redirect_uri}}));
     if (!token) return std::unexpected(token.error());
     if (codex) credential_ = std::move(*token);
-    else credentials_.insert_or_assign(session.plugin, std::pair{session.oauth, std::move(*token)});
+    else credentials_.insert_or_assign(session.account.empty() ? session.plugin : session.account,
+                                       std::pair{session.oauth, std::move(*token)});
     return json{{"status", "connected"}};
 }
 
@@ -363,8 +401,12 @@ std::expected<ProviderConfig, std::string> PluginLogins::transport(const Provide
     if (!validPluginTransport(provider, oauth)) return std::unexpected(kPluginTransportError);
     std::unique_lock lock{mutex_, std::try_to_lock};
     if (!lock) return std::unexpected("Plugin login is busy");
-    const auto it = credentials_.find(id);
+    // A credential belongs to a relay, not to a plugin: the same plugin can
+    // hold one token per relay. Fall back to the plugin id for the manifests
+    // that never named one.
     constexpr auto missing = "Sign in to the provider plugin first";
+    auto it = credentials_.find(provider.id);
+    if (it == credentials_.end()) it = credentials_.find(id);
     if (it == credentials_.end() || it->second.first != oauth) return std::unexpected(missing);
     auto &credential = it->second.second;
     const auto now = std::chrono::steady_clock::now();
@@ -390,17 +432,23 @@ std::expected<ProviderConfig, std::string> PluginLogins::transport(const Provide
     auto out = provider;
     out.protocol = "openai";
     out.api_key = credential.access;
+    // The account endpoint named the uid. Pass it on as a normal request
+    // header so the operator does not have to copy an id out of the browser.
+    if (!credential.account.empty()) out.headers["X-User-Id"] = credential.account;
     return out;
 }
 
 void PluginLogins::retain(const std::map<std::string, PluginOAuth, std::less<>> &active) {
     std::scoped_lock lock{mutex_};
-    const auto retained = [&](std::string_view id, const PluginOAuth &spec) {
-        const auto it = active.find(id);
-        return it != active.end() && it->second == spec;
+    // A credential is keyed by relay id or, for a single-account manifest, by
+    // plugin id. Either way it survives as long as some enabled plugin still
+    // declares exactly the same sign-in spec; a changed manifest or a removed
+    // plugin drops it.
+    const auto retained = [&](const PluginOAuth &spec) {
+        return std::ranges::any_of(active, [&](const auto &entry) { return entry.second == spec; });
     };
-    std::erase_if(credentials_, [&](const auto &entry) { return !retained(entry.first, entry.second.first); });
-    if (session_ && !session_->plugin.empty() && !retained(session_->plugin, session_->oauth)) session_.reset();
+    std::erase_if(credentials_, [&](const auto &entry) { return !retained(entry.second.first); });
+    if (session_ && !session_->plugin.empty() && !retained(session_->oauth)) session_.reset();
 }
 
 void PluginLogins::clear() {

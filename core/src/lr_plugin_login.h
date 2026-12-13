@@ -50,6 +50,10 @@ ProviderProbe probeCodexModels(const ProviderConfig &transport, int timeout_sec)
 UpstreamResult postCodexBuffered(const ProviderConfig &transport, std::string_view body);
 
 std::expected<nlohmann::json, std::string> requestLoginPoll(std::string_view url, std::string_view state);
+// A follow-up call after a poll login: the account endpoint needs the fresh
+// access token as a bearer header instead of the state query.
+std::expected<nlohmann::json, std::string> requestLoginAccount(std::string_view url, std::string_view token,
+                                                               std::string_view state);
 
 class PluginLogins {
 public:
@@ -62,7 +66,10 @@ public:
                           OAuthHeaderExchange oauth_header_exchange = nullptr,
                           OAuthExchange poll = requestLoginPoll);
     std::expected<nlohmann::json, std::string> start(std::string_view provider);
-    std::expected<nlohmann::json, std::string> start(std::string_view id, const PluginOAuth &oauth);
+    // `account` names the relay the credential belongs to; empty stores it
+    // under the plugin id, which is one account per plugin.
+    std::expected<nlohmann::json, std::string> start(std::string_view id, const PluginOAuth &oauth,
+                                                    std::string_view account = {});
     std::expected<nlohmann::json, std::string> complete(std::string_view id, std::string_view callback);
     std::expected<nlohmann::json, std::string> cancel(std::string_view id);
     std::expected<ProviderConfig, std::string> transport(const ProviderConfig &provider);
@@ -77,16 +84,23 @@ private:
         std::string id, state, verifier;
         std::chrono::steady_clock::time_point deadline;
         std::string plugin;
+        // The relay the credential is stored for. Empty falls back to the
+        // plugin id, which is the single-account shape every existing manifest
+        // uses; a plugin with several relays names each one, so one sign-in per
+        // relay keeps its own token.
+        std::string account;
         PluginOAuth oauth;
     };
     struct Credential {
         std::string access, refresh, account;
         std::chrono::steady_clock::time_point expires;
     };
-    std::expected<nlohmann::json, std::string> begin(std::string_view plugin, const PluginOAuth &oauth);
+    std::expected<nlohmann::json, std::string> begin(std::string_view plugin, const PluginOAuth &oauth,
+                                                    std::string_view account);
     // Poll-mode sign-in: mint the page, then read the token when the browser
     // finishes. Kept separate from `complete()` because there is no callback.
     std::expected<nlohmann::json, std::string> beginPoll(std::string_view plugin, const PluginOAuth &oauth,
+                                                         std::string_view account,
                                                          std::chrono::steady_clock::time_point now);
     std::expected<std::optional<Credential>, std::string> pollCredential(const PluginOAuth &oauth,
                                                                         std::string_view state);
