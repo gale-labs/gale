@@ -1668,8 +1668,8 @@ int main() {
                      "circuit_cooldown_sec belongs to Routing");
         LR_CHECK_MSG(settingsSectionOfKey("response_cache_ttl_sec") == SettingsSection::Cache,
                      "response_cache_ttl_sec belongs to Cache");
-        LR_CHECK_MSG(settingsSectionOfKey("compaction_model") == SettingsSection::Compaction,
-                     "compaction_model belongs to Compaction");
+        LR_CHECK_MSG(settingsSectionOfKey("compaction_model") == SettingsSection::Configuration,
+                     "compaction validation issues point to the configuration file");
         LR_CHECK_MSG(settingsSectionOfKey("persist_telemetry") == SettingsSection::Telemetry,
                      "persist_telemetry belongs to Telemetry");
         LR_CHECK_MSG(settingsSectionOfKey("check_updates") == SettingsSection::Updates,
@@ -1683,7 +1683,7 @@ int main() {
                      "provider paths map to Configuration");
         LR_CHECK_MSG(settingsSectionForIssue("no-dot") == SettingsSection::Configuration,
                      "a path without a dot maps to Configuration");
-        for (std::size_t i = 0; i < 7; ++i) {
+        for (std::size_t i = 0; i < 6; ++i) {
             const Label label = settingsSectionLabel(static_cast<SettingsSection>(i));
             LR_CHECK_MSG(label.en != nullptr && *label.en != '\0', "a section has an English label");
             LR_CHECK_MSG(label.zh != nullptr && *label.zh != '\0', "a section has a Chinese label");

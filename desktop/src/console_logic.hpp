@@ -1148,7 +1148,6 @@ inline std::vector<Setting> readSettings(const Json &server) {
     const Label connection{"Connection", "连接"};
     const Label routing{"Routing", "路由"};
     const Label cache{"Response cache", "响应缓存"};
-    const Label compaction{"Compaction", "上下文压缩"};
     const Label telemetry{"Logs and telemetry", "日志与遥测"};
     const Label updates{"Updates", "软件更新"};
 
@@ -1180,13 +1179,6 @@ inline std::vector<Setting> readSettings(const Json &server) {
     add("response_cache_ttl_sec", {"Cache TTL (s)", "缓存有效期（秒）"}, cache, "number", 0, 0, {},
         {"0 turns the cache off", "0 表示关闭缓存"});
     add("response_cache_max_entries", {"Cache entries", "缓存条目上限"}, cache, "number", 1, 0);
-
-    add("compact_after_turns", {"Compact after turns", "超过轮数后压缩"}, compaction, "number", 0, 0, {},
-        {"0 disables compaction", "0 表示关闭压缩"});
-    add("compaction_model", {"Summary model", "摘要模型"}, compaction, "text", 0, 0, {},
-        {"Empty uses deterministic excerpts only", "留空则只做确定性摘录"});
-    add("compaction_keep_recent", {"Recent messages kept", "保留最近消息数"}, compaction, "number", 0, 0);
-    add("compaction_timeout_sec", {"Summary deadline (s)", "摘要超时（秒）"}, compaction, "number", 1, 300);
 
     add("log_capacity", {"Log capacity", "日志容量"}, telemetry, "number", 16, 0);
     add("log_body_limit", {"Body limit (bytes)", "报文体上限（字节）"}, telemetry, "number", 0, 0);
@@ -2216,7 +2208,6 @@ enum class SettingsSection : std::size_t {
     Connection,
     Routing,
     Cache,
-    Compaction,
     Telemetry,
     Configuration,
     Updates,
@@ -2235,10 +2226,6 @@ inline SettingsSection settingsSectionOfKey(std::string_view key) {
     }
     if (key == "response_cache_ttl_sec" || key == "response_cache_max_entries") {
         return SettingsSection::Cache;
-    }
-    if (key == "compact_after_turns" || key == "compaction_model" ||
-        key == "compaction_keep_recent" || key == "compaction_timeout_sec") {
-        return SettingsSection::Compaction;
     }
     if (key == "log_capacity" || key == "log_bodies" || key == "log_body_limit" ||
         key == "persist_telemetry" || key == "traffic_bucket_sec" ||
@@ -2260,8 +2247,6 @@ inline Label settingsSectionLabel(SettingsSection section) {
             return {"Routing & Resilience", "路由与容错"};
         case SettingsSection::Cache:
             return {"Response Cache", "响应缓存"};
-        case SettingsSection::Compaction:
-            return {"Compaction", "上下文压缩"};
         case SettingsSection::Telemetry:
             return {"Logs & Telemetry", "日志与遥测"};
         case SettingsSection::Updates:

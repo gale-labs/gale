@@ -6245,13 +6245,12 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                 }.With(ScrollBar(), Grow()),
             }.With(Spacing(14.0F), Grow(), CrossAlign(CrossAxisAlignment::Stretch));
         } else {
-            // Seven sections live behind a left rail. The rail is inside the page
+            // Six sections live behind a left rail. The rail is inside the page
             // so the main sidebar keeps the six top-level destinations fixed.
-            const std::array<Label, 7> section_labels{
+            const std::array<Label, 6> section_labels{
                 settingsSectionLabel(SettingsSection::Connection),
                 settingsSectionLabel(SettingsSection::Routing),
                 settingsSectionLabel(SettingsSection::Cache),
-                settingsSectionLabel(SettingsSection::Compaction),
                 settingsSectionLabel(SettingsSection::Telemetry),
                 settingsSectionLabel(SettingsSection::Configuration),
                 settingsSectionLabel(SettingsSection::Updates),
@@ -6389,9 +6388,6 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                                               : Caption(cache_report.Get()),
                     }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch))),
                 }.With(Spacing(14.0F), CrossAlign(CrossAxisAlignment::Stretch));
-            } else if (current_section == SettingsSection::Compaction) {
-                section_body = SettingCard(SettingsSection::Compaction, data, drafts,
-                                           key, saved);
             } else if (current_section == SettingsSection::Telemetry) {
                 section_body = SettingCard(SettingsSection::Telemetry, data, drafts,
                                            key, saved);
