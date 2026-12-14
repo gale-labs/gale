@@ -742,7 +742,19 @@ std::expected<json, std::string> detail::requestLoginPoll(std::string_view url, 
     const bool start = state.empty();
     if (!start) path += "?state=" + httplib::encode_uri_component(std::string{state});
     else path += fixed_query;
-    const ProviderConfig transport{.base_url = root, .timeout_sec = 15, .connect_timeout_sec = 5};
+    auto transport = ProviderConfig{.base_url = root, .timeout_sec = 15, .connect_timeout_sec = 5};
+    // The state endpoint is asked before there is any credential. WorkBuddy
+    // wants the absence declared explicitly instead of left implicit; the
+    // token poll only declares the absence of authorization for WorkBuddy.
+    if (start) {
+        transport.headers = {{"X-No-Authorization", "true"}, {"X-No-User-Id", "true"},
+                             {"X-No-Enterprise-Id", "true"}, {"X-No-Department-Info", "true"}};
+    } else {
+        // A cached pending response must not outlive the browser handoff.
+        transport.headers = {{"Cache-Control", "no-cache, no-store"}};
+        if (root == "https://www.workbuddy.ai" && path.starts_with("/v2/plugin/auth/token?"))
+            transport.headers["X-No-Authorization"] = "true";
+    }
     std::string body;
     const auto res = codexHttp(transport, root, std::move(path), start ? "{}" : "", "application/json",
         "application/json", [&](std::string_view chunk) {
@@ -755,16 +767,20 @@ std::expected<json, std::string> detail::requestLoginPoll(std::string_view url, 
     if (res->status != 200) return std::unexpected(error);
     auto result = json::parse(body, nullptr, false);
     if (!result.is_object()) return std::unexpected(error);
-    // Providers that wrap replies in `{code, msg, data}` are common in the
-    // device-flow world. Accept that envelope as well as a bare object, but
-    // only when the code says success: a failure code is never a token.
-    if (result.contains("code") && result.contains("data") && result["data"].is_object()) {
-        const auto code = result["code"];
-        const int value = code.is_number_integer() ? code.get<int>() : -1;
-        if (value != 0) return json::object(); // still pending / refused: no credential yet
-        return result["data"];
-    }
-    return result;
+    return detail::unwrapLoginPoll(std::move(result), start);
+}
+
+std::expected<json, std::string> detail::unwrapLoginPoll(json result, bool start) {
+    constexpr auto error = "Plugin login request failed";
+    if (!result.contains("code")) return result;
+    const auto &code = result["code"];
+    if (!code.is_number_integer()) return std::unexpected(error);
+    if (!start && code == 11217) return json::object();
+    // A refusal may omit data entirely. Never forward its message or credentials.
+    if (code != 0) return std::unexpected(error);
+    if (!result.contains("data")) return result;
+    if (!result["data"].is_object()) return std::unexpected(error);
+    return std::move(result["data"]);
 }
 
 std::expected<json, std::string> detail::requestLoginAccount(std::string_view url, std::string_view token,

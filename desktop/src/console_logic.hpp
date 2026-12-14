@@ -330,6 +330,7 @@ struct Provider {
     // "literal" or "env": the server never sends the secret itself. An empty
     // string means the provider stores no key at all.
     std::string api_key_source;
+    std::string relay_login_status;
     std::vector<std::string> models;
     int priority = 100;
     int weight = 1;
@@ -367,6 +368,16 @@ struct Provider {
 
 // A target is exactly one of: a relay (`provider`), a relay group (`group`), or
 // another route (`route`). `policy` overrides the scheduling for this hop.
+inline Label relayLoginLabel(std::string_view status) {
+    if (status == "connected") return {"Signed in", "已登录"};
+    if (status == "pending") return {"Waiting for sign-in", "等待登录"};
+    if (status == "refresh_due") return {"Login needs refresh", "登录待刷新"};
+    if (status == "reauthorize") return {"Sign in again", "需要重新登录"};
+    if (status == "busy") return {"Checking login status", "正在检查登录状态"};
+    if (status == "invalid_config") return {"Check relay settings", "请检查中转站配置"};
+    return {"Not signed in", "未登录"};
+}
+
 struct RouteTarget {
     std::string provider;
     std::string model;
@@ -1675,6 +1686,15 @@ inline PageData parsePage(std::size_t page, int status, std::string_view body) {
             return out;
         }
         out.providers = detail::readProviders(*doc);
+        const auto logins = root.find("relay_login_statuses");
+        if (logins != root.end() && logins->is_object()) {
+            for (auto &provider : out.providers) {
+                const auto status = logins->find(provider.id);
+                if (status != logins->end() && status->is_string()) {
+                    provider.relay_login_status = status->get<std::string>();
+                }
+            }
+        }
         out.valid = true;
         return out;
     }

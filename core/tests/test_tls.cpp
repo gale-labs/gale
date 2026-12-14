@@ -730,10 +730,17 @@ void testOAuthPlugin() {
     const auto balance = post(plugins + "/action", command);
     LR_CHECK_MSG(balance && balance->status == 200 && text(balance) == R"({"values":{"active":true,"credits":12}})" &&
                  actions == 1 && tokens == 2, text(balance));
-    cfg.providers.push_back({.id = id, .base_url = base, .models = {"fixture-model"}, .protocol = "plugin:js-" + id});
+    const std::string relay_id = "fixture-relay";
+    cfg.providers.push_back({.id = relay_id, .base_url = base, .models = {"fixture-model"}, .protocol = "plugin:js-" + id});
     const auto saved = local.Put("/__gale/config", auth, toJsonString(cfg), "application/json");
     LR_CHECK_MSG(saved && saved->status == 200, text(saved));
-    const auto models = post("/__gale/probe", {{"provider", id}});
+    const auto settings = local.Get("/__gale/config", auth);
+    const auto settings_json = json::parse(text(settings), nullptr, false);
+    LR_CHECK_MSG(settings && settings->status == 200 && settings_json.contains("relay_login_statuses") &&
+                 settings_json["relay_login_statuses"].value(relay_id, "") == "connected" &&
+                 !text(settings).contains("second-access") && !text(settings).contains("fixture-refresh"),
+                 "relay login status should be visible without disclosing credentials");
+    const auto models = post("/__gale/probe", {{"provider", relay_id}});
     LR_CHECK_MSG(models && models->status == 200 && text(models).contains("fixture-model"), text(models));
     const auto reply = post("/v1/chat/completions", {{"model", "fixture-model"}, {"messages", json::array()}});
     LR_CHECK_MSG(reply && reply->status == 200 && text(reply).contains("fixture-chat"), text(reply));

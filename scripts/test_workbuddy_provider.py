@@ -34,9 +34,9 @@ class Upstream(BaseHTTPRequestHandler):
         assert body["model"] == MODEL.split(":")[1]
         assert body["messages"][0] == {"role": "system", "content": "fixture"}
         assert "text/event-stream" in self.headers["Accept"]
-        for key in ("X-Conversation-Request-ID", "X-Conversation-Message-ID", "X-Request-ID"):
+        for key in ("X-Conversation-ID", "X-Conversation-Request-ID", "X-Conversation-Message-ID", "X-Request-ID"):
             value = self.headers[key]
-            assert len(value) == 32 and value not in self.server.ids
+            assert len(value) == 32 and value not in self.server.ids, key
             self.server.ids.add(value)
         frames = [
             {"choices": [{"delta": {"reasoning_content": "think", "content": "he"}}]},
@@ -58,6 +58,10 @@ def check(binary, root, upstream):
     shutil.copytree(SOURCE, plugin)
     manifest = plugin / "gale.json"
     spec = json.loads(manifest.read_text())
+    # This HTTP fixture tests the adapter with a synthetic key. OAuth only
+    # accepts the declared HTTPS origin, so omit it in the temporary copy.
+    assert spec["login"]["mode"] == "poll"
+    del spec["login"]
     spec["enabled"] = True
     spec["options"]["system_prompt"] = "fixture"
     manifest.write_text(json.dumps(spec))

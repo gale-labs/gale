@@ -38,6 +38,11 @@ struct PluginOAuth {
     // provider answers with a token. `account_url` is reserved for account metadata. Empty `mode` keeps the standard
     // authorization-code flow that expects a pasted callback.
     std::string mode, state_url, account_url;
+    // A provider whose sign-in page must be opened the way its own app opens it:
+    // constant query parameters to append (`auth_extra`), and the name of one
+    // parameter that needs a fresh random value per attempt (`auth_session_id`).
+    std::vector<std::pair<std::string, std::string>> auth_extra;
+    std::string auth_session_id;
     bool operator==(const PluginOAuth &) const = default;
 };
 
@@ -49,6 +54,7 @@ std::expected<nlohmann::json, std::string> requestPluginAction(const ProviderCon
 ProviderProbe probeCodexModels(const ProviderConfig &transport, int timeout_sec);
 UpstreamResult postCodexBuffered(const ProviderConfig &transport, std::string_view body);
 
+std::expected<nlohmann::json, std::string> unwrapLoginPoll(nlohmann::json result, bool start);
 std::expected<nlohmann::json, std::string> requestLoginPoll(std::string_view url, std::string_view state);
 // A follow-up call after a poll login: the account endpoint needs the fresh
 // access token as a bearer header instead of the state query.
@@ -77,6 +83,7 @@ public:
     void clear();
     void clearCodex();
     std::string status(std::string_view plugin);
+    std::string relayStatus(const ProviderConfig &provider, std::string_view plugin, const PluginOAuth &oauth);
     void retain(const std::map<std::string, PluginOAuth, std::less<>> &active);
 
 private:

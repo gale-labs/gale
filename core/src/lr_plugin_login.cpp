@@ -96,7 +96,7 @@ std::expected<std::optional<PluginOAuth>, std::string> pluginOAuth(const json &s
     const auto node = settings.find("login");
     if (node == settings.end() || (id == kCodexPlugin && *node == "codex")) return std::optional<PluginOAuth>{};
     if (id == kCodexPlugin || id == "codex" || !node->is_object() || node->value("type", json{}) != "oauth2_pkce") return std::unexpected(invalid);
-    std::vector<std::pair<std::string, std::string>> refresh_extra;
+    std::vector<std::pair<std::string, std::string>> refresh_extra, auth_extra;
     for (auto it = node->begin(); it != node->end(); ++it) {
         const auto &key = it.key();
         if (key == "refresh_extra") {
@@ -110,10 +110,22 @@ std::expected<std::optional<PluginOAuth>, std::string> pluginOAuth(const json &s
             }
             continue;
         }
+        if (key == "auth_extra") {
+            // Constant query parameters the provider's own app puts on its
+            // sign-in page. Strings only, bounded like refresh_extra.
+            if (!it->is_object() || it->size() > 8) return std::unexpected(invalid);
+            for (auto extra = it->begin(); extra != it->end(); ++extra) {
+                const auto &value = extra.value();
+                if (extra.key().empty() || extra.key().size() > 64 || !value.is_string() ||
+                    value.get_ref<const std::string &>().size() > 128) return std::unexpected(invalid);
+                auth_extra.emplace_back(extra.key(), value.get<std::string>());
+            }
+            continue;
+        }
         if (!it->is_string() || (key != "type" && key != "authorize_url" && key != "token_url" && key != "client_id" &&
             key != "redirect_uri" && key != "scope" && key != "base_url" && key != "chat_path" &&
             key != "refresh_mode" && key != "refresh_header" &&
-            key != "mode" && key != "state_url" && key != "account_url")) return std::unexpected(invalid);
+            key != "mode" && key != "state_url" && key != "account_url" && key != "auth_session_id")) return std::unexpected(invalid);
     }
     PluginOAuth oauth{field(*node, "authorize_url"), field(*node, "token_url"), field(*node, "client_id"),
         field(*node, "redirect_uri"), field(*node, "scope"), field(*node, "base_url"), field(*node, "chat_path")};
@@ -123,6 +135,12 @@ std::expected<std::optional<PluginOAuth>, std::string> pluginOAuth(const json &s
     oauth.mode = field(*node, "mode");
     oauth.state_url = field(*node, "state_url");
     oauth.account_url = field(*node, "account_url");
+    oauth.auth_extra = std::move(auth_extra);
+    oauth.auth_session_id = field(*node, "auth_session_id");
+    if (!oauth.auth_session_id.empty() && (oauth.auth_session_id.size() > 64 ||
+        !std::ranges::all_of(oauth.auth_session_id, [](unsigned char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+        }))) return std::unexpected(invalid);
     if (!oauth.mode.empty() && oauth.mode != "poll") return std::unexpected(invalid);
     if (!oauth.refresh_mode.empty() && oauth.refresh_mode != "header" && oauth.refresh_mode != "none") {
         return std::unexpected(invalid);
@@ -259,8 +277,29 @@ std::expected<json, std::string> PluginLogins::beginPoll(std::string_view plugin
     if (!started) return std::unexpected(unreachable);
     const auto state = field(*started, "state"), url = field(*started, "authUrl");
     if (!visible(state, 2048) || !visible(url, 2048) || !url.starts_with("https://")) return std::unexpected(unreachable);
-    session_ = Session{id, state, {}, now + 5min, std::string{plugin}, std::string{account}, oauth};
-    return json{{"status", "pending"}, {"id", std::move(id)}, {"url", url}, {"mode", "poll"}};
+    // A provider may require the sign-in page to be opened the way its own
+    // desktop app opens it. `auth_extra` names constant parameters to append;
+    // `auth_session_id` asks for a fresh random one under that name, because
+    // the page uses it to tie the browser tab to this attempt.
+    auto page = url;
+    const auto append = [&page](std::string_view name, std::string_view value) {
+        page += page.find('?') == std::string::npos ? '?' : '&';
+        page += httplib::encode_uri_component(std::string{name});
+        page += '=';
+        page += httplib::encode_uri_component(std::string{value});
+    };
+    for (const auto &[name, value] : oauth.auth_extra) append(name, value);
+    if (!oauth.auth_session_id.empty()) {
+        const auto nonce = hexId(16);
+        if (nonce.empty()) return std::unexpected(unreachable);
+        append(oauth.auth_session_id, nonce);
+    }
+    if (!visible(page, 4096)) return std::unexpected(unreachable);
+    // A poll session outlives the browser handoff: the operator may take
+    // minutes to sign in on the provider's page, and the token endpoint only
+    // answers once the browser finishes.
+    session_ = Session{id, state, {}, now + 15min, std::string{plugin}, std::string{account}, oauth};
+    return json{{"status", "pending"}, {"id", std::move(id)}, {"url", page}, {"mode", "poll"}};
 }
 
 // One poll of a pending poll-login. Returns a credential once the provider
@@ -269,16 +308,25 @@ std::expected<std::optional<PluginLogins::Credential>, std::string>
 PluginLogins::pollCredential(const PluginOAuth &oauth, std::string_view state) {
     auto reply = poll_(oauth.token_url, state);
     if (!reply) return std::unexpected(reply.error());
-    const auto access = field(*reply, "accessToken"), refresh = field(*reply, "refreshToken");
+    // WorkBuddy wraps the token in a `data` envelope alongside a business
+    // code; the flat shape is kept for providers that answer bare.
+    const json *node = &*reply;
+    const auto data = reply->find("data");
+    if (data != reply->end() && data->is_object()) node = &*data;
+    const auto access = field(*node, "accessToken"), refresh = field(*node, "refreshToken");
     if (access.empty()) return std::optional<Credential>{};
     if (!visible(access, 16384) || access.front() == '$' || (!refresh.empty() && !visible(refresh, 16384))) {
         return std::unexpected("Invalid plugin OAuth token response");
     }
-    // `expiresIn` is seconds from now. The provider always sends one; a zero
-    // would mean "already expired", which is not a usable credential.
-    const auto ttl = reply->contains("expiresIn") && (*reply)["expiresIn"].is_number_integer()
-                         ? (*reply)["expiresIn"].get<std::int64_t>()
-                         : 0;
+    // WorkBuddy may supply an absolute Unix timestamp in milliseconds.
+    const auto integer = [&](const char *key) -> std::int64_t {
+        const auto it = node->find(key);
+        return it != node->end() && it->is_number_integer() ? it->get<std::int64_t>() : 0;
+    };
+    const auto expires = integer("expiresAt");
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const auto ttl = expires > 0 ? (expires - now) / 1000 : integer("expiresIn");
     if (ttl <= 0 || ttl > 400 * 86400) return std::unexpected("Invalid plugin OAuth token response");
     // The account endpoint answers with the uid request headers need. It is
     // declared by the manifest and called with the fresh token as a bearer.
@@ -469,6 +517,23 @@ std::string PluginLogins::status(std::string_view plugin) {
     if (!credential) return "signed_out";
     if (credential->expires > now) return "connected";
     return credential->refresh.empty() ? "reauthorize" : "refresh_due";
+}
+
+std::string PluginLogins::relayStatus(const ProviderConfig &provider, std::string_view plugin,
+                                      const PluginOAuth &oauth) {
+    if (!validPluginTransport(provider, oauth)) return "invalid_config";
+    std::unique_lock lock{mutex_, std::try_to_lock};
+    if (!lock) return "busy";
+    const auto now = std::chrono::steady_clock::now();
+    if (session_ && session_->plugin == plugin && session_->oauth == oauth &&
+        (session_->account.empty() || session_->account == provider.id) && session_->deadline > now) return "pending";
+    // Match transport's credential precedence without refreshing or using it.
+    auto it = credentials_.find(provider.id);
+    if (it == credentials_.end()) it = credentials_.find(plugin);
+    if (it == credentials_.end() || it->second.first != oauth) return "signed_out";
+    const auto &credential = it->second.second;
+    if (credential.expires > now) return "connected";
+    return credential.refresh.empty() || oauth.refresh_mode == "none" ? "reauthorize" : "refresh_due";
 }
 
 void PluginLogins::clearCodex() {

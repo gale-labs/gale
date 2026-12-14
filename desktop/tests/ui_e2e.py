@@ -33,6 +33,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 CONFIG = {
     "plugin_pages": [{"id": "claude-code", "title": {"en": "Fixture", "zh": "示例"}}],
+    "relay_login_statuses": {"primary": "connected", "backup": "signed_out"},
     "path": "/tmp/gale-e2e/config.json",
     "exists": True,
     "config": {
@@ -630,6 +631,18 @@ def window_env(display):
     return env
 
 
+def verify_relay_login_status(x11, display, mock, shots):
+    """Two relays carry different login statuses; the page must render both."""
+    navigate(x11, display, mock, 249, "/__gale/config")
+    mock.wait_for(lambda r: r["path"] == "/__gale/config", what="relay status config read")
+    settle(display)
+    # The mock hands primary=connected and backup=signed_out. Both cards must
+    # paint from the same document; parsePage mapping is covered by test_console.
+    assert_no_fallback_paint(display, "relay login statuses")
+    if shots:
+        screenshot(display, os.path.join(shots, "relay-login-status.png"))
+
+
 def verify_relay_creation(x11, display, mock, shots):
     """Detect models from an unsaved draft and save the relay with collision-safe routes."""
     CONFIG["config"]["routes"].append({"model": "already-routed", "enabled": True,
@@ -792,6 +805,7 @@ def main():
     parser.add_argument("--add-relay-only", action="store_true")
     parser.add_argument("--plugin-login-only", action="store_true")
     parser.add_argument("--plugin-sources-only", action="store_true")
+    parser.add_argument("--relay-status-only", action="store_true")
     args = parser.parse_args()
     shots = args.shots
     if shots:
@@ -840,6 +854,9 @@ def main():
         assert_no_fallback_paint(display, "simple overview")
         if shots:
             screenshot(display, os.path.join(shots, "03-overview.png"))
+        if args.relay_status_only:
+            verify_relay_login_status(x11, display, mock, shots)
+            return
         if args.plugin_login_only:
             verify_plugin_login(x11, display, mock, shots)
             return

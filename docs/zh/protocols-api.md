@@ -479,6 +479,7 @@ curl http://127.0.0.1:8787/v1/images/generations \
 
 支持登录的插件可返回 `login_status`：`signed_out`、`pending`、`connected`、`refresh_due`、`reauthorize` 或 `busy`。它只描述本地授权状态；读取不会刷新令牌，也不验证上游是否接受该凭据。
 
+- `GET /__gale/config` 的 `relay_login_statuses` 是按中转站 ID 索引的运行时状态，不写入配置。读取它不会刷新或暴露凭据；`connected` 只表示已在本机登录，不代表上游推理已通过验证。
 - `GET /__gale/plugins`：返回 `{ "supported": true, "plugins": [...] }`，每项包含 `id`、`enabled`、`provider`、`error`、`failures`、`options`、`strategies` 和已加载的 `providers` 预设，可选 `ui` 声明。`GET /__gale/config` 的 `plugin_panels` 返回启用插件的 `{ "id": "…", "slot": "routes", "title": "…" }` 面板元数据，不写入配置。
 - `POST /__gale/plugins`：按 `id` 更新已安装插件的 `enabled` 或 `options`。已声明的界面字段类型不匹配时返回 422；禁用仍被启用中转站引用的协议插件时返回 409。参数是管理界面可见的普通配置，请勿放置密钥。
 - `POST /__gale/plugins/install`：上传 JSON `{ "id": "可选", "folder": "可选目录名", "files": [{ "path": "index.mjs", "source": "…" }] }`。文件名为包内相对路径。成功返回 201、插件列表及 `installed` ID，插件默认禁用。同名返回 409。不带 API 密钥时仅允许回环监听和本地 Host。也可改传 `{"source":"@scope/name@版本","id":"可选"}`，来源只接受公开 npm 包名或 HTTPS GitHub 仓库地址，不能同时传 `files` 或 `folder`。网关不会读取调用方指定的本地路径；本地 ZIP 由客户端解包后上传插件文件。

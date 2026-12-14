@@ -421,6 +421,22 @@ int main() {
         LR_CHECK_EQ(document["config"]["server"]["port"].get<int>(), 8787);
     }
 
+    LR_GROUP("relay cards read their own runtime login status, not the API key");
+    {
+        auto root = Json::parse(providerDocument());
+        root["relay_login_statuses"] = {{"primary", "connected"}};
+        const auto page = parsePage(1, 200, root.dump());
+        LR_CHECK_MSG(page.valid && page.providers.size() == 2, "expected two relays in page data");
+        if (page.providers.size() == 2) {
+            LR_CHECK_EQ(page.providers[0].relay_login_status, std::string{"connected"});
+            LR_CHECK_EQ(page.providers[1].relay_login_status, std::string{});
+            LR_CHECK_EQ(std::string{tr(relayLoginLabel(page.providers[0].relay_login_status), true)}, std::string{"已登录"});
+        }
+        const auto older = parsePage(1, 200, providerDocument());
+        LR_CHECK_MSG(older.valid && !older.providers.empty() && older.providers[0].relay_login_status.empty(),
+                     "older daemons do not report a relay login status");
+    }
+
     LR_GROUP("an edit that cannot be applied reports why and changes nothing");
     {
         std::string error;

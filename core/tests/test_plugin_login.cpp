@@ -189,6 +189,11 @@ int main() {
             LR_CHECK_EQ((*header_spec)->refresh_header, std::string{"X-Refresh-Token"});
             LR_CHECK_MSG((*header_spec)->refresh_extra.size() == 1, "refresh_extra was not read");
         }
+        const auto waiting = unwrapLoginPoll({{"code", 11217}, {"msg", "login ing..."}}, false);
+        LR_CHECK_MSG(waiting && waiting->empty(), "pending without data rejected");
+        LR_CHECK_MSG(!unwrapLoginPoll({{"code", 11217}}, true), "pending accepted during start");
+        LR_CHECK_MSG(!unwrapLoginPoll({{"code", 403}, {"accessToken", "invalid"}}, false), "refusal accepted");
+        LR_CHECK_MSG(!unwrapLoginPoll({{"code", 403}, {"data", json::object()}}, false), "refusal treated as pending");
         auto polling = headed;
         auto &login_node = polling["login"];
         login_node["mode"] = "poll";
@@ -212,7 +217,10 @@ int main() {
                     if (url != "https://auth.example.test/token" || state != "test-state")
                         return std::unexpected("wrong poll request");
                     if (++checks == 1) return json::object();
-                    return json{{"accessToken", "initial"}, {"refreshToken", "fixture-refresh"}, {"expiresIn", 20}};
+                    const auto expiry = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count() + 20000;
+                    return unwrapLoginPoll({{"code", 0}, {"data", {{"accessToken", "initial"},
+                        {"refreshToken", "fixture-refresh"}, {"expiresAt", expiry}}}}, false);
                 });
             const auto started = manager.start("fixture", **poll_spec);
             LR_CHECK_MSG(started && started->value("mode", "") == "poll", started ? started->dump() : started.error());
@@ -233,20 +241,29 @@ int main() {
             // in a file-static rather than in a capture.
             multi_tokens = 0;
             PluginLogins multi(mockExchange, mockOAuth, noHeaderRefresh, multiPoll);
+            ProviderConfig relay_a{.base_url = oauth.base_url, .id = "relay-a"};
+            ProviderConfig relay_b{.base_url = oauth.base_url, .id = "relay-b"};
+            LR_CHECK_EQ(multi.relayStatus(relay_a, "fixture", **poll_spec), "signed_out");
             const auto first = multi.start("fixture", **poll_spec, "relay-a");
             LR_CHECK_MSG(first && first->value("mode", "") == "poll", first ? first->dump() : first.error());
             if (first) {
+                LR_CHECK_EQ(multi.relayStatus(relay_a, "fixture", **poll_spec), "pending");
+                LR_CHECK_EQ(multi.relayStatus(relay_b, "fixture", **poll_spec), "signed_out");
                 const auto done = multi.complete(first->value("id", ""), "");
                 LR_CHECK_MSG(done && done->value("status", "") == "connected", multi.status("relay-a"));
             }
+            LR_CHECK_EQ(multi.relayStatus(relay_a, "fixture", **poll_spec), "connected");
+            LR_CHECK_EQ(multi.relayStatus(relay_b, "fixture", **poll_spec), "signed_out");
             const auto second = multi.start("fixture", **poll_spec, "relay-b");
             LR_CHECK_MSG(second && second->value("mode", "") == "poll", second ? second->dump() : second.error());
             if (second) {
                 const auto done = multi.complete(second->value("id", ""), "");
                 LR_CHECK_MSG(done && done->value("status", "") == "connected", multi.status("relay-b"));
             }
-            ProviderConfig relay_a{.base_url = oauth.base_url, .id = "relay-a"};
-            ProviderConfig relay_b{.base_url = oauth.base_url, .id = "relay-b"};
+            LR_CHECK_EQ(multi.relayStatus(relay_b, "fixture", **poll_spec), "connected");
+            auto wrong_relay = relay_b;
+            wrong_relay.base_url = "https://wrong.example.test";
+            LR_CHECK_EQ(multi.relayStatus(wrong_relay, "fixture", **poll_spec), "invalid_config");
             const auto a = multi.transport(relay_a, "fixture", **poll_spec);
             const auto b = multi.transport(relay_b, "fixture", **poll_spec);
             LR_CHECK_MSG(a && b && a->api_key != b->api_key, "the two relays share one credential");

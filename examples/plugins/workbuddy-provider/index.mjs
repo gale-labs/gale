@@ -25,12 +25,17 @@ export function encode(ctx, env) {
   if (env.options.include_usage && body.stream_options?.include_usage == null) {
     body.stream_options = { ...body.stream_options, include_usage: true };
   }
-  const [conversation, message, request] = env.ids;
+  const [conversation, message, request, conversationId] = env.ids;
   return {
     path: '/v2/chat/completions',
     body,
     headers: {
       'Accept': 'application/json, text/event-stream',
+      // The international endpoint tightened its channel check: a chat without
+      // all three conversation headers answers 400 / 11-128 "conversation id
+      // missing". The id is per conversation, so the host mints one per request
+      // here; a client that sends its own is not forwarded through this hook.
+      'X-Conversation-ID': conversationId,
       'X-Conversation-Request-ID': conversation,
       'X-Conversation-Message-ID': message,
       'X-Request-ID': request,

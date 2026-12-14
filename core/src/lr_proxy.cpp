@@ -5081,6 +5081,14 @@ std::expected<void, std::string> ProxyServer::start(const AppConfig &config) {
         root["plugin_providers"] = std::move(presets);
         root["plugin_panels"] = std::move(panels);
         root["plugin_pages"] = std::move(pages);
+        auto relay_logins = json::object();
+        for (const auto &provider : cfg.providers) {
+            const auto plugin = impl_->js_plugins.provider(provider.protocol);
+            if (plugin && plugin->oauth) {
+                relay_logins[provider.id] = impl_->plugin_logins.relayStatus(provider, plugin->id, *plugin->oauth);
+            }
+        }
+        root["relay_login_statuses"] = std::move(relay_logins);
         res.status = 200;
         res.set_content(dumpJson(root, 2), "application/json");
     });

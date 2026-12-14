@@ -2292,7 +2292,11 @@ View ProviderCard(const Provider &provider, std::size_t index, PageData data,
     const std::string credential = key;
     const std::string id = provider.id;
 
+    const bool has_login_status = !provider.relay_login_status.empty();
+    const bool signed_in = provider.relay_login_status == "connected";
+    const bool credential_warning = has_login_status ? !signed_in : provider.api_key_source.empty();
     const std::string secret =
+        has_login_status ? std::string{tr(relayLoginLabel(provider.relay_login_status))} :
         provider.api_key_source == "env"
             ? std::string{tr({"Key from environment", "密钥来自环境变量"})}
             : provider.api_key_source == "literal"
@@ -2393,8 +2397,8 @@ View ProviderCard(const Provider &provider, std::size_t index, PageData data,
                 .OnClick([clipboard, url = provider.base_url] { clipboard->WriteText(url); }),
         }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)),
         Row {
-            glyph(provider.api_key_source.empty() ? Ico::Alert : Ico::Key, 13.0F,
-                  provider.api_key_source.empty() ? toneOf(theme, ToneRole::Warn).fg
+            glyph(credential_warning ? Ico::Alert : Ico::Key, 13.0F,
+                  credential_warning ? toneOf(theme, ToneRole::Warn).fg
                                                   : theme.colors.on_surface_variant),
             Caption(secret),
             provider.note.empty()
@@ -2409,7 +2413,7 @@ View ProviderCard(const Provider &provider, std::size_t index, PageData data,
             // one plugin can hold a token per relay, so the relay is the thing
             // being signed in, not the plugin.
             provider.protocol.starts_with("plugin:js-") && on_login
-                ? TonalBtn(Button(tr({"Sign in", "登录"})).OnClick([=] {
+                ? TonalBtn(Button(signed_in ? tr({"Reconnect", "重新登录"}) : tr({"Sign in", "登录"})).OnClick([=] {
                       on_login(provider.protocol.substr(10), id);
                   }), true)
                 : View{},
