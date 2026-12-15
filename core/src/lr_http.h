@@ -7,3 +7,11 @@
 #undef shutdown
 #undef closesocket
 #endif
+
+// With redirects disabled both errors precede the HTTP request. Keep
+// certificate/hostname failures and ambiguous write/read failures terminal.
+namespace gale::detail {
+inline bool retryBeforeRequest(httplib::Error error) {
+    return error == httplib::Error::Connection || error == httplib::Error::SSLConnection;
+}
+} // namespace gale::detail

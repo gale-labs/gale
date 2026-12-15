@@ -282,34 +282,40 @@ void configure(h::Client &client, const ProviderConfig &provider) {
 // in front of a call that may take a second — real money on a proxy whose whole
 // job is forwarding HTTP. Reusing the socket is the obvious fix, but httplib's
 // blocking Client owns exactly ONE socket and asserts that concurrent requests
-// on it come from the same thread, so a Client cannot be shared between server
-// workers.
-//
-// A per-thread pool is what that constraint leaves: each worker thread keeps its
-// own warm connection per relay, used sequentially, with no lock anywhere.
-// Keyed by everything that changes what the socket actually is — the relay root,
-// the two timeouts, and the CA bundle — so editing a relay's timeout or exporting
-// GALE_CA_BUNDLE does not silently keep using a socket configured
-// differently.
-//
-// Both legs draw from it. The buffered one has always done so; the streamed one
-// used to dial its own connection per attempt, which is to say the leg that
-// carries nearly all the traffic was the one paying the handshake. Reuse is safe
-// for it because httplib probes a socket before reusing it (`is_socket_alive`,
-// plus a TLS peer-closed check) and reconnects non-gracefully when the relay
-// dropped the idle connection — so a pooled socket that has gone stale costs a
-// reconnect, not a failed request.
-thread_local std::map<std::string, std::shared_ptr<h::Client>, std::less<>> g_connection_pool;
+// on it come from the same thread. Share idle connections across workers,
+// never an in-flight client. The stream reader and downstream sink can both
+// retain a lease, so return it only when the last handle goes away.
+using PoolClock = std::chrono::steady_clock;
+struct PoolEntry {
+    std::string key;
+    std::shared_ptr<h::Client> client;
+    PoolClock::time_point released{};
+    bool busy = true;
+};
 
-constexpr std::size_t kMaxPooledConnectionsPerThread = 8;
+struct ConnectionPool {
+    std::mutex mutex;
+    std::list<std::shared_ptr<PoolEntry>> entries;
+};
 
-// Cache the CA bundle path to avoid stat()ing up to 9 filesystem paths on
-// every upstream request. Resolved once per process; if the user changes
-// GALE_CA_BUNDLE they restart the proxy anyway.
-const std::string& cachedCaBundlePath() {
-    static const std::string path = pathToUtf8(resolveCaBundle());
-    return path;
+ConnectionPool &connectionPool() {
+    static ConnectionPool pool;
+    return pool;
 }
+
+struct ClientLease {
+    std::shared_ptr<PoolEntry> entry;
+    ~ClientLease() {
+        if (!entry) return;
+        std::scoped_lock lock{connectionPool().mutex};
+        entry->released = PoolClock::now();
+        entry->busy = false;
+    }
+};
+
+constexpr std::size_t kMaxPooledConnections = 128;
+constexpr std::size_t kMaxPooledPerKey = 20;
+constexpr auto kIdleLifetime = std::chrono::seconds{90};
 
 std::string poolKey(std::string_view root, const ProviderConfig &provider) {
     // The proxy belongs in the key for the same reason the timeouts do: it
@@ -337,44 +343,79 @@ std::string poolKey(std::string_view root, const ProviderConfig &provider) {
         }
     }
     return std::format("{}|{}|{}|{}|{}", root, provider.connect_timeout_sec,
-                       provider.timeout_sec, cachedCaBundlePath(), proxy_part);
+                       provider.timeout_sec, pathToUtf8(resolveCaBundle()), proxy_part);
 }
 
-// A strong reference to this thread's client for `key`, dialing one if the pool
-// has none. Returned by value so a caller that outlives the next pool mutation
-// (the streamed leg holds it for the length of a response) keeps it alive.
+// Move evicted clients out of the mutex before TLS shutdown or destruction.
+template<class Predicate>
+void removeConnections(Predicate selected) {
+    auto &pool = connectionPool();
+    decltype(pool.entries) removed;
+    std::scoped_lock lock{pool.mutex};
+    for (auto it = pool.entries.begin(); it != pool.entries.end();) {
+        auto current = it++;
+        const auto &entry = **current;
+        if (selected(entry))
+            removed.splice(removed.end(), pool.entries, current);
+    }
+}
+
+void evictClient(const h::Client *failed) {
+    removeConnections([&](const PoolEntry &entry) { return entry.client.get() == failed; });
+}
+
 std::shared_ptr<h::Client> acquireClientHandle(std::string_view root,
                                                const ProviderConfig &provider,
-                                               const std::string &key) {
-    if (auto it = g_connection_pool.find(key); it != g_connection_pool.end()) {
-        return it->second;
+                                               const std::string &key, bool fresh = false) {
+    auto &pool = connectionPool();
+    auto lease = std::make_shared<ClientLease>();
+    decltype(pool.entries) removed;
+    {
+        std::scoped_lock lock{pool.mutex};
+        const auto now = PoolClock::now();
+        for (auto it = pool.entries.begin(); it != pool.entries.end();) {
+            auto current = it++;
+            auto &entry = **current;
+            if (entry.busy) continue;
+            if (now - entry.released >= kIdleLifetime) {
+                removed.splice(removed.end(), pool.entries, current);
+            } else if (!fresh && entry.key == key &&
+                       (!lease->entry || entry.released > lease->entry->released)) {
+                lease->entry = *current;
+            }
+        }
+        if (lease->entry) {
+            lease->entry->busy = true;
+            return {lease, lease->entry->client.get()};
+        }
     }
-    // A config being edited repeatedly would otherwise leave one dead entry per
-    // distinct timeout value for the life of the thread.
-    if (g_connection_pool.size() >= kMaxPooledConnectionsPerThread) {
-        g_connection_pool.clear();
-    }
+    // Configure outside the lock. Capacity limits retained sockets, never
+    // parallelism: overflow clients remain private to their caller.
     auto client = std::make_shared<h::Client>(std::string{root});
     if (!client->is_valid()) return client;
     configure(*client, provider);
-    return g_connection_pool.emplace(key, std::move(client)).first->second;
-}
-
-h::Client &acquireClient(std::string_view root, const ProviderConfig &provider,
-                         const std::string &key) {
-    // The pool entry is what keeps this reference valid: nothing between here
-    // and the request that follows mutates the pool.
-    return *acquireClientHandle(root, provider, key);
-}
-
-void evictClient(const std::string &key) {
-    g_connection_pool.erase(key);
+    auto entry = std::make_shared<PoolEntry>(key, client);
+    std::scoped_lock lock{pool.mutex};
+    if (std::ranges::count_if(pool.entries, [&](const auto &e) { return e->key == key; })
+        >= kMaxPooledPerKey) return client;
+    if (pool.entries.size() >= kMaxPooledConnections) {
+        auto oldest = pool.entries.end();
+        for (auto it = pool.entries.begin(); it != pool.entries.end(); ++it) {
+            if (!(*it)->busy && (oldest == pool.entries.end() || (*it)->released < (*oldest)->released))
+                oldest = it;
+        }
+        if (oldest == pool.entries.end()) return client;
+        removed.splice(removed.end(), pool.entries, oldest);
+    }
+    pool.entries.push_back(entry);
+    lease->entry = std::move(entry);
+    return {lease, client.get()};
 }
 
 // A half-open keep-alive socket surfaces as `Error::Connection` (the stale
 // socket failed its liveness check and the reconnect did not happen). Retrying
 // once on a FRESH connection is free of duplicate-side-effect risk precisely
-// because that error means no TCP connection existed to carry the request. Every
+// because no HTTP payload was sent. A failed TLS handshake is equally safe. Every
 // other transport error is left alone — a `Write` or `Read` failure may well
 // mean the upstream already processed the call, and re-sending an LLM request is
 // the caller's money.
@@ -439,13 +480,16 @@ UpstreamResult upstreamPostRaw(const ProviderConfig &provider, std::string_view 
     };
 
     h::Result result;
+    std::shared_ptr<h::Client> connection;
     if (pooled) {
-        result = attempt(acquireClient(root, provider, key));
-        if (!result && result.error() == h::Error::Connection) {
-            // Stale pooled socket: drop it and dial once more. See the note on
+        connection = acquireClientHandle(root, provider, key);
+        result = attempt(*connection);
+        if (!result && detail::retryBeforeRequest(result.error())) {
+            // Failed connection or handshake: drop it and dial once more. See the note on
             // evictClient().
-            evictClient(key);
-            result = attempt(acquireClient(root, provider, key));
+            evictClient(connection.get());
+            connection = acquireClientHandle(root, provider, key, true);
+            result = attempt(*connection);
         }
     } else {
         h::Client client{root};
@@ -462,14 +506,14 @@ UpstreamResult upstreamPostRaw(const ProviderConfig &provider, std::string_view 
         if (pooled) {
             // Any transport failure retires the socket; the next request dials
             // clean rather than inheriting whatever went wrong.
-            evictClient(key);
+            evictClient(connection.get());
         }
         return out;
     }
 
     if (result->status >= 300 && result->status < 400 && result->has_header("Location")) {
         out.error = "upstream redirects are disabled; configure the final base_url";
-        if (pooled) evictClient(key);
+        if (pooled) evictClient(connection.get());
         return out;
     }
     out.ok = true;
@@ -497,7 +541,16 @@ UpstreamConnection checkoutUpstreamConnection(std::string_view root,
 }
 
 void retireUpstreamConnection(std::string_view root, const ProviderConfig &provider) {
-    evictClient(poolKey(root, provider));
+    const auto key = poolKey(root, provider);
+    removeConnections([&](const PoolEntry &entry) { return entry.key == key; });
+}
+
+void detail::closeIdleUpstreamConnections() {
+    removeConnections([](const PoolEntry &entry) { return !entry.busy; });
+}
+
+void retireUpstreamConnection(const UpstreamConnection &connection) {
+    if (connection) evictClient(static_cast<const h::Client *>(connection.get()));
 }
 
 // ── failure classification ──────────────────────────────────────────────────

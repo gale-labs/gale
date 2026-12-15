@@ -3628,7 +3628,7 @@ struct ProxyServer::Impl {
         std::shared_ptr<h::Client> client;
         std::thread reader;
         const auto open_transport = [&] {
-            // The connection comes from the same per-thread pool the buffered
+            // The connection comes from the same shared pool the buffered
             // path uses, so a streamed request does not pay for a TCP and TLS
             // handshake the previous one already paid for. Configuration is
             // therefore also shared with that path (follow_location, both
@@ -3695,6 +3695,13 @@ struct ProxyServer::Impl {
             }
 
             upstream.response_handler = [bridge](const h::Response &response) {
+#if defined(__linux__) && defined(TCP_QUICKACK)
+                // A warm socket can delay ACKs after the initial quick-ACK
+                // window. A peer using Nagle then holds its first SSE chunk
+                // until our ACK for the headers (~40 ms on loopback).
+                const int quick = 1;
+                ::setsockopt(bridge->client->socket(), IPPROTO_TCP, TCP_QUICKACK, &quick, sizeof(quick));
+#endif
                 std::scoped_lock lock{bridge->mutex};
                 if (response.status >= 300 && response.status < 400 &&
                     response.has_header("Location")) {
@@ -3784,10 +3791,8 @@ struct ProxyServer::Impl {
             if (reader.joinable()) {
                 reader.join();
             }
-            // `Error::Connection` is the one transport error that means nothing
-            // was ever sent — the pooled socket was found dead and the reconnect
-            // did not happen — which is why the buffered path retries it on a
-            // fresh connection. This does the same, but only when there is no
+            // A failed connection or TLS handshake sent no HTTP payload.
+            // As in the buffered path, retry once, but only if there is no
             // other candidate to move to: otherwise failing over is both faster
             // and likelier to work, and the retry would only add a connect
             // timeout in front of a relay that is down.
@@ -3796,8 +3801,10 @@ struct ProxyServer::Impl {
                 std::scoped_lock lock{bridge->mutex};
                 transport_error = bridge->error_code;
             }
-            if (transport_error == h::Error::Connection && attempt + 1 >= budget) {
-                retireUpstreamConnection(root, provider);
+            if (detail::retryBeforeRequest(transport_error) && attempt + 1 >= budget &&
+                (ctx.config.server.request_deadline_sec <= 0 ||
+                 nowUnix() - ctx.started < ctx.config.server.request_deadline_sec)) {
+                retireUpstreamConnection(client);
                 open_transport();
                 got_headers = wait_for_gate();
             }
@@ -3821,7 +3828,7 @@ struct ProxyServer::Impl {
                 reason = bridge->error.empty() ? "no response headers" : bridge->error;
             }
             last_error = std::format("{}: {}", provider.id, reason);
-            retireUpstreamConnection(root, provider);
+            retireUpstreamConnection(client);
             router.recordFailure(provider.id, upstream_model, reason, nowUnix());
             recordAttempt(provider.id, ctx.model, AttemptOutcome::Failure,
                           (nowUnix() - attempt_started) * 1000.0, 0, 0, 0);
@@ -3877,7 +3884,7 @@ struct ProxyServer::Impl {
             last_error = std::format("{}: HTTP {} {}", provider.id, status,
                                      truncateUtf8(trim(error_detail), 160));
             // The transfer was cut short, so its socket is not one to hand back.
-            retireUpstreamConnection(root, provider);
+            retireUpstreamConnection(client);
             // A streamed 429 has the same thing to say about when it will be
             // ready as a buffered one does. A 400 that was really a capacity
             // limit says nothing about when, so it contributes no window.
@@ -3914,7 +3921,7 @@ struct ProxyServer::Impl {
             const bool is_cf_block = verdict.cloudflare_blocked;
             const bool is_html_err = verdict.html_page;
             // Drained and stopped above: this socket is finished, not reusable.
-            retireUpstreamConnection(root, provider);
+            retireUpstreamConnection(client);
 
             const bool ok_status = status >= 200 && status < 300;
             const bool relay_behaved =
@@ -4063,7 +4070,7 @@ struct ProxyServer::Impl {
             [this, bridge, client, provider_id, upstream_model, request_ctx, failover, absorbed,
              stream_ok, attempt_number, total_attempts, attempt_started,
              adapter, plugin_stream, codex, codex_events = detail::CodexEvents{}, js_context = std::move(js_context),
-             usage_observer, provider_root = root, provider, log_body, log_body_limit,
+             usage_observer, provider, log_body, log_body_limit,
              streamed_body, payload_size, observe_sse, media_usage_filter, stripped_state,
              slot = std::move(slot)](std::size_t, h::DataSink &sink) mutable -> bool {
                 // Where this attempt's time went. `headers_unix` is the first
@@ -4133,7 +4140,7 @@ struct ProxyServer::Impl {
                         }
                         bridge->cv.notify_all();
                         client->stop();
-                        retireUpstreamConnection(provider_root, provider);
+                        retireUpstreamConnection(client);
                         if (!conversion_failed) router.recordFailure(provider_id, upstream_model, stream_error, nowUnix());
                         const double latency = (nowUnix() - attempt_started) * 1000.0;
                         const auto bytes = bridge->bytes_out.load();
@@ -4284,9 +4291,7 @@ struct ProxyServer::Impl {
                         }
                         bridge->cv.notify_all();
                         client->stop();
-                        // Same thread as the checkout, so the pool this retires
-                        // from is the pool it came out of.
-                        retireUpstreamConnection(provider_root, provider);
+                        retireUpstreamConnection(client);
                         const double latency = (nowUnix() - attempt_started) * 1000.0;
                         const std::uint64_t bytes = bridge->bytes_out.load();
                         const std::pair<double, double> measured = phases(latency);
@@ -4313,7 +4318,7 @@ struct ProxyServer::Impl {
                 }
             },
             [this, bridge, client, provider_id, upstream_model, request_ctx, failover,
-             attempt_number, total_attempts, payload_size, provider_root = root, provider](bool) {
+             attempt_number, total_attempts, payload_size](bool) {
                 // This fires at the end of EVERY chunked response, not only when
                 // something went wrong, which makes it the place that decides
                 // whether the connection goes back to the pool or is retired.
@@ -4337,7 +4342,7 @@ struct ProxyServer::Impl {
                 if (!finished) {
                     bridge->cv.notify_all();
                     client->stop();
-                    retireUpstreamConnection(provider_root, provider);
+                    retireUpstreamConnection(client);
                 }
 
                 // finish() is idempotent, so this is a no-op on every path
@@ -5456,6 +5461,7 @@ void ProxyServer::stop() {
     impl_->stopJsUsage();
     impl_->stopPluginUpdates();
     impl_->plugin_logins.clear();
+    detail::closeIdleUpstreamConnections();
     impl_->joinShutdownThread();
 }
 

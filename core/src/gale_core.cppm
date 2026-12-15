@@ -1053,15 +1053,10 @@ double estimateCost(double price_in_per_million, double price_out_per_million,
 // as a token: it came out of the pool, and the pool still owns it.
 using UpstreamConnection = std::shared_ptr<void>;
 
-// One client per relay per worker thread, already configured from the provider
-// (timeouts, keep-alive, trust store) and reused by every request that thread
-// makes. `root` is the scheme://host part of the relay's base_url, as
-// splitBaseUrl() returned it.
-//
-// A transfer that ended cleanly needs no matching call: the connection never
-// left the pool. A transfer that was aborted, or that failed in transport, must
-// call retireUpstreamConnection() — the socket is not one to hand to the next
-// request.
+// Exclusive lease from the shared upstream pool. The last copy releases
+// the configured client for reuse. Retire a failed transfer by its handle;
+// the root/provider overload invalidates all matching pool entries.
+void retireUpstreamConnection(const UpstreamConnection &connection);
 UpstreamConnection checkoutUpstreamConnection(std::string_view root,
                                               const ProviderConfig &provider);
 void retireUpstreamConnection(std::string_view root, const ProviderConfig &provider);

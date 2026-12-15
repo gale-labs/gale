@@ -604,6 +604,35 @@ void testHttpsListener() {
     proxy.stop();
 }
 
+void testHandshakeRetry() {
+    LR_GROUP("Retry a failed TLS handshake once, never replay a write or certificate error");
+    lr_test::ProxyEnvironment no_proxy;
+    struct BrokenTls : httplib::Server {
+        std::atomic<int> attempts{0};
+        bool process_and_close_socket(socket_t sock) override {
+            char hello[4096];
+            if (::recv(sock, hello, sizeof(hello), 0) > 0) ++attempts;
+            httplib::detail::close_socket(sock);
+            return false;
+        }
+    } broken;
+    const int port = broken.bind_to_any_port("127.0.0.1");
+    LR_CHECK_MSG(port > 0, "could not bind handshake fixture");
+    if (port <= 0) return;
+    std::thread listener([&] { broken.listen_after_bind(); });
+    broken.wait_until_ready();
+    const gale::ProviderConfig relay{.id = "broken", .base_url = std::format("https://127.0.0.1:{}", port)};
+    const auto result = gale::upstreamPost(relay, "/chat/completions", "{}");
+    broken.stop();
+    listener.join();
+    LR_CHECK_MSG(!result.ok && result.error == "TLS handshake failed", result.error);
+    LR_CHECK_EQ(broken.attempts.load(), 2);
+    for (auto e : {httplib::Error::SSLServerVerification, httplib::Error::SSLServerHostnameVerification,
+                   httplib::Error::Read, httplib::Error::Write, httplib::Error::ConnectionClosed}) {
+        LR_CHECK_MSG(!gale::detail::retryBeforeRequest(e), httplib::to_string(e));
+    }
+}
+
 void testOAuthPlugin() {
     using namespace gale;
     using json = nlohmann::json;
@@ -657,6 +686,9 @@ void testOAuthPlugin() {
             res.set_content("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture-stream\"}}]}\n\ndata: [DONE]\n\n", "text/event-stream");
         } else res.set_content(R"({"choices":[{"index":0,"message":{"role":"assistant","content":"fixture-chat"},"finish_reason":"stop"}]})", "application/json");
     });
+    vendor.Post("/reuse", [](const auto &req, auto &res) {
+        res.set_content(std::to_string(req.remote_port), "text/plain");
+    });
     const auto port = vendor.bind_to_any_port("127.0.0.1");
     LR_CHECK_MSG(port > 0, "could not bind OAuth test vendor");
     if (port <= 0) return;
@@ -664,6 +696,32 @@ void testOAuthPlugin() {
     vendor.wait_until_ready();
     const auto stop = std::shared_ptr<void>{nullptr, [&](void *) { vendor.stop(); thread.join(); }};
     const auto origin = std::format("https://127.0.0.1:{}", port);
+    {
+        LR_GROUP("Shared TLS pool: sequential workers reuse one socket and concurrent leases stay separate");
+        const ProviderConfig relay{.id = "reuse", .base_url = origin};
+        std::set<std::string> ports;
+        for (int i = 0; i < 8; ++i) {
+            UpstreamResult result;
+            std::thread worker([&] { result = upstreamPost(relay, "/reuse", "{}"); });
+            worker.join();
+            LR_CHECK_MSG(result.ok && result.status == 200 && !result.body.empty(), result.error);
+            ports.insert(result.body);
+        }
+        LR_CHECK_EQ(ports.size(), 1u);
+        auto first = checkoutUpstreamConnection(origin, relay);
+        auto reader = first;
+        first.reset();
+        UpstreamConnection second;
+        std::thread parallel([&] { second = checkoutUpstreamConnection(origin, relay); });
+        parallel.join();
+        LR_CHECK_MSG(reader.get() != second.get(), "in-flight stream socket was shared");
+        const auto original = reader.get();
+        reader.reset();
+        retireUpstreamConnection(second);
+        auto next = checkoutUpstreamConnection(origin, relay);
+        LR_CHECK_MSG(next.get() == original, "retiring a sibling evicted the healthy connection");
+        retireUpstreamConnection(origin, relay);
+    }
     const std::string callback = "http://127.0.0.1:4890/callback";
     const std::string id = "oauth-fixture";
     const auto base = origin + "/v1";
@@ -830,6 +888,7 @@ int main() {
     testNoProxyList();
     testListenerUrls();
     testHttpsListener();
+    testHandshakeRetry();
     testOAuthPlugin();
     testInvalidListenerCredentials();
     return LR_SUMMARY("test_tls");

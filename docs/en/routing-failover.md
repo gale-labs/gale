@@ -155,6 +155,10 @@ Client initiates SSE streaming request
 
 ### Retriable Status Codes & Decision Matrix
 
+Buffered and streaming requests share idle upstream connections across workers. Each connection stays exclusive until the last holder releases it. The pool separates origins, timeouts, CA paths and proxy settings. It retains up to 20 connections per key and 128 per process. Overflow requests can use temporary connections. Checkout discards connections idle for 90 seconds or more.
+
+On pooled transports, Gale can reconnect once after a connection failure or an interrupted TLS handshake before sending the HTTP request. Streaming retries require time remaining, no response headers and no further candidate. Certificate, hostname, read and write errors never trigger this reconnect.
+
 | Stage / Status Code | Failure Category | Trigger Failover? | Action / Explanation |
 |---|---|:---:|---|
 | **Network Failure** | Refused / DNS error / TLS handshake error / Timeout | ✅ **YES** | Upstream did not process request; safely retry next candidate |

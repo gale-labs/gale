@@ -2326,14 +2326,8 @@ void group19SingleInstance(const gale::AppConfig &base) {
 void group20ConnectionReuse() {
     LR_GROUP("20. a streamed request reuses its relay connection");
 
-    // The pool is per worker thread, so reuse can only show up as "one
-    // connection carried more than one request". Pigeonhole: with `rounds`
-    // requests spread over at most `workers` threads, some thread served two of
-    // them — asking for twice the worker count makes the assertion independent
-    // of how many threads httplib's pool has here and of how the scheduler
-    // spread the requests. The buffers leg is the control: it has pooled its
-    // connections all along, so it says the counters measure what this test
-    // thinks they measure.
+    // Exercise more requests than workers. A stream can still own its lease
+    // while the downstream client starts the next request, so allow overlap.
     const unsigned hardware = std::thread::hardware_concurrency();
     const int workers = static_cast<int>(std::max(8u, hardware > 0 ? hardware - 1 : 0u));
     const int rounds = workers * 2;
