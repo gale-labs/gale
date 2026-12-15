@@ -733,6 +733,8 @@ struct ProviderStat {
     std::uint64_t bytes_in = 0;      // request bytes forwarded upstream
     std::uint64_t tokens_prompt = 0;
     std::uint64_t tokens_completion = 0;
+    std::string protocol; // Owner at attempt time, empty for legacy telemetry.
+    double latency_ms_total = 0.0;
     double latency_ms_last = 0.0;
     double latency_ms_avg = 0.0;     // exponential moving average, alpha 0.25
     double latency_ms_p95 = 0.0;     // nearest-rank p95 over the last 64 attempts

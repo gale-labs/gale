@@ -963,6 +963,8 @@ ProviderStat providerStatFromJson(const json &item) {
     stat.bytes_in = item.value("bytes_in", std::uint64_t{0});
     stat.tokens_prompt = item.value("tokens_prompt", std::uint64_t{0});
     stat.tokens_completion = item.value("tokens_completion", std::uint64_t{0});
+    stat.protocol = item.value("protocol", "");
+    stat.latency_ms_total = item.value("latency_ms_total", 0.0);
     stat.latency_ms_last = item.value("latency_ms_last", 0.0);
     stat.latency_ms_avg = item.value("latency_ms_avg", 0.0);
     stat.latency_ms_p95 = item.value("latency_ms_p95", 0.0);
@@ -2388,13 +2390,23 @@ struct ProxyServer::Impl {
     // context it was told to expect. The two prices are the relay's own, in
     // dollars per million tokens; 0 means "not written down", and then the
     // attempt costs nothing to the counter rather than costing a guess.
-    void recordAttempt(std::string_view provider, std::string_view model,
+    void recordAttempt(const ProviderConfig &relay, std::string_view model,
                        AttemptOutcome outcome, double latency_ms,
                        std::uint64_t bytes, std::uint64_t prompt_tokens,
                        std::uint64_t completion_tokens, std::uint64_t bytes_in = 0,
                        double cost_usd = 0.0) {
         std::scoped_lock lock{telemetry_mutex};
+        const auto &provider = relay.id;
         auto &stat = statFor(provider);
+        // A reused slug must not transfer another protocol's traffic.
+        const std::string protocol = relay.protocol.empty() ? "openai" : relay.protocol;
+        if (!stat.protocol.empty() && stat.protocol != protocol) {
+            stat = ProviderStat{};
+            stat.provider = provider;
+            latency_windows.erase(provider);
+        }
+        stat.protocol = protocol;
+        stat.latency_ms_total += latency_ms;
         ++stat.requests;
         switch (outcome) {
         case AttemptOutcome::Success: ++stat.successes; break;
@@ -2929,7 +2941,7 @@ struct ProxyServer::Impl {
                 const auto [s_in, s_out] = summarizer->pricesFor(summary_model, ctx.config.server.compaction_model);
                 const double compaction_cost = estimateCost(s_in, s_out, summary_usage.tokens_prompt,
                                                            summary_usage.tokens_completion);
-                recordAttempt(summarizer->id, ctx.config.server.compaction_model,
+                recordAttempt(*summarizer, ctx.config.server.compaction_model,
                               AttemptOutcome::Success, result.latency_ms, result.body.size(),
                               summary_usage.tokens_prompt, summary_usage.tokens_completion,
                               summary_request.dump().size(), compaction_cost);
@@ -3372,7 +3384,7 @@ struct ProxyServer::Impl {
                 router.recordFailure(provider->id, upstream_model, result.error, nowUnix());
                 // No response at all: the request never reached the relay's
                 // socket, so it counts as nothing sent.
-                recordAttempt(provider->id, ctx.model, AttemptOutcome::Failure,
+                recordAttempt(*provider, ctx.model, AttemptOutcome::Failure,
                               result.latency_ms, 0, 0, 0);
                 continue;
             }
@@ -3401,7 +3413,7 @@ struct ProxyServer::Impl {
                 last_status = result.status;
                 router.recordFailure(provider->id, upstream_model, last_error, nowUnix(),
                                      retryAfterSeconds(result.headers));
-                recordAttempt(provider->id, ctx.model, AttemptOutcome::Failure,
+                recordAttempt(*provider, ctx.model, AttemptOutcome::Failure,
                               result.latency_ms, 0, 0, 0, payload.size());
                 logFailover(ctx, provider->id, static_cast<int>(attempt), upstream_model,
                             result.latency_ms, waited_ms(), result.status,
@@ -3441,7 +3453,7 @@ struct ProxyServer::Impl {
                     recordSystem(plugin->id + " / decode: plugin protocol could not decode the response", "warn");
                     last_error = "plugin protocol could not decode the response";
                     last_status = 502;
-                    recordAttempt(provider->id, ctx.model, AttemptOutcome::Failure,
+                    recordAttempt(*provider, ctx.model, AttemptOutcome::Failure,
                                   result.latency_ms, result.body.size(), 0, 0, payload.size());
                     continue;
                 }
@@ -3463,7 +3475,7 @@ struct ProxyServer::Impl {
             const auto [p_in, p_out] = provider->pricesFor(upstream_model, ctx.model);
             const double attempt_cost =
                 estimateCost(p_in, p_out, usage.tokens_prompt, usage.tokens_completion);
-            recordAttempt(provider->id, ctx.model,
+            recordAttempt(*provider, ctx.model,
                           relay_behaved ? AttemptOutcome::Success : AttemptOutcome::Failure,
                           result.latency_ms, result.body.size(), usage.tokens_prompt,
                           usage.tokens_completion, payload.size(), attempt_cost);
@@ -3604,6 +3616,8 @@ struct ProxyServer::Impl {
                     int stripped_state = 0, std::shared_ptr<const detail::JsPlugin> plugin = nullptr,
                     json plugin_context = nullptr,
                     json js_context = nullptr, bool codex = false) {
+        // The transport has rewritten JS protocols to OpenAI. Attribute every
+        // attempt to the original relay in the request's immutable snapshot.
         if (const auto proxy = resolveUpstreamProxy(); proxy.scheme == "https" && !proxy.warning.empty()) {
             last_error = proxy.warning;
             return 502;
@@ -3616,7 +3630,7 @@ struct ProxyServer::Impl {
             router.recordFailure(provider.id,
                                  candidate.model.empty() ? ctx.model : candidate.model,
                                  "invalid base_url", nowUnix());
-            recordAttempt(provider.id, ctx.model, AttemptOutcome::Failure, 0.0, 0, 0, 0);
+            recordAttempt(*ctx.config.provider(provider.id), ctx.model, AttemptOutcome::Failure, 0.0, 0, 0, 0);
             return 502;
         }
 
@@ -3830,7 +3844,7 @@ struct ProxyServer::Impl {
             last_error = std::format("{}: {}", provider.id, reason);
             retireUpstreamConnection(client);
             router.recordFailure(provider.id, upstream_model, reason, nowUnix());
-            recordAttempt(provider.id, ctx.model, AttemptOutcome::Failure,
+            recordAttempt(*ctx.config.provider(provider.id), ctx.model, AttemptOutcome::Failure,
                           (nowUnix() - attempt_started) * 1000.0, 0, 0, 0);
             logFailover(ctx, provider.id, static_cast<int>(attempt), upstream_model,
                         (nowUnix() - attempt_started) * 1000.0, waited_ms(), 0,
@@ -3890,7 +3904,7 @@ struct ProxyServer::Impl {
             // limit says nothing about when, so it contributes no window.
             router.recordFailure(provider.id, upstream_model, std::format("HTTP {}", status), nowUnix(),
                                  retryAfterSeconds(error_headers));
-            recordAttempt(provider.id, ctx.model, AttemptOutcome::Failure,
+            recordAttempt(*ctx.config.provider(provider.id), ctx.model, AttemptOutcome::Failure,
                           (nowUnix() - attempt_started) * 1000.0, 0, 0, 0, payload.size());
             logFailover(ctx, provider.id, static_cast<int>(attempt), upstream_model,
                         (nowUnix() - attempt_started) * 1000.0, waited_ms(), status,
@@ -3936,7 +3950,7 @@ struct ProxyServer::Impl {
             ProxyServer::accumulateUsage(body, error_usage);
             const auto [p_in, p_out] = provider.pricesFor(upstream_model, ctx.model);
             const double error_cost = estimateCost(p_in, p_out, error_usage.tokens_prompt, error_usage.tokens_completion);
-            recordAttempt(provider.id, ctx.model,
+            recordAttempt(*ctx.config.provider(provider.id), ctx.model,
                           relay_behaved ? AttemptOutcome::Success : AttemptOutcome::Failure,
                           (nowUnix() - attempt_started) * 1000.0, body.size(),
                           error_usage.tokens_prompt, error_usage.tokens_completion,
@@ -4148,7 +4162,7 @@ struct ProxyServer::Impl {
                         const auto measured = phases(latency);
                         const auto [stream_p_in, stream_p_out] = provider.pricesFor(upstream_model, request_ctx.model);
                         const double cost = estimateCost(stream_p_in, stream_p_out, tokens.prompt, tokens.completion);
-                        recordAttempt(provider_id, request_ctx.model, AttemptOutcome::Failure, latency, bytes,
+                        recordAttempt(*request_ctx.config.provider(provider_id), request_ctx.model, AttemptOutcome::Failure, latency, bytes,
                                       tokens.prompt, tokens.completion, payload_size, cost);
                         finish(request_ctx, {.provider = provider_id,
                                              .upstream_model = upstream_model,
@@ -4212,7 +4226,7 @@ struct ProxyServer::Impl {
                             estimateCost(stream_p_in,
                                          stream_p_out, tokens.prompt,
                                          tokens.completion);
-                        recordAttempt(provider_id, request_ctx.model,
+                        recordAttempt(*request_ctx.config.provider(provider_id), request_ctx.model,
                                       stream_ok ? AttemptOutcome::Success
                                                 : AttemptOutcome::Failure,
                                       latency, bytes, tokens.prompt, tokens.completion,
@@ -4295,7 +4309,7 @@ struct ProxyServer::Impl {
                         const double latency = (nowUnix() - attempt_started) * 1000.0;
                         const std::uint64_t bytes = bridge->bytes_out.load();
                         const std::pair<double, double> measured = phases(latency);
-                        recordAttempt(provider_id, request_ctx.model,
+                        recordAttempt(*request_ctx.config.provider(provider_id), request_ctx.model,
                                       AttemptOutcome::Aborted, latency, bytes, 0, 0,
                                       payload_size);
                         finish(request_ctx,

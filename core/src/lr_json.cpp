@@ -457,6 +457,8 @@ json statToJson(const ProviderStat &value) {
     node["bytes_in"] = value.bytes_in;
     node["tokens_prompt"] = value.tokens_prompt;
     node["tokens_completion"] = value.tokens_completion;
+    node["protocol"] = value.protocol;
+    node["latency_ms_total"] = value.latency_ms_total;
     node["latency_ms_last"] = value.latency_ms_last;
     node["latency_ms_avg"] = value.latency_ms_avg;
     node["latency_ms_p95"] = value.latency_ms_p95;
