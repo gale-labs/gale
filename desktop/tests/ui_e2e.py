@@ -158,6 +158,13 @@ class Mock:
             return self.reply(handler, 200, PLUGINS)
         if handler.path == "/__gale/plugins/remove":
             return self.reply(handler, 200, {"supported": True, "plugins": []})
+        if handler.path == "/__gale/plugins/workbuddy-provider/accounts":
+            return self.reply(handler, 200, {"plugin": "workbuddy-provider", "accounts": [
+                {"id": "wb-one", "name": "Work", "models": ["global:deepseek-v4.1-flash"],
+                 "available_models": ["global:deepseek-v4.1-flash", "global:model-b"],
+                 "enabled": True, "login_status": "connected", "usage": {"requests": 4, "successes": 4}},
+                {"id": "wb-two", "name": "Personal", "enabled": False, "models": ["model-b"],
+                 "login_status": "signed_out"}], "total": {"requests": 4, "successes": 4}})
         if handler.path == "/__gale/plugins/login/start":
             if self.polls is not None:
                 return self.reply(handler, 200, dict(LOGIN, mode="poll", id="poll-id"))
@@ -743,7 +750,7 @@ def verify_plugin_login(x11, display, mock, shots):
 
     # 8. A login is started on request and cancelled on request. Neither
     #    step may be reached by merely opening the page.
-    started = press(x11, display, mock, 724, 306,
+    started = press(x11, display, mock, 678, 306,
                     lambda r: r["path"].endswith("/plugins/login/start"), "login start")
     assert started["method"] == "POST", started["method"]
     # `/plugins/login/start` names the provider; only the later complete and
@@ -761,7 +768,7 @@ def verify_plugin_login(x11, display, mock, shots):
     # 8b. The native OAuth dialog is exercised all the way through: start,
     # read the address on screen, paste the callback, and complete. This
     # is the flow described in plugins.md — cancel alone is not enough.
-    started = press(x11, display, mock, 724, 306,
+    started = press(x11, display, mock, 678, 306,
                     lambda r: r["path"].endswith("/plugins/login/start"), "login start again")
     assert json.loads(started["body"])["provider"] == "claude-code", started["body"]
     settle(display)
@@ -781,7 +788,7 @@ def verify_plugin_login(x11, display, mock, shots):
         screenshot(display, os.path.join(shots, "13c-login-complete.png"))
 
     mock.polls = 0
-    press(x11, display, mock, 724, 306,
+    press(x11, display, mock, 678, 306,
           lambda r: r["path"].endswith("/plugins/login/start"), "poll login")
     settle(display)
     if shots:
@@ -803,6 +810,7 @@ def main():
     parser.add_argument("binary")
     parser.add_argument("--shots", default="")
     parser.add_argument("--add-relay-only", action="store_true")
+    parser.add_argument("--accounts-only", action="store_true")
     parser.add_argument("--plugin-login-only", action="store_true")
     parser.add_argument("--plugin-sources-only", action="store_true")
     parser.add_argument("--relay-status-only", action="store_true")
@@ -811,6 +819,12 @@ def main():
     if shots:
         os.makedirs(shots, exist_ok=True)
 
+    if args.accounts_only:
+        title = {"en": "WorkBuddy", "zh": "WorkBuddy"}
+        CONFIG["plugin_pages"] = [{"id": "workbuddy-provider", "title": title, "management": True}]
+        PLUGINS["plugins"] = [{"id": "workbuddy-provider", "enabled": True, "login": "oauth2_pkce",
+                              "providers": [{"id": "workbuddy-ai"}],
+                              "ui": {"page": True, "management": True, "title": title}}]
     mock = Mock()
     server = HTTPServer(("127.0.0.1", 0), type("H", (BaseHTTPRequestHandler,), {
         "do_GET": lambda self: mock.handle(self),
@@ -854,6 +868,35 @@ def main():
         assert_no_fallback_paint(display, "simple overview")
         if shots:
             screenshot(display, os.path.join(shots, "03-overview.png"))
+        if args.accounts_only:
+            navigate(x11, display, mock, 468, "/__gale/plugins/workbuddy-provider/accounts")
+            settle(display)
+            if shots:
+                screenshot(display, os.path.join(shots, "accounts.png"))
+            assert not any(r["path"].endswith("/login/start") for r in mock.requests)
+            mock.polls = 0
+            mark = len(mock.requests)
+            signed = press(x11, display, mock, 820, 126,
+                           lambda r: r["path"].endswith("/login/start"), "new account login")
+            assert json.loads(signed["body"]) == {"provider": "workbuddy-provider"}
+            assert not any(r["path"].endswith("/accounts") and r["method"] == "POST"
+                           for r in mock.requests[mark:]), "a pending login must not create a relay"
+            mock.wait_for(lambda r: r["path"].endswith("/accounts") and r["method"] == "GET",
+                          after=mark, timeout=30, what="account refresh after authorization")
+            assert mock.polls >= 2
+            settle(display)
+            for x, y, action, model in [(336, 249, "remove_model", "global:deepseek-v4.1-flash"),
+                                        (539, 249, "add_model", "global:model-b"),
+                                        (762, 206, "refresh", "")]:
+                changed = press(x11, display, mock, x, y,
+                                lambda r: r["method"] == "POST" and r["path"].endswith("/accounts"), action)
+                expected = {"action": action, "id": "wb-one"}
+                if model:
+                    expected["model"] = model
+                assert json.loads(changed["body"]) == expected, changed
+                settle(display)
+            print("PASS: login-first provisioning, model removal, addition and refresh")
+            return
         if args.relay_status_only:
             verify_relay_login_status(x11, display, mock, shots)
             return
@@ -1095,7 +1138,7 @@ def main():
             if shots:
                 screenshot(display, os.path.join(shots, "13e-installed.png"))
             start = len(mock.requests)
-            x11.click(610, 306)      # the enable switch on the first row
+            x11.click(536, 306)      # the enable switch on the first row
             deadline = time.time() + 5.0
             while time.time() < deadline and toggled is None:
                 for request in list(mock.requests[start:]):
@@ -1151,7 +1194,7 @@ def main():
         #     keeps every secret reference exactly as it was read.
         settings_mark = len(mock.requests)
         settings_before = frame_value(display)
-        navigate(x11, display, mock, 424, "/__gale/config")
+        navigate(x11, display, mock, 424, "/__gale/status")  # A plugin refresh also reads config.
         mock.wait_for(lambda r: r["path"] == "/__gale/status",
                       after=settings_mark, what="settings status read")
         wait_frame_change(display, settings_before)

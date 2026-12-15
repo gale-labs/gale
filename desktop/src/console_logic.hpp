@@ -331,6 +331,7 @@ struct Provider {
     // string means the provider stores no key at all.
     std::string api_key_source;
     std::string relay_login_status;
+    bool managed_login = false;
     std::vector<std::string> models;
     int priority = 100;
     int weight = 1;
@@ -460,11 +461,11 @@ struct PluginPanel {
 };
 
 // A plugin that declared `ui.page`: it gets a destination of its own in the
-// sidebar. The body is the same options form the plugins page draws, so only
-// the identity and the title travel.
+// sidebar. Managed pages also own the sign-in controls for their relays.
 struct PluginPage {
     std::string id;
     std::string title;
+    bool management = false;
     bool operator==(const PluginPage &) const = default;
 };
 
@@ -497,6 +498,17 @@ struct LoginEndpoint {
     std::string url;
 };
 
+struct AccountUsage {
+    std::uint64_t requests{}, successes{}, failures{}, aborted{}, prompt{}, completion{};
+    double elapsed{}, cost{};
+};
+
+struct PluginAccount {
+    Provider relay;
+    AccountUsage usage;
+    std::vector<std::string> available;
+};
+
 struct Plugin {
     std::string id;
     std::string login_status;
@@ -510,6 +522,9 @@ struct Plugin {
     std::string title;
     // `ui.page`: the plugin has a page of its own rather than only panels.
     bool page = false;
+    bool management = false;
+    std::vector<PluginAccount> accounts;
+    AccountUsage total;
     // `ui.actions`, already filtered to what the plugin declares. An action
     // that reaches the network is marked `POST`, and the window asks first.
     std::vector<PluginAction> actions;
@@ -1497,6 +1512,7 @@ inline PageData parsePage(std::size_t page, int status, std::string_view body) {
             if (const auto ui = entry.find("ui"); ui != entry.end() && ui->is_object()) {
                 plugin.title = detail::localized(detail::child(*ui, "title"));
                 plugin.page = detail::flag(*ui, "page", false);
+                plugin.management = plugin.page && detail::flag(*ui, "management", false);
                 if (const auto fields = ui->find("fields");
                     fields != ui->end() && fields->is_array()) {
                     for (const auto &item : *fields) {
@@ -1636,6 +1652,7 @@ inline PageData parsePage(std::size_t page, int status, std::string_view body) {
                 continue;
             }
             PluginPage entry;
+            entry.management = detail::flag(item, "management", false);
             entry.id = detail::text(item, "id");
             entry.title = detail::localized(detail::child(item, "title"));
             if (entry.id.empty()) {
@@ -1686,6 +1703,11 @@ inline PageData parsePage(std::size_t page, int status, std::string_view body) {
             return out;
         }
         out.providers = detail::readProviders(*doc);
+        for (auto &relay : out.providers) {
+            relay.managed_login = std::ranges::any_of(out.plugin_pages, [&](const PluginPage &owner) {
+                return owner.management && relay.protocol == "plugin:js-" + owner.id;
+            });
+        }
         const auto logins = root.find("relay_login_statuses");
         if (logins != root.end() && logins->is_object()) {
             for (auto &provider : out.providers) {
@@ -2789,6 +2811,41 @@ inline bool applyProviderEdit(Json &entry, const ProviderDraft &edit, bool creat
 // blank lines is what makes a trailing newline harmless.
 inline std::vector<std::string> parseStringList(std::string_view text) {
     return detail::lines(text);
+}
+
+inline std::string accountRequest(std::string action, std::string id, std::string model = {}) {
+    Json body{{"action", action}, {"id", id}};
+    if (action == "add_model" || action == "remove_model") body["model"] = model;
+    return body.dump();
+}
+
+inline AccountUsage readAccountUsage(const Json &node) {
+    return {detail::count(node, "requests"), detail::count(node, "successes"),
+            detail::count(node, "failures"), detail::count(node, "aborted"),
+            detail::count(node, "tokens_prompt"), detail::count(node, "tokens_completion"),
+            detail::number(node, "latency_ms_total", 0), detail::number(node, "cost_usd", 0)};
+}
+
+inline bool readAccounts(Plugin &plugin, std::string_view body) {
+    const auto root = Json::parse(body, nullptr, false);
+    if (!root.is_object() || detail::text(root, "plugin") != plugin.id ||
+        !root.contains("accounts") || !root["accounts"].is_array() ||
+        !root.contains("total") || !root["total"].is_object()) return false;
+    std::vector<PluginAccount> accounts;
+    for (const auto &row : root["accounts"]) {
+        if (!row.is_object() || detail::text(row, "id").empty()) return false;
+        auto relay = detail::readProvider(row);
+        relay.relay_login_status = detail::text(row, "login_status");
+        std::vector<std::string> available;
+        if (const auto it = row.find("available_models"); it != row.end() && it->is_array()) {
+            for (const auto &model : *it)
+                if (model.is_string()) available.push_back(model.get<std::string>());
+        }
+        accounts.push_back({std::move(relay), readAccountUsage(detail::child(row, "usage")), std::move(available)});
+    }
+    plugin.accounts = std::move(accounts);
+    plugin.total = readAccountUsage(root["total"]);
+    return true;
 }
 
 inline std::string joinStringList(const std::vector<std::string> &items) {

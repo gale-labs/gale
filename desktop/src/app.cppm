@@ -2292,6 +2292,7 @@ View ProviderCard(const Provider &provider, std::size_t index, PageData data,
     const std::string credential = key;
     const std::string id = provider.id;
 
+    const bool managed = provider.protocol == "plugin:js-workbuddy-provider";
     const bool has_login_status = !provider.relay_login_status.empty();
     const bool signed_in = provider.relay_login_status == "connected";
     const bool credential_warning = has_login_status ? !signed_in : provider.api_key_source.empty();
@@ -2385,7 +2386,8 @@ View ProviderCard(const Provider &provider, std::size_t index, PageData data,
                     .LineLimit(1),
                 Mono(provider.id, 12.0F, theme.colors.on_surface_variant),
             }.With(Spacing(1.0F), CrossAlign(CrossAxisAlignment::Stretch), Grow()),
-            Switch(tr({"Enabled", "启用"}), provider.enabled).OnChanged(toggle),
+            managed ? BadgePill(tr({"Managed by WorkBuddy", "WorkBuddy 托管"})) :
+                View{Switch(tr({"Enabled", "启用"}), provider.enabled).OnChanged(toggle)},
         }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Center)),
         Flow { std::move(tags) }.With(Spacing(6.0F)),
         Row {
@@ -2412,7 +2414,7 @@ View ProviderCard(const Provider &provider, std::size_t index, PageData data,
             // A relay that signs in through its plugin gets its own button here:
             // one plugin can hold a token per relay, so the relay is the thing
             // being signed in, not the plugin.
-            provider.protocol.starts_with("plugin:js-") && on_login
+            !managed && !provider.managed_login && provider.protocol.starts_with("plugin:js-") && on_login
                 ? TonalBtn(Button(signed_in ? tr({"Reconnect", "重新登录"}) : tr({"Sign in", "登录"})).OnClick([=] {
                       on_login(provider.protocol.substr(10), id);
                   }), true)
@@ -2432,14 +2434,14 @@ View ProviderCard(const Provider &provider, std::size_t index, PageData data,
                     });
                 }),
                 true),
-            TextBtn(Button(tr({"Copy", "复制"})).With(Enabled(!busy)).OnClick(duplicate), true),
-            OutlinedBtn(
+            managed ? View{} : TextBtn(Button(tr({"Copy", "复制"})).With(Enabled(!busy)).OnClick(duplicate), true),
+            managed ? View{} : OutlinedBtn(
                 Button(tr({"Edit", "编辑"})).OnClick([=] {
                     editor = ProviderEditor{.open = true, .creating = false, .index = index, .id = id};
                 }),
                 true),
             Spacer().With(Grow()),
-            DangerBtn(
+            managed ? View{} : DangerBtn(
                 Button(tr({"Remove", "删除"})).With(Enabled(!busy)).OnClick([=] {
                     removal = ProviderRemoval{.open = true, .id = id, .name = provider.name};
                 }),
@@ -4737,20 +4739,12 @@ View PluginOptionsCard(State<PluginOptions> editor, State<std::string> key,
     }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch)));
 }
 
-[[huxerui::composable]]
-View PluginPageEditor(Plugin plugin, State<std::string> key, std::function<void()> saved) {
-    auto editor = UseState(PluginOptions{.id = plugin.id, .options = plugin.options,
-        .fields = plugin.fields, .actions = plugin.actions, .form = !plugin.fields.empty()});
-    return ScrollView {
-        PluginOptionsCard(editor, key, saved, true),
-    }.With(ScrollBar(), Grow());
-}
-
 // ── plugins: login, cancel, status ──────────────────────────────────────────
 
 struct LoginFlow {
     bool poll = false;
     bool open = false;
+    bool managed = false;
     std::string provider;
     // The relay this sign-in belongs to, when the plugin serves several. The
     // credential is stored for that relay, not for the plugin as a whole.
@@ -4761,6 +4755,145 @@ struct LoginFlow {
     std::string error;
     std::vector<LoginEndpoint> endpoints;
 };
+
+[[huxerui::composable]]
+View AccountPanel(Plugin plugin, State<std::string> key, State<LoginFlow> flow,
+                  std::function<void()> saved) {
+    auto http = UseService<HttpClient>();
+    auto tasks = UseTaskScope();
+    auto removing = UseState(std::string{});
+    auto busy = UseState(false);
+    auto error = UseState(std::string{});
+    const std::string credential = key;
+    const auto owner = plugin.id;
+    const auto endpoints = plugin.login_endpoints;
+    const auto login = [=](std::string account) {
+        flow = LoginFlow{.open = true, .managed = true, .provider = owner, .account = account,
+                         .id = "starting-" + account, .endpoints = endpoints};
+    };
+    const auto write = [=](std::string action, std::string account, std::string model) {
+        if (busy) return;
+        busy = true;
+        error = std::string{};
+        const auto body = accountRequest(action, account, model);
+        tasks.Launch([=]() -> Task<void> {
+            Reply reply = co_await send(*http, credential, HttpMethod::Post,
+                                        "/plugins/" + owner + "/accounts", body);
+            busy = false;
+            if (!reply.ok()) {
+                error = !reply.reachable() ? reply.transport_error :
+                    action == "refresh" ? tr({"Cannot load models. Check your sign-in and try again.",
+                                              "无法拉取模型，请检查登录状态后重试。"}) :
+                    action == "unlink" ? tr({"Cannot unlink. Check whether a route still uses this relay.",
+                                             "无法移除账号，请检查是否仍有路由引用该中转站。"}) :
+                    formatSaveReply(reply.status, reply.body);
+                co_return;
+            }
+            removing = std::string{};
+            saved();
+        });
+    };
+    const bool idle = !busy;
+    Views rows;
+    Views usage;
+    const auto usageRow = [](std::string label, const AccountUsage &s) {
+        return Row {
+            Text(label, TextRole::Label).LineLimit(1).With(Grow()),
+            Caption(std::to_string(s.requests)).With(Grow()),
+            Caption(std::format("{} / {} / {}", s.successes, s.failures, s.aborted)).With(Grow()),
+            Caption(std::format("{} / {}", s.prompt, s.completion)).With(Grow()),
+            Caption(std::format("{:.1f}", s.elapsed)).With(Grow()),
+            Caption(std::format("${:.6f}", s.cost)).With(Grow()),
+        }.With(Spacing(8.0F));
+    };
+    for (const auto &entry : plugin.accounts) {
+        const auto relay = entry.relay;
+        const bool connected = relay.relay_login_status == "connected";
+        const bool confirm = removing.Get() == relay.id;
+        Views choices;
+        const auto accountId = relay.id;
+        const auto modelButton = [&](std::string model, bool selected) {
+            const auto label = (selected ? "− " : "+ ") + model;
+            auto button = Button(label).With(Enabled(idle)).OnClick([=] {
+                write(selected ? "remove_model" : "add_model", accountId, model);
+            });
+            choices.Add(selected ? TonalBtn(button, true) : OutlinedBtn(button, true));
+        };
+        for (const auto &model : relay.models) modelButton(model, true);
+        for (const auto &model : entry.available)
+            if (!std::ranges::contains(relay.models, model)) modelButton(model, false);
+        rows.Add(Column {
+            Row {
+                Column {
+                    Text(relay.name, TextRole::Body).LineLimit(1),
+                    relay.name == relay.id ? View{} : Caption(relay.id),
+                }.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch)),
+                BadgePill(tr(relayLoginLabel(relay.relay_login_status)), connected ? ToneRole::Ok : ToneRole::Info),
+                TonalBtn(Button(connected ? tr({"Reconnect", "重新登录"}) : tr({"Sign in", "登录"}))
+                    .With(Enabled(idle)).OnClick([=] { login(relay.id); }), true),
+                OutlinedBtn(Button(confirm ? tr({"Cancel", "取消"}) : tr({"Refresh models", "刷新模型"}))
+                    .With(Enabled(idle)).OnClick([=] {
+                        if (confirm) removing = std::string{};
+                        else write("refresh", relay.id, "");
+                    }), true),
+                DangerBtn(Button(confirm ? tr({"Confirm unlink", "确认移除"}) : tr({"Unlink", "移除账号"}))
+                    .With(Enabled(idle)).OnClick([=] {
+                        if (confirm) write("unlink", relay.id, "");
+                        else removing = relay.id;
+                    }), true),
+            }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
+            confirm ? Caption(tr({"Unlinking removes this relay and its saved login.",
+                                  "移除账号会同时删除对应中转站和登录凭据。"})) : View{},
+            entry.available.empty() && !relay.models.empty() ?
+                Caption(tr({"Showing saved models. Refresh to see all available models.",
+                            "当前显示已保存的模型，刷新可查看全部可用模型。"})) : View{},
+            choices.Size() == 0 ? Caption(tr({"No models loaded. Sign in or refresh models to retry.",
+                                               "尚未拉取到模型，请登录或点击「刷新模型」重试。"}))
+                : View{Flow { std::move(choices) }.With(Spacing(6.0F))},
+            Divider(),
+        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)).Key(relay.id));
+        usage.Add(usageRow(relay.id, entry.usage));
+    }
+    return Column {
+        Card(Column {
+            Row {
+                SectionTitle(tr({"Accounts", "账号管理"})).With(Grow()),
+                TonalBtn(Button(tr({"Sign in to add account", "登录新账号"}))
+                    .With(Enabled(idle && !plugin.login.empty())).OnClick([=] { login(""); }), true),
+            }.With(CrossAlign(CrossAxisAlignment::Center)),
+            Caption(tr({"Sign in to create a relay and load its models. Use − to remove a model and + to add it back.",
+                        "登录后自动创建中转站并拉取模型。点击 − 移除模型，点击 + 重新添加。"})),
+            error->empty() ? View{} : ErrorText(error.Get()),
+            Column { std::move(rows) }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)),
+        }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch))),
+        Card(Column {
+            SectionTitle(tr({"Usage by account", "账号用量"})),
+            Row {
+                Caption(tr({"Account", "账号"})).With(Grow()),
+                Caption(tr({"Requests", "请求数"})).With(Grow()),
+                Caption(tr({"OK / Fail / Abort", "成功 / 失败 / 中止"})).With(Grow()),
+                Caption(tr({"Tokens in / out", "输入 / 输出 Token"})).With(Grow()),
+                Caption(tr({"Total ms", "累计耗时 ms"})).With(Grow()),
+                Caption(tr({"Cost (USD)", "成本（美元）"})).With(Grow()),
+            }.With(Spacing(8.0F)),
+            Column { std::move(usage) }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)),
+            Divider(),
+            usageRow(tr({"Total", "插件合计"}), plugin.total),
+        }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch))),
+    }.With(Spacing(14.0F), CrossAlign(CrossAxisAlignment::Stretch));
+}
+
+[[huxerui::composable]]
+View PluginPageEditor(Plugin plugin, State<std::string> key, State<LoginFlow> flow, std::function<void()> saved) {
+    auto editor = UseState(PluginOptions{.id = plugin.id, .options = plugin.options,
+        .fields = plugin.fields, .actions = plugin.actions, .form = !plugin.fields.empty()});
+    return ScrollView {
+        Column {
+            plugin.management ? AccountPanel(plugin, key, flow, saved) : View{},
+            PluginOptionsCard(editor, key, saved, true),
+        }.With(Spacing(14.0F), CrossAlign(CrossAxisAlignment::Stretch)),
+    }.With(ScrollBar(), Grow());
+}
 
 [[huxerui::composable]]
 View LoginCard(State<LoginFlow> flow, State<std::string> key, std::function<void()> on_changed) {
@@ -4793,7 +4926,7 @@ View LoginCard(State<LoginFlow> flow, State<std::string> key, std::function<void
                 state.url = parsed.url;
                 state.status = parsed.status;
                 state.error = parsed.error;
-                state.open = parsed.error.empty();
+                state.open = true;
             });
         });
         std::function<void()> cancel = [job] { job.Cancel(); };
@@ -4832,7 +4965,8 @@ View LoginCard(State<LoginFlow> flow, State<std::string> key, std::function<void
     }
 
     return DialogCard(Column {
-        SectionTitle(std::format("{} · {}", tr({"Plugin login", "插件登录"}), flow->provider),
+        SectionTitle(std::format("{} · {}", tr({"Plugin login", "插件登录"}),
+                                 flow->managed && !flow->account.empty() ? flow->account : flow->provider),
                      flow->poll ? tr({"Open the address below and approve access. Gale checks every three seconds.",
                                       "打开下面的地址并授权，Gale 每三秒检查一次登录状态。"})
                                 : tr({"Open the address below, approve access, then paste the callback URL "
@@ -4872,6 +5006,7 @@ View LoginCard(State<LoginFlow> flow, State<std::string> key, std::function<void
         flow->poll ? View{} : TextField(callback).Label(tr({"Callback URL", "回调地址"})).OnChanged(
             [callback](const TextEditingValue &value) { callback = value; }).Key("login-callback"),
         Row {
+            flow->managed && !flow->id.empty() && flow->error.empty() ? View{} :
             OutlinedBtn(Button(tr({"Close", "关闭"})).OnClick([=] {
                 flow.Update([](LoginFlow &state) { state.open = false; });
             })),
@@ -4903,7 +5038,7 @@ View LoginCard(State<LoginFlow> flow, State<std::string> key, std::function<void
             Spacer().With(Grow()),
             DangerBtn(
                 Button(tr({"Cancel login", "取消登录"}))
-                    .With(Enabled(!busy && !flow->id.empty()))
+                    .With(Enabled(!busy && !flow->id.empty() && !flow->id.starts_with("starting-")))
                     .OnClick([=] {
                         if (busy) {
                             return;
@@ -5054,7 +5189,7 @@ View PluginRow(const Plugin &plugin, State<std::string> key, State<LoginFlow> fl
     if (!plugin.title.empty()) {
         badges.Add(BadgePill(plugin.title));
     }
-    if (!plugin.login_status.empty()) {
+    if (!plugin.management && !plugin.login_status.empty()) {
         const ToneRole login_tone =
             plugin.login_status == "connected" ? ToneRole::Ok
             : plugin.login_status == "signed_out" ? ToneRole::Info
@@ -5095,7 +5230,7 @@ View PluginRow(const Plugin &plugin, State<std::string> key, State<LoginFlow> fl
                         post("/plugins", pluginToggleRequest(plugin.id, value));
                     }
                 }),
-            OutlinedBtn(
+            plugin.management ? View{} : OutlinedBtn(
                 Button(plugin.login_status == "connected" ? tr({"Reconnect", "重新登录"})
                                                           : tr({"Log in", "登录"}))
                     .With(Enabled(!busy && can_login))
@@ -6007,6 +6142,18 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
             busy = true;
             auto job = tasks.Launch([=]() -> Task<void> {
                 PageData loaded = co_await loadPage(*http, credential, index);
+                if (loaded.valid && index >= 6 && index - 6 < plugin_page_list->size()) {
+                    const std::string owner = plugin_page_list.Get()[index - 6].id;
+                    for (auto &plugin : loaded.plugins) {
+                        if (plugin.id != owner || !plugin.management) continue;
+                        Reply accounts = co_await send(*http, credential, HttpMethod::Get,
+                                                       "/plugins/" + owner + "/accounts");
+                        if (!accounts.ok() || !readAccounts(plugin, accounts.body)) {
+                            loaded.valid = false;
+                            loaded.error = tr({"Cannot load plugin accounts", "无法加载插件账号"});
+                        }
+                    }
+                }
                 if (loaded.valid && loaded.config_json.empty() && (index == 0 || index == 4)) {
                     Reply config = co_await send(*http, credential, HttpMethod::Get, "/config");
                     if (config.status == 200) plugin_page_list = parsePage(1, config.status, config.body).plugin_pages;
@@ -6527,10 +6674,8 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                 }.With(ScrollBar(), Grow()),
             }.With(Spacing(14.0F), Grow(), CrossAlign(CrossAxisAlignment::Stretch));
         } else if (index >= 6) {
-            // Everything past the fixed six is a plugin's own page. The body is
-            // the same options form the plugins page draws, opened on the one
-            // plugin that owns this destination: a second, divergent editor for
-            // the same settings is how the two get out of step.
+            // Everything past the fixed six is a plugin's own page. Managed
+            // pages share the options editor with the ordinary plugin forms.
             const auto &list = plugin_page_list.Get();
             const std::size_t slot = index - 6;
             if (slot >= list.size()) {
@@ -6542,7 +6687,7 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                 if (found == data->plugins.end() || !found->enabled || !found->error.empty()) {
                     body = ErrorText(tr({"This plugin is not available", "该插件当前不可用"}));
                 } else {
-                    body = PluginPageEditor(*found, key, saved).Key(found->id + ":" + found->options);
+                    body = PluginPageEditor(*found, key, flow, saved).Key(found->id + ":" + found->options);
                 }
             }
         } else {
@@ -6940,7 +7085,10 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                 // this one's login.
                 return LoginCard(flow, key, refresh).Key(flow->provider + ":" + flow->id);
             },
-            .on_dismiss_request = [=] { flow.Update([](LoginFlow &state) { state.open = false; }); },
+            .on_dismiss_request = [=] {
+                if (!flow->managed || flow->id.empty() || !flow->error.empty())
+                    flow.Update([](LoginFlow &state) { state.open = false; });
+            },
         });
 }
 

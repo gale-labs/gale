@@ -425,9 +425,15 @@ int main() {
     {
         auto root = Json::parse(providerDocument());
         root["relay_login_statuses"] = {{"primary", "connected"}};
+        root["config"]["providers"][0]["protocol"] = "plugin:js-workbuddy-provider";
+        root["config"]["providers"][1]["protocol"] = "plugin:js-other";
+        root["plugin_pages"] = Json::array({{{"id", "workbuddy-provider"}, {"management", true}},
+                                             {{"id", "other"}}});
         const auto page = parsePage(1, 200, root.dump());
         LR_CHECK_MSG(page.valid && page.providers.size() == 2, "expected two relays in page data");
         if (page.providers.size() == 2) {
+            LR_CHECK_MSG(page.providers[0].managed_login && !page.providers[1].managed_login,
+                         "only the managed relay delegates login to its plugin page");
             LR_CHECK_EQ(page.providers[0].relay_login_status, std::string{"connected"});
             LR_CHECK_EQ(page.providers[1].relay_login_status, std::string{});
             LR_CHECK_EQ(std::string{tr(relayLoginLabel(page.providers[0].relay_login_status), true)}, std::string{"已登录"});
@@ -792,6 +798,27 @@ int main() {
         // arrive with the route list, so the relay that was just mapped is
         // still known to the page.
         LR_CHECK_MSG(page.providers.size() == 2, "the applied document still lists its relays");
+    }
+
+    LR_GROUP("management pages only accept their own accounts");
+    {
+        auto page = parsePage(4, 200, R"({"plugins":[{"id":"wb","ui":{"page":true,"management":true},
+            "providers":[{"id":"first","models":["model"]}]},{"id":"ordinary","ui":{"page":true}}]})");
+        LR_CHECK_MSG(page.plugins.size() == 2, "plugin metadata missing");
+        if (page.plugins.size() == 2) {
+            auto &wb = page.plugins.front();
+            LR_CHECK_MSG(wb.management && !page.plugins.back().management, "management must be opt-in");
+            LR_CHECK_EQ(loginStartRequest(wb.id), std::string{R"({"provider":"wb"})"});
+            LR_CHECK_MSG(!readAccounts(wb, R"({"plugin":"ordinary","accounts":[],"total":{}})"), "wrong owner");
+            LR_CHECK_MSG(readAccounts(wb, R"({"plugin":"wb","accounts":[{"id":"a","enabled":false,
+                "login_status":"connected","usage":{"requests":8}}],"total":{"requests":8}})"), "invalid panel");
+            LR_CHECK_EQ(wb.total.requests, 8u);
+            LR_CHECK_EQ(wb.accounts.size(), 1u);
+            if (!wb.accounts.empty()) LR_CHECK_EQ(wb.accounts.front().relay.relay_login_status, "connected");
+            LR_CHECK_EQ(accountRequest("add_model", "a", "global:m"),
+                        std::string{R"({"action":"add_model","id":"a","model":"global:m"})"});
+            LR_CHECK_EQ(accountRequest("refresh", "a"), std::string{R"({"action":"refresh","id":"a"})"});
+        }
     }
 
     // ── 15. plugin login ───────────────────────────────────────────────────
