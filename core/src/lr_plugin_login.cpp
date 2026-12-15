@@ -4,6 +4,14 @@ module;
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <openssl/sha.h>
+#ifdef __linux__
+#include <fcntl.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 module gale.core;
 import std;
@@ -54,6 +62,160 @@ bool visible(std::string_view value, std::size_t limit) {
     return !value.empty() && value.size() <= limit &&
            std::ranges::all_of(value, [](unsigned char c) { return c > 0x20 && c < 0x7f; });
 }
+
+// Keep secret-tool outside the bundled GTK/GLib runtime. Only opaque hashes
+// travel in argv. The payload crosses a private full-duplex socket, never a
+// shell, environment variable, log or temporary file.
+#ifdef __linux__
+std::optional<std::string> secretTool(std::string action, std::string key, std::string_view input = {}) {
+    const char *address = std::getenv("DBUS_SESSION_BUS_ADDRESS");
+    if (!address || !*address || key.empty()) return {};
+    constexpr std::size_t limit = 128 * 1024;
+    if (input.size() > limit) return {};
+    std::vector<std::string> args{"/usr/bin/secret-tool", action};
+    if (action == "store") args.emplace_back("--label=Gale WorkBuddy");
+    args.insert(args.end(), {"application", "gale", "workbuddy-login", std::move(key)});
+    std::vector<char *> argv;
+    for (auto &arg : args) argv.push_back(arg.data());
+    argv.push_back(nullptr);
+
+    // Pass only the session bus address. The gateway environment may contain
+    // unrelated API keys or library paths from the packaged desktop runtime.
+    std::string bus = std::string{"DBUS_SESSION_BUS_ADDRESS="} + address;
+    char *environment[]{bus.data(), nullptr};
+    struct Channel {
+        int fd[2]{-1, -1};
+        ~Channel() { for (int f : fd) if (f >= 0) ::close(f); }
+    } channel;
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, channel.fd) != 0) return {};
+    const int parent = channel.fd[0], child = channel.fd[1];
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions)) return {};
+    pid_t pid = -1;
+    const bool failed = posix_spawn_file_actions_adddup2(&actions, child, STDIN_FILENO) ||
+        posix_spawn_file_actions_adddup2(&actions, child, STDOUT_FILENO) ||
+        posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) ||
+        posix_spawn_file_actions_addclosefrom_np(&actions, 3) ||
+        posix_spawn(&pid, argv.front(), &actions, nullptr, argv.data(), environment);
+    posix_spawn_file_actions_destroy(&actions);
+    if (failed) return {};
+    ::close(std::exchange(channel.fd[1], -1));
+    struct Child {
+        pid_t pid;
+        ~Child() {
+            if (pid <= 0) return;
+            ::kill(pid, SIGKILL);
+            while (::waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+        }
+    } process{pid};
+    std::string output;
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    bool sent = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (!sent && input.empty()) {
+            ::shutdown(parent, SHUT_WR);
+            sent = true;
+        }
+        pollfd fd{parent, static_cast<short>(sent ? POLLIN : POLLOUT), 0};
+        const int ready = ::poll(&fd, 1, 100);
+        if (ready == 0 || (ready < 0 && errno == EINTR)) continue;
+        if (ready < 0) return {};
+        if (!sent) {
+            const auto n = ::send(parent, input.data(), input.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            if (n <= 0) return {};
+            input.remove_prefix(static_cast<std::size_t>(n));
+            continue;
+        }
+        char buffer[4096];
+        const auto n = ::recv(parent, buffer, sizeof(buffer), MSG_DONTWAIT);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (n < 0) return {};
+        if (n == 0) {
+            int status = 0;
+            const auto result = ::waitpid(pid, &status, WNOHANG);
+            if (result == 0) {
+                std::this_thread::sleep_for(5ms);
+                continue;
+            }
+            if (result < 0 && errno == EINTR) continue;
+            process.pid = -1;
+            if (result == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0) return output;
+            return {};
+        }
+        output.append(buffer, static_cast<std::size_t>(n));
+        if (output.size() > limit) return {};
+    }
+    return {};
+}
+
+std::string fingerprint(const json &data) {
+    const auto bytes = data.dump();
+    std::array<unsigned char, SHA256_DIGEST_LENGTH> digest{};
+    if (!SHA256(reinterpret_cast<const unsigned char *>(bytes.data()), bytes.size(), digest.data())) return {};
+    return base64Url(digest);
+}
+
+std::string loginSpec(const PluginOAuth &o) {
+    return fingerprint(json::array({o.authorize_url, o.token_url, o.client_id, o.redirect_uri, o.scope,
+        o.base_url, o.chat_path, o.refresh_mode, o.refresh_header, o.refresh_extra, o.mode,
+        o.state_url, o.account_url, o.auth_extra, o.auth_session_id}));
+}
+
+// Only a random, non-secret generation is kept beside the config. Unlinking it
+// retires the previous login even when the keyring is locked during deletion.
+struct LoginSlot {
+    std::filesystem::path marker;
+    std::string scope;
+
+    LoginSlot(const std::string &path, std::string_view account) {
+        scope = fingerprint(json::array({"workbuddy-provider", path, account}));
+        marker = pathFromUtf8(path).parent_path() / ".gale-keyring" / scope;
+    }
+
+    std::string key() const {
+        if (scope.empty()) return {};
+        std::ifstream file(marker, std::ios::binary);
+        std::array<char, 43> generation{};
+        if (!file.read(generation.data(), generation.size()) || file.peek() != EOF) return {};
+        const std::string nonce(generation.data(), generation.size());
+        if (!visible(nonce, generation.size())) return {};
+        return fingerprint(json::array({scope, nonce}));
+    }
+
+    bool remove() const {
+        const auto old = key();
+        if (old.empty()) return true;
+        std::error_code ec;
+        std::filesystem::remove(marker, ec);
+        return secretTool("clear", old).has_value() && !ec;
+    }
+
+    bool write(std::string_view payload) const {
+        const auto old = key();
+        if (!old.empty()) {
+            if (secretTool("store", old, payload)) return true;
+            std::error_code ec;
+            std::filesystem::remove(marker, ec);
+            return false;
+        }
+        const auto nonce = randomToken();
+        if (nonce.empty() || scope.empty()) return false;
+        std::error_code ec;
+        std::filesystem::create_directories(marker.parent_path(), ec);
+        if (ec) return false;
+        const auto fresh = fingerprint(json::array({scope, nonce}));
+        if (!secretTool("store", fresh, payload)) return false;
+        // Exclusive creation also refuses to follow an existing symlink.
+        std::ofstream out(marker, std::ios::binary | std::ios::noreplace);
+        out << nonce;
+        out.close();
+        if (out) return true;
+        secretTool("clear", fresh);
+        return false;
+    }
+};
+#endif
 
 std::string accountClaim(std::string_view access) {
     // This JWT is obtained from the pinned HTTPS token endpoint. Its claim is
@@ -302,6 +464,18 @@ std::expected<json, std::string> PluginLogins::beginPoll(std::string_view plugin
     return json{{"status", "pending"}, {"id", std::move(id)}, {"url", page}, {"mode", "poll"}};
 }
 
+// WorkBuddy may supply an absolute Unix timestamp in milliseconds.
+static std::int64_t pollLifetime(const json &value) {
+    const auto integer = [&](const char *key) -> std::int64_t {
+        const auto it = value.find(key);
+        return it != value.end() && it->is_number_integer() ? it->get<std::int64_t>() : 0;
+    };
+    const auto expires = integer("expiresAt");
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    return expires > 0 ? (expires - now) / 1000 : integer("expiresIn");
+}
+
 // One poll of a pending poll-login. Returns a credential once the provider
 // answers with a token, and nullopt while the browser is still open.
 std::expected<std::optional<PluginLogins::Credential>, std::string>
@@ -318,22 +492,14 @@ PluginLogins::pollCredential(const PluginOAuth &oauth, std::string_view state) {
     if (!visible(access, 16384) || access.front() == '$' || (!refresh.empty() && !visible(refresh, 16384))) {
         return std::unexpected("Invalid plugin OAuth token response");
     }
-    // WorkBuddy may supply an absolute Unix timestamp in milliseconds.
-    const auto integer = [&](const char *key) -> std::int64_t {
-        const auto it = node->find(key);
-        return it != node->end() && it->is_number_integer() ? it->get<std::int64_t>() : 0;
-    };
-    const auto expires = integer("expiresAt");
-    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-    const auto ttl = expires > 0 ? (expires - now) / 1000 : integer("expiresIn");
+    const auto ttl = pollLifetime(*node);
     if (ttl <= 0 || ttl > 400 * 86400) return std::unexpected("Invalid plugin OAuth token response");
-    // The account endpoint answers with the uid request headers need. It is
-    // declared by the manifest and called with the fresh token as a bearer.
+    // The account endpoint answers with the uid request headers need.
     std::string account;
     if (!oauth.account_url.empty()) {
         auto named = requestLoginAccount(oauth.account_url, access, state);
         if (named) account = field(*named, "uid");
+        if (!account.empty() && !visible(account, 1024)) return std::unexpected("Invalid plugin OAuth token response");
     }
     return std::optional<Credential>{Credential{access, refresh, std::move(account),
         std::chrono::steady_clock::now() + std::chrono::seconds(ttl)}};
@@ -351,6 +517,21 @@ std::expected<PluginLogins::Credential, std::string> PluginLogins::exchange(cons
     if (!reply) return std::unexpected(reply.error());
     const auto invalid = codex ? kInvalidToken : "Invalid plugin OAuth token response";
     if (!reply->is_object()) return std::unexpected(invalid);
+    if (oauth.mode == "poll" && !fallback_refresh.empty()) {
+        auto unwrapped = unwrapLoginPoll(std::move(*reply), false);
+        if (!unwrapped) return std::unexpected(invalid);
+        *reply = std::move(*unwrapped);
+        if (reply->contains("accessToken")) {
+            const auto ttl = pollLifetime(*reply);
+            auto access = field(*reply, "accessToken");
+            auto refresh = field(*reply, "refreshToken");
+            if (!reply->contains("refreshToken")) refresh = fallback_refresh;
+            if (!visible(access, 16384) || access.front() == '$' || !visible(refresh, 16384) ||
+                ttl <= 0 || ttl > 400 * 86400) return std::unexpected(invalid);
+            return Credential{std::move(access), std::move(refresh), {},
+                              std::chrono::steady_clock::now() + std::chrono::seconds(ttl)};
+        }
+    }
     auto access = field(*reply, "access_token"), refresh = field(*reply, "refresh_token");
     if (refresh.empty() && !reply->contains("refresh_token")) refresh = fallback_refresh;
     auto account = codex ? accountClaim(access) : std::string{};
@@ -365,7 +546,7 @@ std::expected<PluginLogins::Credential, std::string> PluginLogins::exchange(cons
         std::chrono::steady_clock::now() + std::chrono::seconds(ttl)};
 }
 
-std::expected<json, std::string> PluginLogins::complete(std::string_view id, std::string_view callback) {
+std::expected<json, std::string> PluginLogins::complete(std::string_view id, std::string_view callback, const Provision &provision) {
     std::unique_lock lock{mutex_, std::try_to_lock};
     if (!lock) return std::unexpected("Plugin login is busy");
     if (!session_ || !secureEquals(id, session_->id)) return std::unexpected(kMissingSession);
@@ -377,14 +558,44 @@ std::expected<json, std::string> PluginLogins::complete(std::string_view id, std
         // The browser finishes on its own; the caller passes an empty string
         // because there is no redirect to paste. One poll per call keeps the
         // admin request short, and the client decides how long to keep asking.
-        const auto session = *session_;
+        auto session = *session_;
         auto credential = pollCredential(session.oauth, session.state);
         if (!credential) return std::unexpected(credential.error());
         if (!*credential) return json{{"status", "pending"}};
         session_.reset();
-        credentials_.insert_or_assign(session.account.empty() ? session.plugin : session.account,
+        json result{{"status", "connected"}};
+        if (session.plugin == kWorkBuddy && provision) {
+            const auto &token = **credential;
+            // A second login for a known UID refreshes that relay. Never expose
+            // the UID or token in a relay ID or in the management response.
+            if (!token.account.empty()) {
+                for (const auto &[key, stored] : credentials_) {
+                    if (key.starts_with("workbuddy-provider/") && stored.first == session.oauth &&
+                        stored.second.account == token.account) {
+                        const auto existing = key.substr(kWorkBuddy.size() + 1);
+                        if (!session.account.empty() && existing != session.account)
+                            return std::unexpected("WorkBuddy account is already connected");
+                        session.account = existing;
+                        break;
+                    }
+                }
+            }
+            ProviderConfig transport;
+            transport.id = session.account;
+            transport.base_url = session.oauth.base_url;
+            transport.api_key = token.access;
+            if (!token.account.empty()) transport.headers["X-User-Id"] = token.account;
+            auto relay = provision(session.oauth, transport);
+            if (!relay) return std::unexpected(relay.error());
+            session.account = *relay;
+            result["account"] = session.account;
+        }
+        if (session.plugin == kWorkBuddy && !session.account.empty()) {
+            result["persisted"] = persist(session.account, session.oauth, **credential);
+        }
+        credentials_.insert_or_assign(session.account.empty() ? session.plugin : session.plugin + "/" + session.account,
                                       std::pair{session.oauth, std::move(**credential)});
-        return json{{"status", "connected"}};
+        return result;
     }
     const auto &redirect = session_->oauth.redirect_uri;
     constexpr auto invalid = kInvalidPluginCallback;
@@ -406,7 +617,7 @@ std::expected<json, std::string> PluginLogins::complete(std::string_view id, std
         {"code", query.find("code")->second}, {"code_verifier", session.verifier}, {"redirect_uri", session.oauth.redirect_uri}}));
     if (!token) return std::unexpected(token.error());
     if (codex) credential_ = std::move(*token);
-    else credentials_.insert_or_assign(session.account.empty() ? session.plugin : session.account,
+    else credentials_.insert_or_assign(session.account.empty() ? session.plugin : session.plugin + "/" + session.account,
                                        std::pair{session.oauth, std::move(*token)});
     return json{{"status", "connected"}};
 }
@@ -453,28 +664,24 @@ std::expected<ProviderConfig, std::string> PluginLogins::transport(const Provide
     // hold one token per relay. Fall back to the plugin id for the manifests
     // that never named one.
     constexpr auto missing = "Sign in to the provider plugin first";
-    auto it = credentials_.find(provider.id);
+    auto it = credentials_.find(std::string{id} + "/" + provider.id);
     if (it == credentials_.end()) it = credentials_.find(id);
     if (it == credentials_.end() || it->second.first != oauth) return std::unexpected(missing);
     auto &credential = it->second.second;
     const auto now = std::chrono::steady_clock::now();
-    if (oauth.refresh_mode == "none") {
-        // The provider offers no renewal; use the token until it expires.
-        if (credential.expires <= std::chrono::steady_clock::now()) return std::unexpected(missing);
-        auto out = provider;
-        out.protocol = "openai";
-        out.api_key = credential.access;
-        return out;
-    }
-    if (credential.expires <= now + 30s && !credential.refresh.empty()) {
+    // A provider with no renewal still needs its account header.
+    if (oauth.refresh_mode != "none" && credential.expires <= now + 30s && !credential.refresh.empty()) {
         auto fields = oauth.refresh_extra;
         if (oauth.refresh_mode != "header") {
             fields.insert(fields.begin(), {{"grant_type", "refresh_token"}, {"client_id", oauth.client_id},
                                           {"refresh_token", credential.refresh}});
         }
         auto token = exchange(oauth, false, form(httplib::Params{fields.begin(), fields.end()}), credential.refresh);
-        if (token) credential = std::move(*token);
-        else if (credential.expires <= std::chrono::steady_clock::now()) return std::unexpected(token.error());
+        if (token) {
+            token->account = credential.account;
+            credential = std::move(*token);
+            if (id == "workbuddy-provider" && it->first != id) persist(provider.id, oauth, credential);
+        } else if (credential.expires <= std::chrono::steady_clock::now()) return std::unexpected(token.error());
     }
     if (credential.expires <= std::chrono::steady_clock::now()) return std::unexpected(missing);
     auto out = provider;
@@ -488,15 +695,90 @@ std::expected<ProviderConfig, std::string> PluginLogins::transport(const Provide
 
 void PluginLogins::retain(const std::map<std::string, PluginOAuth, std::less<>> &active) {
     std::scoped_lock lock{mutex_};
-    // A credential is keyed by relay id or, for a single-account manifest, by
-    // plugin id. Either way it survives as long as some enabled plugin still
-    // declares exactly the same sign-in spec; a changed manifest or a removed
-    // plugin drops it.
-    const auto retained = [&](const PluginOAuth &spec) {
-        return std::ranges::any_of(active, [&](const auto &entry) { return entry.second == spec; });
+    // Keys are plugin IDs or plugin/relay pairs. A matching OAuth spec
+    // on another plugin cannot keep a removed plugin's sessions alive.
+    const auto retained = [&](std::string_view key, const PluginOAuth &spec) {
+        const auto owner = active.find(key.substr(0, key.find('/')));
+        return owner != active.end() && owner->second == spec;
     };
-    std::erase_if(credentials_, [&](const auto &entry) { return !retained(entry.second.first); });
-    if (session_ && !session_->plugin.empty() && !retained(session_->oauth)) session_.reset();
+    std::erase_if(credentials_, [&](const auto &entry) { return !retained(entry.first, entry.second.first); });
+    if (session_ && !session_->plugin.empty() && !retained(session_->plugin, session_->oauth)) session_.reset();
+}
+
+void PluginLogins::setStoragePath(const std::string &path) {
+    std::scoped_lock lock{mutex_};
+    std::error_code ec;
+    const auto canonical = std::filesystem::weakly_canonical(pathFromUtf8(path), ec);
+    const auto next = path.empty() || ec ? std::string{} : pathToUtf8(canonical);
+    if (next != storage_path_) {
+        session_.reset();
+        credentials_.clear();
+        storage_path_ = next;
+    }
+}
+
+bool PluginLogins::persist(std::string_view account, const PluginOAuth &oauth, const Credential &token) {
+#ifdef __linux__
+    if (storage_path_.empty() || account.empty()) return false;
+    const auto remaining = token.expires - std::chrono::steady_clock::now();
+    const auto expiry = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch() + remaining).count();
+    const auto spec = loginSpec(oauth);
+    if (spec.empty()) return false;
+    const json record{{"spec", spec}, {"access", token.access}, {"refresh", token.refresh},
+                      {"uid", token.account}, {"expires", expiry}};
+    return LoginSlot(storage_path_, account).write(record.dump());
+#else
+    return false;
+#endif
+}
+
+void PluginLogins::restoreWorkBuddy(const AppConfig &config, const PluginOAuth &oauth) {
+#ifdef __linux__
+    std::scoped_lock lock{mutex_};
+    if (storage_path_.empty()) return;
+    const auto spec = loginSpec(oauth);
+    if (spec.empty()) return;
+    for (const auto &relay : config.providers) {
+        if (relay.protocol != "plugin:js-workbuddy-provider" || relay.id.empty() ||
+            !validPluginTransport(relay, oauth)) continue;
+        const auto name = "workbuddy-provider/" + relay.id;
+        if (credentials_.contains(name)) continue;
+        const auto slot = LoginSlot(storage_path_, relay.id);
+        const auto key = slot.key();
+        if (key.empty()) continue;
+        const auto payload = secretTool("lookup", key);
+        if (!payload) continue;
+        const auto record = json::parse(*payload, nullptr, false);
+        if (!record.is_object() || field(record, "spec") != spec ||
+            !record.contains("expires") || !record["expires"].is_number_integer()) continue;
+        const auto expiry = record["expires"].get<std::int64_t>();
+        const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        if (expiry <= 0 || expiry > now + 400 * 86400) continue;
+        Credential token{field(record, "access"), field(record, "refresh"), field(record, "uid"),
+                         std::chrono::steady_clock::now() + std::chrono::seconds(std::max<std::int64_t>(0, expiry - now))};
+        if (!visible(token.access, 16384) || token.access.front() == '$' ||
+            (!token.refresh.empty() && !visible(token.refresh, 16384)) ||
+            (!token.account.empty() && !visible(token.account, 1024))) continue;
+        if (expiry <= now && (token.refresh.empty() || oauth.refresh_mode == "none")) {
+            slot.remove();
+            continue;
+        }
+        credentials_.emplace(name, std::pair{oauth, std::move(token)});
+    }
+#endif
+}
+
+bool PluginLogins::forgetRelay(std::string_view plugin, std::string_view account) {
+    std::scoped_lock lock{mutex_};
+    credentials_.erase(std::string{plugin} + "/" + std::string{account});
+    if (session_ && session_->plugin == plugin && session_->account == account) session_.reset();
+#ifdef __linux__
+    if (plugin == "workbuddy-provider" && !account.empty() && !storage_path_.empty())
+        return LoginSlot(storage_path_, account).remove();
+#endif
+    return true;
 }
 
 void PluginLogins::clear() {
@@ -528,7 +810,7 @@ std::string PluginLogins::relayStatus(const ProviderConfig &provider, std::strin
     if (session_ && session_->plugin == plugin && session_->oauth == oauth &&
         (session_->account.empty() || session_->account == provider.id) && session_->deadline > now) return "pending";
     // Match transport's credential precedence without refreshing or using it.
-    auto it = credentials_.find(provider.id);
+    auto it = credentials_.find(std::string{plugin} + "/" + provider.id);
     if (it == credentials_.end()) it = credentials_.find(plugin);
     if (it == credentials_.end() || it->second.first != oauth) return "signed_out";
     const auto &credential = it->second.second;

@@ -2,6 +2,9 @@
 
 namespace gale::detail {
 
+inline constexpr std::string_view kWorkBuddy = "workbuddy-provider";
+inline constexpr std::string_view kWorkBuddyProtocol = "plugin:js-workbuddy-provider";
+ProviderProbe workBuddyModels(const ProviderConfig &transport, std::string_view path);
 inline constexpr std::string_view kCodexPlugin = "codex-subscription";
 inline constexpr std::string_view kCompactorPlugin = "context-compactor";
 inline constexpr std::string_view kCodexBase = "https://chatgpt.com/backend-api/codex";
@@ -76,12 +79,18 @@ public:
     // under the plugin id, which is one account per plugin.
     std::expected<nlohmann::json, std::string> start(std::string_view id, const PluginOAuth &oauth,
                                                     std::string_view account = {});
-    std::expected<nlohmann::json, std::string> complete(std::string_view id, std::string_view callback);
+    using Provision = std::function<std::expected<std::string, std::string>(
+        const PluginOAuth &, const ProviderConfig &)>;
+    std::expected<nlohmann::json, std::string> complete(std::string_view id, std::string_view callback,
+                                                       const Provision &provision = {});
     std::expected<nlohmann::json, std::string> cancel(std::string_view id);
     std::expected<ProviderConfig, std::string> transport(const ProviderConfig &provider);
     std::expected<ProviderConfig, std::string> transport(const ProviderConfig &provider, std::string_view id, const PluginOAuth &oauth);
     void clear();
     void clearCodex();
+    void setStoragePath(const std::string &path);
+    void restoreWorkBuddy(const AppConfig &config, const PluginOAuth &oauth);
+    bool forgetRelay(std::string_view plugin, std::string_view account);
     std::string status(std::string_view plugin);
     std::string relayStatus(const ProviderConfig &provider, std::string_view plugin, const PluginOAuth &oauth);
     void retain(const std::map<std::string, PluginOAuth, std::less<>> &active);
@@ -113,6 +122,8 @@ private:
                                                                         std::string_view state);
     std::expected<Credential, std::string> exchange(const PluginOAuth &oauth, bool codex, std::string form,
                                                     std::string_view fallback_refresh = {});
+    bool persist(std::string_view account, const PluginOAuth &oauth, const Credential &token);
+    std::string storage_path_;
     Exchange exchange_;
     OAuthExchange oauth_exchange_;
     OAuthExchange poll_;

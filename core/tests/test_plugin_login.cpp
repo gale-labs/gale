@@ -269,7 +269,95 @@ int main() {
             LR_CHECK_MSG(a && b && a->api_key != b->api_key, "the two relays share one credential");
             if (a && b) LR_CHECK_MSG(a->api_key == "token-1" && b->api_key == "token-2",
                                      a->api_key + " / " + b->api_key);
+            LR_CHECK_EQ(multi.relayStatus(relay_a, "other", **poll_spec), "signed_out");
+            multi.forgetRelay("fixture", "relay-a");
+            LR_CHECK_EQ(multi.relayStatus(relay_a, "fixture", **poll_spec), "signed_out");
+            LR_CHECK_EQ(multi.relayStatus(relay_b, "fixture", **poll_spec), "connected");
         }
+
+#ifdef __linux__
+        // Run under scripts/test_workbuddy_keyring.sh, never the user's bus.
+        if (const char *root = std::getenv("GALE_TEST_KEYRING"); root && poll_spec && *poll_spec) {
+            LR_GROUP("WorkBuddy survives a restart only for the same configuration, account and OAuth spec");
+            const auto path = std::string{root} + "/config.json";
+            constexpr auto owner = "workbuddy-provider";
+            const auto &spec = **poll_spec;
+            AppConfig cfg;
+            for (const auto *id : {"a", "b"}) {
+                auto &p = cfg.providers.emplace_back();
+                p.id = id;
+                p.protocol = "plugin:js-workbuddy-provider";
+                p.base_url = spec.base_url;
+            }
+            const auto &a = cfg.providers.front();
+            const auto &b = cfg.providers.back();
+            const auto start = [&](PluginLogins &logins, std::string id) {
+                auto session = logins.start(owner, spec, id);
+                if (!session) return false;
+                auto result = logins.complete(session->value("id", ""), "");
+                LR_CHECK_MSG(result && result->value("status", "") == "connected" &&
+                             !result->dump().contains("token-"), "unsafe or failed completion");
+                return result && result->value("persisted", false);
+            };
+            multi_tokens = 0;
+            {
+                PluginLogins first(mockExchange, mockOAuth, noHeaderRefresh, multiPoll);
+                first.setStoragePath(path);
+                LR_CHECK_MSG(start(first, "a") && start(first, "b"), "keyring write failed");
+                first.clear();
+            }
+            PluginLogins next(mockExchange, mockOAuth, noHeaderRefresh, multiPoll);
+            next.setStoragePath(path + ".other");
+            next.restoreWorkBuddy(cfg, spec);
+            LR_CHECK_EQ(next.relayStatus(a, owner, spec), "signed_out");
+            next.setStoragePath(path);
+            auto different = spec;
+            different.token_url += "/changed";
+            next.restoreWorkBuddy(cfg, different);
+            LR_CHECK_EQ(next.relayStatus(a, owner, different), "signed_out");
+            next.restoreWorkBuddy(cfg, spec);
+            const auto one = next.transport(a, owner, spec);
+            const auto two = next.transport(b, owner, spec);
+            LR_CHECK_MSG(one && two && one->api_key == "token-1" && two->api_key == "token-2",
+                         "keyring restored the wrong account");
+            LR_CHECK_MSG(next.forgetRelay(owner, "a"), "cannot clear login");
+            {
+                lr_test::EnvGuard bus("DBUS_SESSION_BUS_ADDRESS");
+                bus.clear();
+                LR_CHECK_MSG(!next.forgetRelay(owner, "b"), "offline deletion should report the unavailable keyring");
+                LR_CHECK_MSG(!start(next, "a"), "offline login must not claim persistence");
+                LR_CHECK_EQ(next.relayStatus(a, owner, spec), "connected");
+            }
+            next.clear();
+            next.restoreWorkBuddy(cfg, spec);
+            LR_CHECK_EQ(next.relayStatus(a, owner, spec), "signed_out");
+            LR_CHECK_EQ(next.relayStatus(b, owner, spec), "signed_out");
+
+            LR_GROUP("a refresh rotates the keyring entry");
+            PluginLogins short_lived(mockExchange, mockOAuth, noHeaderRefresh,
+                [](std::string_view, std::string_view state) -> std::expected<json, std::string> {
+                    if (state.empty()) return json{{"state", "test-state"}, {"authUrl", "https://auth.example.test/signin"}};
+                    return json{{"accessToken", "short"}, {"refreshToken", "refresh"}, {"expiresIn", 10}};
+                });
+            short_lived.setStoragePath(path);
+            LR_CHECK_MSG(start(short_lived, "a"), "short login failed");
+            PluginLogins renewed(mockExchange, mockOAuth,
+                [](std::string_view, std::string_view,
+                   const std::vector<std::pair<std::string, std::string>> &headers) -> std::expected<json, std::string> {
+                    if (headers.size() != 1 || headers.front().second != "refresh") return std::unexpected("missing refresh");
+                    return json{{"code", 0}, {"data", {{"accessToken", "renewed"},
+                                                       {"refreshToken", "rotated"}, {"expiresIn", 3600}}}};
+                }, multiPoll);
+            renewed.setStoragePath(path);
+            renewed.restoreWorkBuddy(cfg, spec);
+            auto fresh = renewed.transport(a, owner, spec);
+            LR_CHECK_MSG(fresh && fresh->api_key == "renewed", "refresh failed after restart");
+            next.restoreWorkBuddy(cfg, spec);
+            auto restored = next.transport(a, owner, spec);
+            LR_CHECK_MSG(restored && restored->api_key == "renewed", "refresh not saved");
+            LR_CHECK_MSG(next.forgetRelay(owner, "a"), "cleanup failed");
+        }
+#endif
 
         login_node.erase("state_url");
         LR_CHECK_MSG(!pluginOAuth(polling, "fixture"), "missing state URL accepted");
