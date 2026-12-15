@@ -1167,6 +1167,10 @@ struct ProxyServer::Impl {
     std::unique_ptr<h::Server> server;
     detail::JsPlugins js_plugins;
     detail::PluginLogins plugin_logins;
+    void restoreWorkBuddy(const AppConfig &current) {
+        const auto plugin = js_plugins.provider("plugin:js-workbuddy-provider");
+        if (plugin && plugin->oauth) plugin_logins.restoreWorkBuddy(current, *plugin->oauth);
+    }
     std::filesystem::path jsDirectory() const {
         const auto path = configPath();
         return path.empty() ? std::filesystem::path{} : pathFromUtf8(path).parent_path() / "plugins";
@@ -2033,6 +2037,8 @@ struct ProxyServer::Impl {
             if (!transport) return {.detail = transport.error()};
             oauth_transport = std::move(*transport);
         }
+        if (plugin->id == detail::kWorkBuddy && oauth_transport)
+            return detail::workBuddyModels(*oauth_transport, plugin->models_path);
         if (plugin->has("models")) {
             json state = json::object();
             auto result = plugin->call("models", json{{"provider", provider.id},
@@ -2046,10 +2052,69 @@ struct ProxyServer::Impl {
         return detail::probePluginProvider(oauth_transport ? *oauth_transport : provider, provider.timeout_sec, plugin->models_path);
     }
 
+    // Only accessed under config_write_mutex. A refresh updates the catalog,
+    // while the user's selected subset lives in the normal provider config.
+    std::map<std::string, std::vector<std::string>> workbuddy_catalogs;
+
+    std::expected<void, std::string> saveAccounts(const AppConfig &next) {
+        if (!validateActiveConfig(next).ok()) return std::unexpected("Invalid plugin account");
+        const auto path = configPath();
+        if (!path.empty()) {
+            ConfigStore store;
+            store.config() = next;
+            if (auto written = store.saveAs(pathFromUtf8(path)); !written)
+                return std::unexpected("Could not save plugin account");
+        }
+        applyConfig(next);
+        return {};
+    }
+
+    std::expected<std::string, std::string> connectWorkBuddy(const detail::PluginOAuth &oauth,
+                                                           const ProviderConfig &transport) {
+        const auto plugin = js_plugins.provider(detail::kWorkBuddyProtocol);
+        if (!plugin || !plugin->oauth || *plugin->oauth != oauth || plugin->presets.empty())
+            return std::unexpected("Unknown login provider");
+        auto next = snapshotConfig();
+        const auto &preset = plugin->presets.front();
+        const bool creating = transport.id.empty();
+        auto *relay = next.provider(transport.id);
+        if (creating) {
+            const auto suffix = hexId(6);
+            const auto id = preset.at("id").get<std::string>() + "-" + suffix;
+            if (suffix.empty() || next.provider(id)) return std::unexpected("Invalid plugin account");
+            relay = &next.providers.emplace_back();
+            relay->id = id;
+            relay->name = preset.at("name").get<std::string>() + " · " + suffix.substr(0, 6);
+            relay->base_url = oauth.base_url;
+            relay->supports_stream = preset.value("supports_stream", true);
+            relay->protocol = detail::kWorkBuddyProtocol;
+        } else if (!relay || relay->protocol != detail::kWorkBuddyProtocol ||
+                   !detail::validPluginTransport(*relay, oauth)) {
+            return std::unexpected("Unknown login provider");
+        }
+        auto catalog = detail::workBuddyModels(transport, plugin->models_path);
+        relay->enabled = true;
+        // A transient catalog error must not throw away a successful login.
+        // Discovery never selects models, even on first login or after clearing the selection.
+        if (auto saved = saveAccounts(next); !saved) return std::unexpected(saved.error());
+        workbuddy_catalogs[relay->id] = std::move(catalog.models);
+        return relay->id;
+    }
+
     // Swaps the routing model in one place, because two callers need it: the
     // console's edit and the file watcher below. In-flight requests keep the
     // config they began with; the next request sees this one.
     void applyConfig(const AppConfig &config) {
+        const auto previous = snapshotConfig();
+        for (const auto &old : previous.providers) {
+            if (!old.protocol.starts_with(detail::kJsProtocolPrefix)) continue;
+            const auto *next = config.provider(old.id);
+            if (old.protocol == detail::kWorkBuddyProtocol && (!next || next->protocol != old.protocol))
+                workbuddy_catalogs.erase(old.id);
+            if ((!next || next->protocol != old.protocol) &&
+                !plugin_logins.forgetRelay(old.protocol.substr(detail::kJsProtocolPrefix.size()), old.id))
+                recordSystem("Could not clear WorkBuddy login from the system keyring", "warn");
+        }
         {
             std::scoped_lock lock{config_mutex};
             this->config = config;
@@ -4434,6 +4499,9 @@ std::expected<void, std::string> ProxyServer::start(const AppConfig &config) {
         impl_->config = config;
         impl_->bound_server = config.server;
     }
+    impl_->workbuddy_catalogs.clear();
+    impl_->plugin_logins.setStoragePath(impl_->configPath());
+    impl_->restoreWorkBuddy(config);
     impl_->router.setConfig(config);
     // The gates are configured here as well as in applyConfig(), because start()
     // does not go through applyConfig() and a freshly started server must not
@@ -4809,6 +4877,102 @@ std::expected<void, std::string> ProxyServer::start(const AppConfig &config) {
         }
         return true;
     };
+    // Mutate only a named relay in the latest configuration. A panel never
+    // receives the full document or supplies a protocol, origin or credential.
+    const auto accounts = [this, allowPluginWrite](const h::Request &req, h::Response &res) {
+        std::scoped_lock write{impl_->config_write_mutex};
+        const bool change = req.method == "POST";
+        if (change && !allowPluginWrite(req, res, "login")) return;
+        const std::string id = req.matches[1].str();
+        const std::string protocol = std::string{detail::kJsProtocolPrefix} + id;
+        const auto plugin = impl_->js_plugins.provider(protocol);
+        if (!plugin || !plugin->enabled || !plugin->ui.is_object() || !plugin->ui.value("management", false)) {
+            sendError(res, 404, "Unknown management page", "invalid_request", "unknown_plugin");
+            return;
+        }
+        auto config = impl_->snapshotConfig();
+        if (!change) {
+            json rows = json::array();
+            const auto metrics = [](const ProviderStat &s) {
+                return json{{"requests", s.requests}, {"successes", s.successes}, {"failures", s.failures},
+                            {"aborted", s.aborted}, {"tokens_prompt", s.tokens_prompt},
+                            {"tokens_completion", s.tokens_completion}, {"latency_ms_total", s.latency_ms_total},
+                            {"cost_usd", s.cost_usd}};
+            };
+            ProviderStat total;
+            for (const auto &relay : config.providers) {
+                if (relay.protocol != protocol) continue;
+                ProviderStat usage;
+                {
+                    std::scoped_lock lock{impl_->telemetry_mutex};
+                    const auto it = impl_->stats.find(relay.id);
+                    if (it != impl_->stats.end() &&
+                        (it->second.protocol.empty() || it->second.protocol == protocol)) usage = it->second;
+                }
+                total.requests += usage.requests;
+                total.successes += usage.successes;
+                total.failures += usage.failures;
+                total.aborted += usage.aborted;
+                total.tokens_prompt += usage.tokens_prompt;
+                total.tokens_completion += usage.tokens_completion;
+                total.latency_ms_total += usage.latency_ms_total;
+                total.cost_usd += usage.cost_usd;
+                rows.push_back({{"id", relay.id}, {"name", relay.name}, {"enabled", relay.enabled},
+                                {"models", relay.models}, {"usage", metrics(usage)},
+                                {"available_models", impl_->workbuddy_catalogs[relay.id]},
+                                {"login_status", plugin->oauth ?
+                                    impl_->plugin_logins.relayStatus(relay, id, *plugin->oauth) : "signed_out"}});
+            }
+            res.set_content(dumpJson(json{{"plugin", id}, {"accounts", rows},
+                                      {"total", metrics(total)}}), "application/json");
+            return;
+        }
+        const auto body = json::parse(req.body, nullptr, false);
+        const auto invalid = [&] {
+            sendError(res, 400, "Invalid plugin account", "invalid_request", "invalid_account");
+        };
+        if (!body.is_object() || !body.contains("id") || !body["id"].is_string() ||
+            !body.contains("action") || !body["action"].is_string()) return invalid();
+        const auto account = body["id"].get<std::string>();
+        const auto action = body["action"].get<std::string>();
+        auto *relay = config.provider(account);
+        if (id != detail::kWorkBuddy || !relay || relay->protocol != protocol) return invalid();
+        if (action == "refresh" && body.size() == 2 && plugin->oauth) {
+            auto transport = impl_->plugin_logins.transport(*relay, id, *plugin->oauth);
+            if (!transport) {
+                sendError(res, 409, "Sign in to the provider plugin first", "invalid_request", "login_required");
+                return;
+            }
+            auto catalog = detail::workBuddyModels(*transport, plugin->models_path);
+            if (catalog.models.empty()) {
+                sendError(res, 502, "Could not load WorkBuddy models", "upstream_error", "model_discovery_failed");
+                return;
+            }
+            impl_->workbuddy_catalogs[account] = std::move(catalog.models);
+            res.set_content(R"({"ok":true})", "application/json");
+            return;
+        } else if ((action == "add_model" || action == "remove_model") && body.size() == 3 &&
+                   body.contains("model") && body["model"].is_string()) {
+            const auto model = body["model"].get<std::string>();
+            if (action == "add_model") {
+                const auto found = impl_->workbuddy_catalogs.find(account);
+                if (found == impl_->workbuddy_catalogs.end() || !std::ranges::contains(found->second, model))
+                    return invalid();
+                if (!std::ranges::contains(relay->models, model)) relay->models.push_back(model);
+            } else if (!std::erase(relay->models, model)) return invalid();
+        } else if (action == "unlink" && body.size() == 2) {
+            std::erase_if(config.providers, [&](const auto &p) { return p.protocol == protocol && p.id == account; });
+        } else return invalid();
+        if (auto saved = impl_->saveAccounts(config); !saved) {
+            sendError(res, 422, saved.error(), "invalid_request", "account_write_failed");
+            return;
+        }
+        res.set_content(R"({"ok":true})", "application/json");
+    };
+    const auto accountPath = admin + "/plugins/([A-Za-z0-9_.-]+)/accounts";
+    server.Get(accountPath, accounts);
+    server.Post(accountPath, accounts);
+
     const auto installedPluginReply = [this](h::Response &res, const std::expected<std::string, std::string> &installed) {
         if (!installed) {
             const auto &error = installed.error();
@@ -4878,7 +5042,14 @@ std::expected<void, std::string> ProxyServer::start(const AppConfig &config) {
             return;
         }
         if (id == detail::kCodexPlugin) impl_->plugin_logins.clearCodex();
+        if (id == "workbuddy-provider") {
+            for (const auto &relay : impl_->snapshotConfig().providers) {
+                if (relay.protocol == protocol && !impl_->plugin_logins.forgetRelay(id, relay.id))
+                    impl_->recordSystem("Could not clear WorkBuddy login from the system keyring", "warn");
+            }
+        }
         impl_->plugin_logins.retain(impl_->js_plugins.activeOAuth());
+        impl_->restoreWorkBuddy(impl_->snapshotConfig());
         auto reply = impl_->js_plugins.describe(&impl_->plugin_logins);
         reply["cleanup_pending"] = !*removed;
         res.set_content(dumpJson(reply), "application/json");
@@ -4903,7 +5074,12 @@ std::expected<void, std::string> ProxyServer::start(const AppConfig &config) {
             const auto &value = body[key].get_ref<const std::string &>();
             const auto result = [&]() -> std::expected<json, std::string> {
                 if (action == "cancel") return impl_->plugin_logins.cancel(value);
-                if (action == "complete") return impl_->plugin_logins.complete(value, body["callback"].get_ref<const std::string &>());
+                if (action == "complete") {
+                    return impl_->plugin_logins.complete(value, body["callback"].get_ref<const std::string &>(),
+                        [this](const detail::PluginOAuth &oauth, const ProviderConfig &transport) {
+                            return impl_->connectWorkBuddy(oauth, transport);
+                        });
+                }
                 if (value == "codex") {
                     if (!impl_->js_plugins.supportsCodexLogin()) return std::unexpected("Enable the Codex subscription plugin first");
                     return impl_->plugin_logins.start(value);
@@ -4923,6 +5099,9 @@ std::expected<void, std::string> ProxyServer::start(const AppConfig &config) {
                 }
                 const auto plugin = impl_->js_plugins.provider(std::string{detail::kJsProtocolPrefix} + value);
                 if (!plugin || !plugin->oauth) return std::unexpected("Unknown login provider");
+                if (value == detail::kWorkBuddy && (plugin->oauth->mode != "poll" ||
+                    !plugin->ui.is_object() || !plugin->ui.value("management", false)))
+                    return std::unexpected("Unknown login provider");
                 return impl_->plugin_logins.start(plugin->id, *plugin->oauth, account);
             }();
             if (!result) {
@@ -4934,6 +5113,8 @@ std::expected<void, std::string> ProxyServer::start(const AppConfig &config) {
                 sendError(res, status, error, "invalid_request", "plugin_login_failed");
                 return;
             }
+            if (!result->value("persisted", true))
+                impl_->recordSystem("WorkBuddy login is available only for this session", "warn");
             res.set_content(dumpJson(*result), "application/json");
         });
     }
@@ -4985,6 +5166,7 @@ std::expected<void, std::string> ProxyServer::start(const AppConfig &config) {
         }
         if (id == detail::kCodexPlugin && !impl_->js_plugins.supportsCodexLogin()) impl_->plugin_logins.clearCodex();
         impl_->plugin_logins.retain(impl_->js_plugins.activeOAuth());
+        impl_->restoreWorkBuddy(impl_->snapshotConfig());
         res.set_content(dumpJson(impl_->js_plugins.describe(&impl_->plugin_logins)), "application/json");
     });
     server.Post(admin + "/plugins/reload", [this](const h::Request &, h::Response &res) {
@@ -4992,6 +5174,7 @@ std::expected<void, std::string> ProxyServer::start(const AppConfig &config) {
         impl_->js_plugins.reload(impl_->jsDirectory());
         if (!impl_->js_plugins.supportsCodexLogin()) impl_->plugin_logins.clearCodex();
         impl_->plugin_logins.retain(impl_->js_plugins.activeOAuth());
+        impl_->restoreWorkBuddy(impl_->snapshotConfig());
         res.set_content(dumpJson(impl_->js_plugins.describe(&impl_->plugin_logins)), "application/json");
     });
     server.Post(admin + "/plugins/check-updates", [this, allowPluginWrite](const h::Request &req, h::Response &res) {
@@ -5003,6 +5186,7 @@ std::expected<void, std::string> ProxyServer::start(const AppConfig &config) {
             impl_->snapshotConfig().server.china_mirror, apply_auto);
         if (!impl_->js_plugins.supportsCodexLogin()) impl_->plugin_logins.clearCodex();
         impl_->plugin_logins.retain(impl_->js_plugins.activeOAuth());
+        impl_->restoreWorkBuddy(impl_->snapshotConfig());
         report["plugins"] = impl_->js_plugins.describe(&impl_->plugin_logins)["plugins"];
         res.set_content(dumpJson(report), "application/json");
     });
@@ -5027,6 +5211,7 @@ std::expected<void, std::string> ProxyServer::start(const AppConfig &config) {
         }
         if (!impl_->js_plugins.supportsCodexLogin()) impl_->plugin_logins.clearCodex();
         impl_->plugin_logins.retain(impl_->js_plugins.activeOAuth());
+        impl_->restoreWorkBuddy(impl_->snapshotConfig());
         res.set_content(dumpJson(impl_->js_plugins.describe(&impl_->plugin_logins)), "application/json");
     });
 
@@ -5080,7 +5265,7 @@ std::expected<void, std::string> ProxyServer::start(const AppConfig &config) {
         auto pages = json::array();
         for (const auto &p : impl_->js_plugins.snapshot()) {
             if (!p->error.empty()) continue;
-            if (p->provider) {
+            if (p->provider && p->id != detail::kWorkBuddy) {
                 protocols.push_back("plugin:js-" + p->id);
                 for (const auto &preset : p->presets) presets.push_back(preset);
             }
@@ -5089,10 +5274,10 @@ std::expected<void, std::string> ProxyServer::start(const AppConfig &config) {
                 for (const auto &slot : p->ui["panels"]) panels.push_back({{"id", p->id}, {"slot", slot}, {"title", p->ui["title"]}});
             }
             // A plugin that declared `ui.page` gets a destination of its own.
-            // Only the title and id travel: the page body is the same options
-            // form the plugins page draws, so there is nothing else to send.
+            // Managed pages own the login entry point on behalf of their relays.
             if (p->enabled && p->ui.is_object() && p->ui.value("page", false) && p->ui.contains("title")) {
                 pages.push_back({{"id", p->id}, {"title", p->ui["title"]}});
+                if (p->ui.value("management", false)) pages.back()["management"] = true;
             }
         }
         root["plugin_protocols"] = std::move(protocols);
@@ -5143,6 +5328,19 @@ std::expected<void, std::string> ProxyServer::start(const AppConfig &config) {
             auto &provider = parsed->providers[i];
             const auto &entry = doc.at("providers").at(i);
             inheritStoredProviderSecrets(provider, entry, current.provider(provider.id));
+        }
+
+        // The general editor round-trips managed rows unchanged. Reject stale
+        // documents too: a settings save must not erase a just-connected account.
+        const auto managedRows = [](const AppConfig &source) {
+            AppConfig managed;
+            for (const auto &relay : source.providers)
+                if (relay.protocol == detail::kWorkBuddyProtocol) managed.providers.push_back(relay);
+            return toJsonString(managed);
+        };
+        if (managedRows(current) != managedRows(*parsed)) {
+            sendError(res, 409, "Manage WorkBuddy accounts on the WorkBuddy page", "invalid_request", "managed_relay");
+            return;
         }
 
         const bool clear_server = doc.contains("server") && doc.at("server").value("api_key_clear", false);

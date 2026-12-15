@@ -742,6 +742,75 @@ h::Result codexHttp(const ProviderConfig &transport, std::string_view root, std:
 }
 } // namespace
 
+// Read only model identifiers. The authenticated response may also contain
+// unrelated account data, which must never reach the plugin or management API.
+ProviderProbe detail::workBuddyModels(const ProviderConfig &transport, std::string_view path) {
+    ProviderProbe probe;
+    const auto started = nowUnix();
+    std::string root, prefix, scheme;
+    if (!splitBaseUrl(transport.base_url, root, prefix, scheme) || scheme != "https" ||
+        !fixedPluginPath(path) || transport.api_key.empty()) return probe;
+    auto config = transport;
+    config.timeout_sec = 8;
+    config.connect_timeout_sec = 8;
+    for (const auto endpoint : {path, std::string_view{"/console/enterprises/personal/models"}}) {
+        std::string body;
+        const auto response = codexHttp(config, root, joinPath(prefix, endpoint), "", "application/json",
+            "application/json", [&](std::string_view chunk) {
+                if (chunk.size() > 2 * 1024 * 1024 - body.size()) return false;
+                body += chunk;
+                return true;
+            });
+        probe.latency_ms = (nowUnix() - started) * 1000;
+        probe.reachable = bool(response);
+        probe.status = response ? response->status : 0;
+        if (probe.status == 200) {
+            const auto doc = json::parse(body, nullptr, false);
+            if (doc.is_object() && doc.contains("code") && doc["code"] != 0 && doc["code"] != 200) break;
+            const json *list = &doc;
+            if (doc.is_object() && doc.contains("data")) list = &doc["data"];
+            if (list->is_object()) {
+                for (auto key : {"models", "modelList", "items", "list"}) {
+                    if (list->contains(key) && (*list)[key].is_array()) {
+                        list = &(*list)[key];
+                        break;
+                    }
+                }
+            }
+            if (list->is_array() && list->size() <= 4096) {
+                std::set<std::string> seen;
+                for (const auto &row : *list) {
+                    std::string id;
+                    if (row.is_string()) id = row.get<std::string>();
+                    if (row.is_object()) {
+                        if ((row.contains("enabled") && row["enabled"] == false) ||
+                            (row.contains("available") && row["available"] == false) ||
+                            (row.contains("disabled") && row["disabled"] == true)) continue;
+                        for (auto key : {"modelId", "model_id", "id", "model", "name"}) {
+                            if (row.contains(key) && row[key].is_string() && row[key] != "") {
+                                id = row[key].get<std::string>();
+                                break;
+                            }
+                        }
+                    }
+                    if (id.starts_with("global:")) id.erase(0, 7);
+                    if (id.empty() || id.size() > 256 || id == transport.api_key ||
+                        std::ranges::any_of(id, [](unsigned char c) { return c <= 0x20 || c == 0x7f; })) continue;
+                    if (seen.insert(id).second) probe.models.push_back("global:" + id);
+                }
+            }
+            if (!probe.models.empty()) {
+                probe.detail = std::format("{} models advertised", probe.models.size());
+                return probe;
+            }
+        }
+        if (path != "/v2/enterprises/personal/models" ||
+            (probe.status != 404 && probe.status != 200)) break;
+    }
+    probe.detail = "Could not load WorkBuddy models";
+    return probe;
+}
+
 std::expected<json, std::string> detail::exchangeCodexToken(std::string_view form) {
     auto result = exchangePluginToken("https://auth.openai.com/oauth/token", form);
     if (!result) return std::unexpected("Codex token exchange failed");

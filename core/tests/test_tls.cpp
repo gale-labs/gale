@@ -653,6 +653,19 @@ void testOAuthPlugin() {
     const auto cert = read(tls.cert_path), secret = read(tls.key_path);
     httplib::SSLServer vendor{httplib::SSLServer::PemMemory{cert.data(), cert.size(), secret.data(), secret.size(), nullptr, 0, nullptr}};
     std::atomic<int> tokens{0}, actions{0}, chats{0};
+    vendor.Post("/wb/start", [](const auto &, auto &res) {
+        res.set_content(R"({"state":"test","authUrl":"https://example.test/authorize"})", "application/json");
+    });
+    vendor.Get("/wb/token", [](const auto &, auto &res) {
+        res.set_content(R"({"accessToken":"fixture-bearer","expiresIn":3600})", "application/json");
+    });
+    std::atomic<bool> catalog_down{false};
+    vendor.Get("/v2/enterprises/personal/models", [&](const auto &req, auto &res) {
+        if (catalog_down) { res.status = 503; return; }
+        if (req.get_header_value("Authorization") != "Bearer fixture-bearer") { res.status = 401; return; }
+        res.set_content(R"({"code":0,"data":{"models":[{"modelId":"alpha","id":1},{"id":"global:beta"},
+            "alpha",{"id":"unavailable","available":false}]}})", "application/json");
+    });
     vendor.Post("/oauth/token", [&](const auto &req, auto &res) {
         const auto n = ++tokens;
         const auto grant = n == 1 ? "grant_type=authorization_code" : "grant_type=refresh_token";
@@ -806,6 +819,85 @@ void testOAuthPlugin() {
     LR_CHECK_MSG(stream && stream->status == 200 && text(stream).contains("fixture-stream") && text(stream).contains("[DONE]") && chats == 2, text(stream));
     const auto stored = read(tls.ca_path.parent_path() / "gateway.json");
     LR_CHECK_MSG(!stored.empty() && !stored.contains("second-access") && !stored.contains("fixture-refresh"), "credentials persisted");
+    LR_GROUP("WorkBuddy only provisions on completed sign-in and discovers models with the new token");
+    lr_test::EnvGuard bus("DBUS_SESSION_BUS_ADDRESS");
+    bus.clear();
+    const std::string wb = "workbuddy-provider";
+    const auto panel = plugins + "/" + wb + "/accounts";
+    const json wb_manifest{{"entry", "index.mjs"}, {"models_path", "/v2/enterprises/personal/models"},
+        {"login", {{"type", "oauth2_pkce"}, {"mode", "poll"}, {"state_url", origin + "/wb/start"},
+            {"token_url", origin + "/wb/token"}, {"base_url", origin}, {"chat_path", "/v2/chat/completions"}}},
+        {"providers", json::array({{{"id", "wb"}, {"base_url", origin}, {"name", "WorkBuddy"}}})},
+        {"ui", {{"title", "WorkBuddy"}, {"page", true}, {"management", true}}}};
+    const auto wb_install = post(plugins + "/install", {{"id", wb}, {"files", json::array({
+        {{"path", "gale.json"}, {"source", wb_manifest.dump()}},
+        {{"path", "index.mjs"}, {"source", "export function encode(c){return c} export function decode(c){return c}"}}})}});
+    LR_CHECK_MSG(wb_install && wb_install->status == 201, text(wb_install));
+    const auto wb_on = post(plugins, {{"id", wb}, {"enabled", true}});
+    LR_CHECK_MSG(wb_on && wb_on->status == 200, text(wb_on));
+    const auto begin = [&] {
+        const auto r = post(plugins + "/login/start", {{"provider", wb}});
+        LR_CHECK_MSG(r && r->status == 200, text(r));
+        return json::parse(text(r)).value("id", "");
+    };
+    const auto rows = [&] {
+        const auto r = local.Get(panel, auth);
+        LR_CHECK_MSG(r && r->status == 200 && !text(r).contains("fixture-bearer"), text(r));
+        return json::parse(text(r)).value("accounts", json::array());
+    };
+    const auto first_id = begin();
+    LR_CHECK_MSG(rows().empty(), "pending login created a relay");
+    const auto cancel = post(plugins + "/login/cancel", {{"id", first_id}});
+    LR_CHECK_MSG(cancel && cancel->status == 200 && rows().empty(), "cancel left a relay");
+    const auto session_id = begin();
+    const auto complete = post(plugins + "/login/complete", {{"id", session_id}, {"callback", ""}});
+    LR_CHECK_MSG(complete && complete->status == 200 && !text(complete).contains("fixture-bearer"), text(complete));
+    const auto list = rows();
+    LR_CHECK_MSG(list.size() == 1, list.dump());
+    if (list.size() != 1) return;
+    const auto account = list.front().value("id", "");
+    const auto wb_models = json::array({"global:alpha", "global:beta"});
+    LR_CHECK_MSG(list.front()["models"] == json::array() && list.front()["available_models"] == wb_models &&
+                 list.front()["login_status"] == "connected", list.dump());
+    const auto change = [&](std::string action, std::string model, int status) {
+        const auto r = post(panel, {{"id", account}, {"action", action}, {"model", model}});
+        LR_CHECK_MSG(r && r->status == status, text(r));
+    };
+    change("add_model", "global:alpha", 200);
+    change("remove_model", "global:alpha", 200);
+    const auto relogin = post(plugins + "/login/start", {{"provider", wb}, {"account", account}});
+    LR_CHECK_MSG(relogin && relogin->status == 200, text(relogin));
+    if (!relogin || relogin->status != 200) return;
+    const auto again = post(plugins + "/login/complete", {{"id", json::parse(text(relogin))["id"]}, {"callback", ""}});
+    LR_CHECK_MSG(again && again->status == 200 && rows().front()["models"] == json::array(), text(again));
+    change("add_model", "global:beta", 200);
+    change("add_model", "invented", 400);
+    const auto refresh = post(panel, {{"id", account}, {"action", "refresh"}});
+    LR_CHECK_MSG(refresh && refresh->status == 200 && rows().front()["models"] == json::array({"global:beta"}),
+                 "refresh overwrote the model selection");
+    change("add_model", "global:alpha", 200);
+    auto document = json::parse(text(local.Get("/__gale/config", auth)))["config"];
+    const auto unchanged = local.Put("/__gale/config", auth, document.dump(), "application/json");
+    LR_CHECK_MSG(unchanged && unchanged->status == 200, text(unchanged));
+    document["providers"].back()["enabled"] = false;
+    const auto blocked = local.Put("/__gale/config", auth, document.dump(), "application/json");
+    LR_CHECK_MSG(blocked && blocked->status == 409, text(blocked));
+    LR_CHECK_MSG(!read(tls.ca_path.parent_path() / "gateway.json").contains("fixture-bearer"), "token on disk");
+    const auto unlink = post(panel, {{"id", account}, {"action", "unlink"}});
+    LR_CHECK_MSG(unlink && unlink->status == 200 && rows().empty(), text(unlink));
+    catalog_down = true;
+    const auto retry_login = post(plugins + "/login/complete", {{"id", begin()}, {"callback", ""}});
+    const auto pending = rows();
+    LR_CHECK_MSG(retry_login && retry_login->status == 200 && pending.size() == 1 &&
+                 pending.front()["login_status"] == "connected" && pending.front()["models"].empty(), pending.dump());
+    if (pending.size() != 1) return;
+    catalog_down = false;
+    const auto retry = post(panel, {{"id", pending.front()["id"]}, {"action", "refresh"}});
+    const auto recovered = rows();
+    LR_CHECK_MSG(retry && retry->status == 200 && recovered.size() == 1 &&
+                 recovered.front()["models"] == json::array() && recovered.front()["available_models"] == wb_models,
+                 recovered.dump());
+
 }
 
 void testInvalidListenerCredentials() {

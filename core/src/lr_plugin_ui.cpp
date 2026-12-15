@@ -40,7 +40,10 @@ std::expected<json, std::string> pluginUi(const json &settings, std::string_view
     if (node == settings.end()) return id == "model-map" ? kModelMapUi : json{};
     const auto invalid = [] { return std::unexpected("Invalid plugin UI manifest"); };
     const auto &ui = *node;
-    if (!allowedKeys(ui, {"title", "page", "panels", "fields", "actions"}) || !ui.contains("title") || !label(ui["title"], 128) ||
+    if (!allowedKeys(ui, {"title", "page", "management", "panels", "fields", "actions"}) || !ui.contains("title") || !label(ui["title"], 128) ||
+        (ui.contains("management") && (!ui["management"].is_boolean() ||
+            (ui["management"] == true && (!ui.contains("page") || ui["page"] != true ||
+             !settings.contains("providers") || !settings["providers"].is_array() || settings["providers"].empty())))) ||
         (ui.contains("page") && !ui["page"].is_boolean())) return invalid();
     if (auto slots = ui.find("panels"); slots != ui.end()) {
         if (!slots->is_array() || slots->size() > 3) return invalid();

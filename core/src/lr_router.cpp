@@ -213,6 +213,9 @@ std::vector<Candidate> Router::candidatesFor(std::string_view model) const {
         Candidate candidate;
         candidate.provider = provider.id;
         candidate.model = upstream_model.empty() ? std::string{model} : std::move(upstream_model);
+        // Explicit routes must respect the WorkBuddy account's model selection too.
+        if (provider.protocol == "plugin:js-workbuddy-provider" &&
+            !std::ranges::contains(provider.models, candidate.model)) return;
         const std::string key = modelKey(candidate.provider, candidate.model);
         if (!seen.insert(key).second) {
             return;

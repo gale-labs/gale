@@ -110,6 +110,13 @@ json providerJson(const gale::ProviderConfig &provider) {
     return node;
 }
 
+bool managedByWorkBuddy(Context &ctx, const gale::ProviderConfig &relay) {
+    if (relay.protocol != "plugin:js-workbuddy-provider") return false;
+    printError(tr("Manage WorkBuddy accounts on the WorkBuddy page"));
+    ctx.exitCode = kExitConfig;
+    return true;
+}
+
 bool saveOrFail(Context &ctx, const gale::ConfigStore &store) {
     if (auto saved = store.save(); !saved) {
         printError(
@@ -245,6 +252,7 @@ void runAdd(Context &ctx, const AddOptions &opts) {
         }
         provider.protocol = opts.protocol;
     }
+    if (managedByWorkBuddy(ctx, provider)) return;
     provider.enabled = opts.enabled;
     provider.priority = opts.priority;
     provider.weight = opts.weight;
@@ -387,6 +395,7 @@ void runRemove(Context &ctx, const RemoveOptions &opts) {
         return;
     }
 
+    if (managedByWorkBuddy(ctx, *config.provider(opts.id))) return;
     const std::string routes = headerTargets(config, opts.id);
     if (!routes.empty() && !opts.force) {
         printError(std::format("refusing to remove relay `{}`: route(s) {} still target it",
@@ -434,6 +443,7 @@ void runToggle(Context &ctx, const ToggleOptions &opts, bool enable) {
         ctx.exitCode = kExitConfig;
         return;
     }
+    if (managedByWorkBuddy(ctx, *provider)) return;
     provider->enabled = enable;
     if (!saveOrFail(ctx, *storeOpt)) {
         return;
@@ -672,6 +682,7 @@ void runGroups(Context &ctx, const GroupsOptions &opts) {
         return;
     }
     const bool mutated = opts.clear || !opts.add.empty() || !opts.remove.empty();
+    if (mutated && managedByWorkBuddy(ctx, *provider)) return;
     if (opts.clear) {
         provider->groups.clear();
     }

@@ -491,9 +491,13 @@ curl http://127.0.0.1:8787/v1/images/generations \
 - `POST /__gale/plugins/update`：请求体为 `{ "id": "插件 ID" }`。下载并校验市场版本后原地替换文件，保留 `options`、`enabled` 与 `auto_update`，成功返回更新后的插件列表。未知插件返回 404，无可下载版本或校验失败返回 502。
 - `POST /__gale/plugins` 额外接受 `auto_update`：`""`（跟随默认策略）、`"on"` 或 `"off"`，写入该插件的 `.gale-meta.json`，其他取值返回 422。插件列表因此新增 `version`、`source`、`official`、`auto_update`、`auto_update_effective`、`pinned`、`latest_version`、`update_available` 字段。默认策略为：`official` 或 `source == "gale"`、未 `pinned`、且插件已启用时才自动更新；显式 `on`/`off` 覆盖默认，`pinned` 永远优先。
 - **自动更新线程**：网关启动后每小时执行一次 `check-updates`（等价于 `apply_auto: true`），随 `stop()` 干净退出。设置 `GALE_NO_PLUGIN_AUTO_UPDATE` 可完全关闭该线程。
+- 在提供中转站预设的插件中同时声明 `ui.page: true` 和 `ui.management: true`，桌面侧栏即显示账号管理、用量和原有选项。仅声明 `page` 时仍显示选项表单。
+- `GET /__gale/plugins/{id}/accounts` 只列出协议为 `plugin:js-{id}` 的中转站（含停用项）。返回 `plugin`、`accounts[]` 和 `total`。每行含 `id`、`name`、`enabled`、`models`、`available_models`、`login_status` 和 `usage`。行与合计按尝试统计 `requests`、`successes`、`failures`、`aborted`、`tokens_prompt`、`tokens_completion`、`latency_ms_total` 和 `cost_usd`。沿用 `server.persist_telemetry`，按端口和中转站 ID 保留，旧文件缺失的累计耗时从升级后开始计。只汇总当前配置的账号。
+- WorkBuddy 新账号向 `POST /__gale/plugins/login/start` 发送 `{"provider":"workbuddy-provider"}`，重新登录时增加 `account`（已有中转站 ID）。轮询 `complete` 时传空回调。授权完成后返回本地中转站 ID `account` 与系统密钥环保存结果 `persisted`，不会返回上游用户 ID 或令牌。Gale 自动创建中转站，并使用该账号拉取模型目录。首次拉取失败时保留账号，等待重试。
+- `POST /__gale/plugins/workbuddy-provider/accounts` 接受 `{"action":"add_model","id":"中转站 ID","model":"global:模型 ID"}` 或 `remove_model`。模型只能从本次拉取的 `available_models` 添加。`refresh` 和 `unlink` 只传 `action` 和 `id`，分别用于刷新目录与解除账号关联。新账号的 `models` 为空，刷新只更新 `available_models`，不会修改 `models`。普通配置回写必须保留托管中转站。
 - `POST /__gale/plugins/login/start`：以 `{ "provider": "插件 ID" }` 为启用的 OAuth 插件发起授权；Codex 专用插件沿用 `"codex"`。返回 `status: "pending"`、本地会话 `id`、授权 `url` 和预期的 `redirect_uri`。插件列表中的 `login` 和 `login_endpoints` 描述可用的授权方式和端点，不含凭据。
 - 若登录启动响应含 `"mode":"poll"`，每次向下述完成端点提交会话 ID 和 `"callback":""` 即检查一次。`pending` 表示继续等待，桌面端间隔三秒重试。
-- `POST /__gale/plugins/login/complete`：接受 `{ "id": "…", "callback": "完整回调 URL" }`，`status` 为 `connected`、`failed` 或 `expired`。`POST /__gale/plugins/login/cancel` 接受 `{ "id": "…" }`。同一时刻只允许一个授权会话，最多有效五分钟。登录接口沿用本地上传的鉴权与回环限制，不返回订阅凭据或账户标识。
+- `POST /__gale/plugins/login/complete`：接受 `{ "id": "…", "callback": "完整回调 URL" }`，`status` 为 `connected`、`failed` 或 `expired`。`POST /__gale/plugins/login/cancel` 接受 `{ "id": "…" }`。同一时刻只允许一个授权会话，回调授权有效五分钟，轮询授权有效十五分钟。登录接口沿用本地上传的鉴权与回环限制，不返回订阅凭据或账户标识。
 - `POST /__gale/plugins/action`：以 `{ "id": "插件 ID", "action": "操作 ID" }` 调用启用的 OAuth 插件所声明的管理操作。成功返回 `{ "values": {…} }`，只含声明的数值或布尔值。未知操作返回 404，无法取得凭据返回 409，上游失败返回 502。与登录相同的鉴权及回环限制；不接受目标地址、HTTP 方法或正文覆盖。
 
 ---

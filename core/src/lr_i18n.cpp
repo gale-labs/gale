@@ -19,6 +19,14 @@ namespace gale::i18n {
 namespace {
 
 const std::unordered_map<std::string_view, const char*> kZhTranslations = {
+    {"Could not load WorkBuddy models", "无法拉取 WorkBuddy 模型"},
+    {"Manage WorkBuddy accounts on the WorkBuddy page", "请在 WorkBuddy 页面管理账号"},
+    {"Could not save plugin account", "无法保存插件账号"},
+    {"WorkBuddy account is already connected", "此 WorkBuddy 账号已连接"},
+    {"Could not clear WorkBuddy login from the system keyring", "未能从系统密钥环清除 WorkBuddy 登录凭据"},
+    {"WorkBuddy login is available only for this session", "WorkBuddy 登录凭据仅在本次运行期间有效"},
+    {"Unknown management page", "管理页不存在"},
+    {"Invalid plugin account", "插件账号无效"},
     {"upstream redirects are disabled; configure the final base_url", "禁止上游重定向；请配置最终 base_url"},
     {"dynamic port discovery needs a config path", "动态端口发现需要配置文件路径"},
     {"multiple running instances use this config; use a fixed port", "多个运行实例使用此配置；请指定固定端口"},
