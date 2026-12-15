@@ -10,6 +10,8 @@ gale 的插件设计参考 [Magpie](https://github.com/yetone/magpie)：区分�
 
 ## 插件市场
 
+在 **插件 → 发现** 搜索 [WorkBuddy AI](https://github.com/gale-labs/gale-plugins/blob/main/docs/workbuddy-provider.md)，或使用 `gale plugin install workbuddy-provider`。启用后，从侧栏的 **WorkBuddy** 登录并选择模型。
+
 打开 **插件 → 发现**，可搜索、筛选、查看版本和源码，再确认安装。目录和插件由 [gale-plugins](https://github.com/gale-labs/gale-plugins) 的 `dist` 分支分发，Gale 本体不打包市场插件。联网访问市场并下载后，已安装插件可以离线加载。也可手动下载插件包，用 `gale plugin add <本地目录>` 安装。
 
 社区脚本仅在确认安装时由服务端通过 HTTPS 下载，固定到指定 Git 提交并校验 SHA-256。市场不接受任意 URL、不运行 npm 安装脚本，也不会自动更新或覆盖同名插件。新插件安装后默认禁用，可到「已安装」配置参数并启用。网关仍只支持单用户，不兼容 Magpie 或 OpenCode 的订阅 Provider ABI。

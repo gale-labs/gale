@@ -10,6 +10,8 @@ The gale plugin system takes inspiration from [Magpie](https://github.com/yetone
 
 ## Plugin marketplace
 
+Find [WorkBuddy AI](https://github.com/gale-labs/gale-plugins/blob/main/docs/workbuddy-provider.md) under **Plugins → Discover** or run `gale plugin install workbuddy-provider`. Enable it, then open **WorkBuddy** in the sidebar to sign in and select models.
+
 Open **Plugins → Discover** to search, filter, inspect versions and sources, and confirm installation. The [gale-plugins](https://github.com/gale-labs/gale-plugins) `dist` branch publishes the catalog and packages; Gale itself does not embed marketplace plugins. Accessing the market and downloading packages requires a connection. Installed plugins can load offline, and a previously downloaded package can be installed with `gale plugin add <local directory>`.
 
 The server downloads community scripts over HTTPS only when you confirm installation. It pins each source revision and checks its SHA-256. The marketplace does not accept arbitrary URLs, run npm lifecycle scripts, auto-update plugins, or overwrite existing IDs. Installs are disabled by default; configure and enable them under Installed. The gateway remains single-user and does not implement the Magpie or OpenCode subscription Provider ABI.
