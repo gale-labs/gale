@@ -176,10 +176,13 @@ jobs:
             ~/.mcpp/registry
             ~/.mcpp/build-cache
             ~/.mcpp/cache
-          key: mcpp-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock') }}
+            ~/.mcpp/xpkgs
+            ~/.mcpp/git
+            ~/.mcpp/indices
+          key: mcpp-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock') }}
           restore-keys: |
-            mcpp-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-
-            mcpp-v2-${{ runner.os }}-${{ runner.arch }}-
+            mcpp-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-
+            mcpp-v3-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Cache release build tree
         id: build-tree
@@ -193,7 +196,6 @@ jobs:
             target-release-v2-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Age sources below the restored build tree
-        if: steps.build-tree.outputs.cache-matched-key != ''
         shell: bash
         run: |
           if [ "${{ steps.build-tree.outputs.cache-hit }}" = "true" ]; then
@@ -235,6 +237,11 @@ jobs:
           else
             echo "No target/.ci-cached-sha marker; leaving source timestamps untouched."
           fi
+
+      - name: Toolchain report
+        run: |
+          mcpp --version
+          mcpp self env
 
       - name: Build release binaries
         run: |
