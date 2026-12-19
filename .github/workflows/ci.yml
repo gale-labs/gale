@@ -59,6 +59,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       # Install mcpp: Unix installer for Linux/macOS, xlings for Windows.
       - name: Install mcpp (Linux / macOS)
@@ -90,15 +92,24 @@ jobs:
           xlings install mcpp -y
           mcpp --version
 
+      - name: Read mcpp version
+        id: mcpp-info
+        shell: bash
+        run: |
+          ver="$(mcpp --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-//;s/-$//')"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
       - name: Cache mcpp toolchains and dependency cache
         uses: actions/cache@v4
         with:
           path: |
             ~/.mcpp/registry
             ~/.mcpp/build-cache
-          key: mcpp-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock') }}
+            ~/.mcpp/cache
+          key: mcpp-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock') }}
           restore-keys: |
-            mcpp-${{ runner.os }}-${{ runner.arch }}-
+            mcpp-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-
+            mcpp-v2-${{ runner.os }}-${{ runner.arch }}-
 
       # Object files, module PCMs and linked images, so a run that changes only
       # sources rebuilds those sources instead of HuxerUI's 324 translation
@@ -118,23 +129,60 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target
-          key: target-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock', 'core/src/**', 'cli/src/**', 'desktop/src/**', 'core/tests/**', 'cli/tests/**', 'desktop/tests/**') }}
+          key: target-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock', 'core/src/**', 'cli/src/**', 'desktop/src/**', 'core/tests/**', 'cli/tests/**', 'desktop/tests/**') }}
           restore-keys: |
-            target-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock') }}
-            target-${{ runner.os }}-${{ runner.arch }}-
+            target-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock') }}
+            target-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-
+            target-v2-${{ runner.os }}-${{ runner.arch }}-
 
       # ninja decides staleness by mtime, and `actions/checkout` stamps every
       # file with the checkout time — newer than anything the restored tree
-      # holds. Left alone, every edge re-runs and the cache above buys nothing.
-      # Backdating the sources below the restored objects is what makes the hit
-      # real; the first run of a new key has no tree to protect and pays the
-      # same as before. `-h` follows the symlinks checkout leaves behind on
-      # Windows. Only tracked files are touched: `target/` keeps its own times.
+      # holds. On an exact hit, backdate every tracked file; on a partial hit,
+      # backdate only files unchanged since `target/.ci-cached-sha` so changed
+      # files stay newer than cached objects and are always recompiled.
       - name: Age sources below the restored build tree
-        if: steps.build-tree.outputs.cache-hit == 'true'
+        if: steps.build-tree.outputs.cache-matched-key != ''
         shell: bash
         run: |
-          git ls-files -z | xargs -0 touch -h -d '2020-01-01T00:00:00Z'
+          if [ "${{ steps.build-tree.outputs.cache-hit }}" = "true" ]; then
+            git ls-files -z | xargs -0 touch -h -d '2020-01-01T00:00:00Z'
+          elif [ -f target/.ci-cached-sha ]; then
+            base="$(tr -d '[:space:]' < target/.ci-cached-sha)"
+            if [ -n "$base" ] && git cat-file -e "${base}^{commit}" 2>/dev/null; then
+              echo "Aging files unchanged since cached commit $base"
+              python3 - "$base" <<'PY'
+          import os, subprocess, sys
+          base = sys.argv[1]
+          changed = set(
+              subprocess.check_output(["git", "diff", "--name-only", "-z", base, "HEAD"])
+              .decode("utf-8", "surrogateescape").split("\0")
+          )
+          changed.discard("")
+          tracked = (
+              subprocess.check_output(["git", "ls-files", "-z"])
+              .decode("utf-8", "surrogateescape").split("\0")
+          )
+          stamp = 1577836800  # 2020-01-01T00:00:00Z
+          kw = {"follow_symlinks": False} if os.utime in os.supports_follow_symlinks else {}
+          aged = 0
+          for path in tracked:
+              if not path or path in changed:
+                  continue
+              if os.path.islink(path) and not kw:
+                  continue
+              try:
+                  os.utime(path, (stamp, stamp), **kw)
+                  aged += 1
+              except OSError:
+                  pass
+          print(f"Aged {aged} unchanged file(s); kept {len(changed)} changed file(s) fresh.")
+          PY
+            else
+              echo "Cached commit $base not found locally; leaving source timestamps untouched."
+            fi
+          else
+            echo "No target/.ci-cached-sha marker; leaving source timestamps untouched."
+          fi
 
       - name: Toolchain report
         run: |
@@ -142,7 +190,10 @@ jobs:
           mcpp self env
 
       - name: Build workspace
-        run: mcpp build --workspace
+        run: |
+          mcpp build --workspace
+          mkdir -p target
+          git rev-parse HEAD > target/.ci-cached-sha
 
       - name: Test packaging helpers
         run: python3 -m unittest discover -s scripts/tests -v
@@ -267,16 +318,15 @@ jobs:
       - name: CLI smoke test
         timeout-minutes: 5
         run: |
-          mcpp run -p cli -- --version
-
           bin="$(python3 scripts/find_program.py)"
+          "$bin" --version
           tmp="$(mktemp -d)"
 
           # Every command below is pinned to $tmp. An unpinned `config init
           # --force` would overwrite the real config of anyone running this
           # script by hand, which is exactly what it used to do.
-          GALE_CONFIG="$tmp/seed.json" mcpp run -p cli -- config init --force
-          GALE_CONFIG="$tmp/seed.json" mcpp run -p cli -- config validate
+          GALE_CONFIG="$tmp/seed.json" "$bin" config init --force
+          GALE_CONFIG="$tmp/seed.json" "$bin" config validate
 
           # `config load -` reads standard input. It used to open /dev/stdin,
           # which does not exist on Windows, so the command failed there while
@@ -321,15 +371,14 @@ jobs:
         env:
           GALE_LANG: zh
         run: |
-          mcpp run -p cli -- --version
-
           bin="$(python3 scripts/find_program.py)"
+          "$bin" --version
           tmp="$(mktemp -d)"
 
           # Pinned to $tmp for the same reason as the English step: this must
           # not touch the default config path.
           GALE_CONFIG="$tmp/seed.json" "$bin" config init --force > /dev/null
-          GALE_CONFIG="$tmp/seed.json" mcpp run -p cli -- config validate
+          GALE_CONFIG="$tmp/seed.json" "$bin" config validate
           # `serve` and `providers add` carry most of the option descriptions;
           # `--help` is where a missing entry shows up.
           for cmd in serve providers bench replay config logs; do
