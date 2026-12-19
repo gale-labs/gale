@@ -685,6 +685,79 @@ void testCloudflareBlockedTerminalConvertsToJson() {
     thread.join();
 }
 
+// A WAF challenge (e.g. Aliyun WAF) can answer HTTP 200 with text/html. Left to
+// the SSE adapter, every line is dropped and the caller gets a fake empty
+// completed turn. With a healthy fallback it must fail over; as the only relay
+// it must surface a 502 JSON error instead of 200 HTML or an empty stream.
+void testHtml200FailsOverAndTerminalReturns502Json() {
+    lr_test::group("a 200 text/html response fails over and becomes 502 JSON when terminal");
+    httplib::Server waf_server;
+    const std::string waf_html =
+        "<!doctype html><meta name=\"aliyun_waf_aa\" content=\"abc\"><title></title>"
+        "<script>/* v2.0.1 */!function(){/* captcha */}()</script>";
+    waf_server.Post("/chat/completions", [waf_html](const httplib::Request &, httplib::Response &res) {
+        res.status = 200;
+        res.set_content(waf_html, "text/html; charset=utf-8");
+    });
+    const int port = waf_server.bind_to_any_port("127.0.0.1");
+    std::thread thread([&] { waf_server.listen_after_bind(); });
+    waf_server.wait_until_ready();
+
+    // 1. Failover when a healthy fallback exists (buffered and streamed).
+    for (const bool stream : {false, true}) {
+        Fixture fixture;
+        if (!fixture.start(std::format("http://127.0.0.1:{}", port))) {
+            waf_server.stop();
+            thread.join();
+            return;
+        }
+        const Exchange exchange = post(*fixture.client, stream);
+        LR_CHECK(exchange.client_ok);
+        LR_CHECK_EQ(exchange.status, 200);
+        LR_CHECK_MSG(exchange.body.find("healthy") != std::string::npos,
+                     std::format("expected failover to healthy relay (stream={}), got [{}]",
+                                 stream, gale::truncateUtf8(exchange.body, 120)));
+        const auto snapshot = fixture.finish(stream ? "200 html streamed failover" : "200 html buffered failover");
+        if (const auto *one = statOf(snapshot, "one"); one != nullptr) {
+            LR_CHECK_EQ(one->failures, 1);
+            LR_CHECK_EQ(one->successes, 0);
+        }
+    }
+
+    // 2. Terminal 502 JSON error when no fallback remains (buffered and streamed).
+    for (const bool stream : {false, true}) {
+        Fixture fixture;
+        if (!fixture.start(std::format("http://127.0.0.1:{}", port))) {
+            waf_server.stop();
+            thread.join();
+            return;
+        }
+        gale::AppConfig single = fixture.proxy.config();
+        single.routes[0].targets = {gale::RouteTarget{.provider = "one", .model = {}}};
+        fixture.proxy.updateConfig(single);
+
+        const Exchange exchange = post(*fixture.client, stream);
+        LR_CHECK(exchange.client_ok);
+        LR_CHECK_MSG(exchange.status == 502,
+                     std::format("expected 502 for terminal 200 HTML (stream={}), got {}", stream, exchange.status));
+        LR_CHECK_MSG(exchange.content_type.find("application/json") != std::string::npos,
+                     std::format("expected application/json, got [{}]", exchange.content_type));
+        LR_CHECK_MSG(exchange.body.find("Aliyun WAF / captcha challenge") != std::string::npos,
+                     std::format("missing WAF summary in [{}]", exchange.body));
+        LR_CHECK_MSG(exchange.body.find("<!doctype") == std::string::npos &&
+                         exchange.body.find("webpack") == std::string::npos,
+                     "raw HTML/JS leaked to the caller");
+        const auto snapshot = fixture.finish(stream ? "200 html streamed terminal" : "200 html buffered terminal");
+        if (const auto *one = statOf(snapshot, "one"); one != nullptr) {
+            LR_CHECK_EQ(one->failures, 1);
+            LR_CHECK_EQ(one->successes, 0);
+        }
+    }
+
+    waf_server.stop();
+    thread.join();
+}
+
 // Finally: the proxy must still do normal work after all of the above. A suite
 // that only proves "it survived" would pass against a proxy that answered
 // nothing at all.
@@ -726,6 +799,7 @@ int main() {
     testCloudflareFrontedJson503IsNotWaf();
     testCloudflareFrontedHtml503IsNotWaf();
     testCloudflareBlockedTerminalConvertsToJson();
+    testHtml200FailsOverAndTerminalReturns502Json();
     testStillWorksAfterwards();
     return LR_SUMMARY("test_malformed");
 }

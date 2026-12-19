@@ -652,26 +652,56 @@ std::string adaptChatRequest(const ProviderConfig &provider,
         json gemini = json::object();
         json contents = json::array();
         json system_inst;
+        std::unordered_map<std::string, std::string> tool_call_names;
+        std::vector<std::string> pending_tool_names;
+        std::size_t pending_tool_pos = 0;
 
         if (req.contains("messages") && req["messages"].is_array()) {
             for (const auto &m : req["messages"]) {
                 if (!m.is_object()) continue;
                 std::string role = m.value("role", "user");
-                if (role == "system") {
-                    if (m.contains("content") && m["content"].is_string()) {
-                        system_inst = {{"parts", {{{"text", m["content"].get<std::string>()}}}}};
+                if (role == "system" || role == "developer") {
+                    const std::string sys_text = contentAsText(m);
+                    if (!sys_text.empty()) {
+                        if (system_inst.empty()) {
+                            system_inst = {{"parts", json::array({json{{"text", sys_text}}})}};
+                        } else {
+                            system_inst["parts"].push_back({{"text", sys_text}});
+                        }
                     }
-                } else if (role == "tool") {
+                } else if (role == "tool" || role == "function") {
                     // A tool result is a functionResponse part and belongs to the
-                    // user turn that answers the call. Dropping it left the model
-                    // seeing its own functionCall with no result behind it.
+                    // user turn that answers the call. OpenAI Chat, Responses and
+                    // Anthropic tool results commonly carry only tool_call_id, so
+                    // recover the function name from the matching assistant call;
+                    // Gemini rejects an empty function_response.name with 400.
                     const std::string result = m.contains("content") && m["content"].is_string()
                                                    ? m["content"].get<std::string>()
                                                    : dumpJson(m.value("content", json::object()));
+                    const std::string call_id =
+                        m.contains("tool_call_id") && m["tool_call_id"].is_string()
+                            ? m["tool_call_id"].get<std::string>()
+                            : std::string{};
+                    std::string fn_name;
+                    if (m.contains("name") && m["name"].is_string()) {
+                        fn_name = m["name"].get<std::string>();
+                    }
+                    if (fn_name.empty() && !call_id.empty()) {
+                        if (const auto found = tool_call_names.find(call_id);
+                            found != tool_call_names.end()) {
+                            fn_name = found->second;
+                        }
+                    }
+                    if (fn_name.empty() && pending_tool_pos < pending_tool_names.size()) {
+                        fn_name = pending_tool_names[pending_tool_pos++];
+                    }
+                    if (fn_name.empty()) {
+                        fn_name = call_id;
+                    }
                     json response_body = json::object();
                     response_body["result"] = result;
                     json function_response = json::object();
-                    function_response["name"] = m.value("name", "");
+                    function_response["name"] = std::move(fn_name);
                     function_response["response"] = std::move(response_body);
                     json part = json::object();
                     part["functionResponse"] = std::move(function_response);
@@ -685,24 +715,48 @@ std::string adaptChatRequest(const ProviderConfig &provider,
                     json parts = json::array();
                     if (m.contains("content")) {
                         if (m["content"].is_string()) {
-                            parts.push_back({{"text", m["content"].get<std::string>()}});
+                            const std::string &text = m["content"].get_ref<const std::string &>();
+                            if (!text.empty()) {
+                                parts.push_back({{"text", text}});
+                            }
                         } else if (m["content"].is_array()) {
                             for (const auto &p : m["content"]) {
-                                if (p.value("type", "") == "text" && p.contains("text")) {
-                                    parts.push_back({{"text", p["text"].get<std::string>()}});
+                                if (p.is_object() && p.value("type", "") == "text" &&
+                                    p.contains("text") && p["text"].is_string()) {
+                                    const std::string &text = p["text"].get_ref<const std::string &>();
+                                    if (!text.empty()) {
+                                        parts.push_back({{"text", text}});
+                                    }
                                 }
                             }
                         }
                     }
                     if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
+                        pending_tool_names.clear();
+                        pending_tool_pos = 0;
                         for (const auto &tc : m["tool_calls"]) {
-                            if (!tc.is_object() || !tc.contains("function")) continue;
+                            if (!tc.is_object() || !tc.contains("function") ||
+                                !tc["function"].is_object()) {
+                                continue;
+                            }
                             const auto &fn = tc["function"];
-                            json args = fn.contains("arguments") && fn["arguments"].is_string()
-                                            ? json::parse(fn["arguments"].get<std::string>(), nullptr, false)
-                                            : json::object();
+                            const std::string fn_name = fn.value("name", "");
+                            if (tc.contains("id") && tc["id"].is_string() && !fn_name.empty()) {
+                                tool_call_names[tc["id"].get<std::string>()] = fn_name;
+                            }
+                            if (!fn_name.empty()) {
+                                pending_tool_names.push_back(fn_name);
+                            }
+                            json args = json::object();
+                            if (fn.contains("arguments")) {
+                                if (fn["arguments"].is_string()) {
+                                    args = json::parse(fn["arguments"].get<std::string>(), nullptr, false);
+                                } else if (fn["arguments"].is_object()) {
+                                    args = fn["arguments"];
+                                }
+                            }
                             json call_part = json::object();
-                            call_part["name"] = fn.value("name", "");
+                            call_part["name"] = fn_name;
                             call_part["args"] = args.is_object() ? args : json::object();
                             parts.push_back({{"functionCall", std::move(call_part)}});
                         }
@@ -1282,6 +1336,7 @@ std::string adaptResponsesToChat(std::string_view responses_request_json) {
         if (req["input"].is_string()) {
             messages.push_back({{"role", "user"}, {"content", req["input"]}});
         } else if (req["input"].is_array()) {
+            std::unordered_map<std::string, std::string> call_names;
             for (const auto &item : req["input"]) {
                 if (!item.is_object()) continue;
                 const std::string type = item.value("type", "message");
@@ -1293,12 +1348,28 @@ std::string adaptResponsesToChat(std::string_view responses_request_json) {
                     }
                     auto &message = messages.back();
                     if (!message.contains("tool_calls")) message["tool_calls"] = json::array();
-                    message["tool_calls"].push_back(responseFunctionToChat(item));
+                    const json call = responseFunctionToChat(item);
+                    const std::string call_id = call.value("id", "");
+                    const std::string fn_name = call["function"].value("name", "");
+                    if (!call_id.empty() && !fn_name.empty()) {
+                        call_names[call_id] = fn_name;
+                    }
+                    message["tool_calls"].push_back(std::move(call));
                 } else if (type == "function_call_output") {
                     json output = item.value("output", json(""));
                     if (output.is_array()) output = responseContentToChat(output);
-                    messages.push_back({{"role", "tool"}, {"tool_call_id", item.value("call_id", "")},
-                                        {"content", std::move(output)}});
+                    const std::string call_id = item.value("call_id", "");
+                    json tool_msg = {{"role", "tool"}, {"tool_call_id", call_id},
+                                     {"content", std::move(output)}};
+                    std::string fn_name = item.value("name", "");
+                    if (fn_name.empty() && !call_id.empty()) {
+                        if (const auto found = call_names.find(call_id);
+                            found != call_names.end()) {
+                            fn_name = found->second;
+                        }
+                    }
+                    if (!fn_name.empty()) tool_msg["name"] = std::move(fn_name);
+                    messages.push_back(std::move(tool_msg));
                 } else if (type == "message" && item.contains("content")) {
                     const std::string role = item.value("role", "user");
                     json content = responseContentToChat(item["content"]);
@@ -1560,6 +1631,7 @@ std::string adaptAnthropicToChat(std::string_view anthropic_request_json) {
     }
 
     if (req.contains("messages") && req["messages"].is_array()) {
+        std::unordered_map<std::string, std::string> tool_names;
         for (const auto &m : req["messages"]) {
             if (!m.is_object()) continue;
             std::string role = m.value("role", "user");
@@ -1596,6 +1668,11 @@ std::string adaptAnthropicToChat(std::string_view anthropic_request_json) {
                                                : dumpJson(block["input"]))
                                         : "{}";
                                 tc["function"] = fn;
+                                const std::string tc_id = tc.value("id", "");
+                                const std::string fn_name = fn.value("name", "");
+                                if (!tc_id.empty() && !fn_name.empty()) {
+                                    tool_names[tc_id] = fn_name;
+                                }
                                 tool_calls.push_back(tc);
                             }
                         }
@@ -1620,7 +1697,12 @@ std::string adaptAnthropicToChat(std::string_view anthropic_request_json) {
                                 }
                                 json tool_msg = json::object();
                                 tool_msg["role"] = "tool";
-                                tool_msg["tool_call_id"] = block.value("tool_use_id", "");
+                                const std::string tool_use_id = block.value("tool_use_id", "");
+                                tool_msg["tool_call_id"] = tool_use_id;
+                                if (const auto found = tool_names.find(tool_use_id);
+                                    found != tool_names.end()) {
+                                    tool_msg["name"] = found->second;
+                                }
                                 if (block.contains("content")) {
                                     tool_msg["content"] = block["content"].is_string()
                                         ? block["content"].get<std::string>()
@@ -2221,6 +2303,10 @@ public:
             } else if (from_proto_ == "gemini") {
                 json data = json::parse(data_str, nullptr, false);
                 if (!data.is_discarded() && data.is_object()) {
+                    if (data.contains("error") && data["error"].is_object()) {
+                        response_error_ = data["error"];
+                        is_done = true;
+                    }
                     if (data.contains("candidates") && data["candidates"].is_array() && !data["candidates"].empty()) {
                         const auto &cand = data["candidates"][0];
                         if (cand.contains("content") && cand["content"].contains("parts")) {
@@ -2251,8 +2337,15 @@ public:
                         }
                         if (cand.contains("finishReason") && cand["finishReason"].is_string()) {
                             std::string fr = cand["finishReason"].get<std::string>();
-                            finish_reason = (fr == "MAX_TOKENS") ? "length" : "stop";
-                            if (tool_index_ > 0) finish_reason = "tool_calls";
+                            if (fr == "MAX_TOKENS") {
+                                finish_reason = "length";
+                            } else if (fr == "SAFETY" || fr == "RECITATION" ||
+                                       fr == "BLOCKLIST" || fr == "PROHIBITED_CONTENT" ||
+                                       fr == "SPII") {
+                                finish_reason = "content_filter";
+                            } else {
+                                finish_reason = (tool_index_ > 0) ? "tool_calls" : "stop";
+                            }
                             is_done = true;
                         }
                     }

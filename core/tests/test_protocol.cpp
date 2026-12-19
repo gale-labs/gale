@@ -366,6 +366,76 @@ void testGeminiAdaptation() {
     const json vertex_adapted = json::parse(adaptChatRequest(vertex, "gemini-2.5-pro", rich_tool_req, false));
     LR_CHECK_MSG(!vertex_adapted["tools"][0]["functionDeclarations"][0]["parameters"].contains("additionalProperties"),
                  vertex_adapted.dump());
+
+    // OpenAI Chat, Responses and Anthropic tool results commonly omit `name` and
+    // reference the prior call only by `tool_call_id`. Gemini rejects an empty
+    // function_response.name with HTTP 400.
+    const std::string responses_req = R"({
+        "model": "gemini-4-neon",
+        "instructions": "You are helpful.",
+        "input": [
+            {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Be concise."}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "inspect files"}]},
+            {"type": "function_call", "call_id": "call_1", "name": "read", "arguments": "{\"path\":\"/a\"}"},
+            {"type": "function_call", "call_id": "call_2", "name": "bash", "arguments": "{\"command\":\"ls\"}"},
+            {"type": "function_call_output", "call_id": "call_2", "output": "a\nb"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "hello"}
+        ]
+    })";
+    const json canonical_from_responses = json::parse(gale::adaptResponsesToChat(responses_req));
+    const json gemini_from_responses = json::parse(
+        adaptChatRequest(provider, "gemini-4-neon", canonical_from_responses.dump(), false));
+    LR_CHECK_MSG(gemini_from_responses["systemInstruction"]["parts"].size() == 2,
+                 gemini_from_responses.dump());
+    LR_CHECK_MSG(gemini_from_responses["systemInstruction"]["parts"][0]["text"] == "You are helpful." &&
+                     gemini_from_responses["systemInstruction"]["parts"][1]["text"] == "Be concise.",
+                 gemini_from_responses.dump());
+    const json &resp_parts = gemini_from_responses["contents"].back()["parts"];
+    LR_CHECK_MSG(resp_parts.size() == 2, gemini_from_responses.dump());
+    LR_CHECK_MSG(resp_parts[0]["functionResponse"]["name"] == "bash", resp_parts.dump());
+    LR_CHECK_MSG(resp_parts[1]["functionResponse"]["name"] == "read", resp_parts.dump());
+
+    // Direct Chat Completions `role: "tool"` without `name`, `role: "function"`,
+    // empty assistant text alongside tool_calls, and object-typed arguments.
+    const std::string unnamed_tool_chat = R"({
+        "model": "gemini-4-neon",
+        "messages": [
+            {"role": "user", "content": "run"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "tc_1", "type": "function", "function": {"name": "read", "arguments": {"path": "/x"}}},
+                {"id": "tc_2", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"pwd\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "tc_1", "content": "content_x"},
+            {"role": "function", "tool_call_id": "tc_2", "content": "/tmp"}
+        ]
+    })";
+    const json unnamed_adapted = json::parse(adaptChatRequest(provider, "gemini-4-neon", unnamed_tool_chat, false));
+    LR_CHECK_MSG(unnamed_adapted["contents"][1]["parts"].size() == 2, unnamed_adapted.dump());
+    LR_CHECK_MSG(unnamed_adapted["contents"][1]["parts"][0]["functionCall"]["args"]["path"] == "/x",
+                 unnamed_adapted.dump());
+    LR_CHECK_MSG(unnamed_adapted["contents"][2]["parts"][0]["functionResponse"]["name"] == "read",
+                 unnamed_adapted.dump());
+    LR_CHECK_MSG(unnamed_adapted["contents"][2]["parts"][1]["functionResponse"]["name"] == "bash",
+                 unnamed_adapted.dump());
+
+    // Anthropic tool_use -> tool_result preserves tool name into Gemini too.
+    const std::string anthropic_req = R"({
+        "model": "gemini-4-neon",
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "check"}]},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "tu_1", "name": "grep", "input": {"q": "foo"}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu_1", "content": "bar"}
+            ]}
+        ]
+    })";
+    const json canonical_from_anthropic = json::parse(gale::adaptAnthropicToChat(anthropic_req));
+    const json gemini_from_anthropic = json::parse(
+        adaptChatRequest(provider, "gemini-4-neon", canonical_from_anthropic.dump(), false));
+    LR_CHECK_MSG(gemini_from_anthropic["contents"].back()["parts"][0]["functionResponse"]["name"] == "grep",
+                 gemini_from_anthropic.dump());
 }
 
 void testOpenAiResponsesAdaptation() {
@@ -914,6 +984,27 @@ void testStreamProtocolAdapterGemini() {
                  "second tool call must not concatenate onto the first call's name");
     LR_CHECK_MSG(multi_out.find(R"({"path":"/a"}{"command":"ls"})") == std::string::npos,
                  "second tool call must not concatenate onto the first call's arguments");
+
+    // In-stream Gemini errors must surface as errors / response.failed instead
+    // of being dropped into an empty completed turn.
+    StreamProtocolAdapter err_resp_adapter("gemini", "openai_responses", "gemini-4-neon", "req_gem_err");
+    std::string err_resp_out = err_resp_adapter.feed(
+        "data: {\"error\": {\"code\": 429, \"message\": \"quota exceeded\"}}\n\n");
+    LR_CHECK_MSG(err_resp_out.find("event: response.failed") != std::string::npos, err_resp_out);
+    LR_CHECK_MSG(err_resp_out.find("quota exceeded") != std::string::npos, err_resp_out);
+    LR_CHECK_MSG(err_resp_out.find("event: response.completed") == std::string::npos, err_resp_out);
+
+    StreamProtocolAdapter err_chat_adapter(provider, "gemini-4-neon", "req_gem_err_chat");
+    std::string err_chat_out = err_chat_adapter.feed(
+        "data: {\"error\": {\"code\": 500, \"message\": \"internal error\"}}\n\n");
+    LR_CHECK_MSG(err_chat_out.find("internal error") != std::string::npos, err_chat_out);
+
+    // Safety blocks map to content_filter / incomplete instead of normal stop.
+    StreamProtocolAdapter safety_adapter("gemini", "openai_responses", "gemini-4-neon", "req_gem_safety");
+    std::string safety_out = safety_adapter.feed(
+        "data: {\"candidates\": [{\"content\": {\"parts\": []}, \"finishReason\": \"SAFETY\"}]}\n\n");
+    LR_CHECK_MSG(safety_out.find("event: response.incomplete") != std::string::npos, safety_out);
+    LR_CHECK_MSG(safety_out.find(R"("reason":"content_filter")") != std::string::npos, safety_out);
 }
 
 void testStreamProtocolAdapterOpenAiPassthrough() {

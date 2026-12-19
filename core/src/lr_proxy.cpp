@@ -589,8 +589,14 @@ std::string summarizeHtmlError(std::string_view provider_id, int status,
     const std::string h1 = extractTagContent(body, "h1");
     const std::string h2 = extractTagContent(body, "h2");
 
+    const std::string lower_body = toLower(body);
+    const bool is_aliyun_waf = lower_body.find("aliyun_waf_") != std::string::npos ||
+                               lower_body.find("aliyuncaptcha") != std::string::npos;
+
     std::string detail;
-    if (!h1.empty()) {
+    if (is_aliyun_waf) {
+        detail = "Aliyun WAF / captcha challenge";
+    } else if (!h1.empty()) {
         detail = h1;
         if (!h2.empty() && h2 != h1) {
             detail += " — " + h2;
@@ -604,6 +610,8 @@ std::string summarizeHtmlError(std::string_view provider_id, int status,
     std::string prefix;
     if (is_cf_block) {
         prefix = "Cloudflare WAF / protection blocked request";
+    } else if (status >= 200 && status < 300) {
+        prefix = std::format("Upstream returned HTTP {} with unexpected HTML response", status);
     } else {
         prefix = std::format("Upstream returned HTTP {} with HTML error", status);
     }
@@ -3459,8 +3467,14 @@ struct ProxyServer::Impl {
             // over on both transports instead of only on one of them.
             const std::vector<std::pair<std::string, std::string>> upstream_headers(
                 result.headers.begin(), result.headers.end());
-            const UpstreamFailure verdict =
+            UpstreamFailure verdict =
                 classifyUpstreamFailure(result.status, result.body, upstream_headers);
+            const bool html_2xx = !media && result.status >= 200 && result.status < 300 &&
+                                  isHtmlResponseBody(contentTypeOf(result), result.body);
+            if (html_2xx) {
+                verdict.html_page = true;
+                verdict.worth_retrying = true;
+            }
             const bool is_cf_block = verdict.cloudflare_blocked;
             const bool is_html_err = verdict.html_page;
             const bool retryable = verdict.worth_retrying;
@@ -3470,12 +3484,14 @@ struct ProxyServer::Impl {
                 last_error = is_cf_block
                                  ? std::format("{}: Cloudflare WAF blocked (HTTP {})", provider->id, result.status)
                                  : std::format("{}: HTTP {}", provider->id, result.status);
-                if (!Router::retryableStatus(result.status) && !is_cf_block) {
+                if (html_2xx) {
+                    last_error += ", unexpected HTML response";
+                } else if (!Router::retryableStatus(result.status) && !is_cf_block) {
                     // Name the reason the status code does not: an operator
                     // reading the log needs to know why a 400 moved on.
                     last_error += ", capacity limit in the body";
                 }
-                last_status = result.status;
+                last_status = html_2xx ? 502 : result.status;
                 router.recordFailure(provider->id, upstream_model, last_error, nowUnix(),
                                      retryAfterSeconds(result.headers));
                 recordAttempt(*provider, ctx.model, AttemptOutcome::Failure,
@@ -3496,7 +3512,8 @@ struct ProxyServer::Impl {
             // block, Nginx 502 HTML), wrap it as standard OpenAI error JSON
             // so client libraries (OpenAI Python SDK, LangChain) do not crash
             // with JSONDecodeError.
-            const bool good = result.status >= 200 && result.status < 300;
+            const bool good = result.status >= 200 && result.status < 300 && !html_2xx;
+            const int client_status = html_2xx ? 502 : result.status;
             std::string decoded;
             if (codex && good) {
                 decoded = adaptChatResponse(forwarded_provider, result.body, ctx.model);
@@ -3585,11 +3602,11 @@ struct ProxyServer::Impl {
                 }
             }
 
-            res.status = result.status;
+            res.status = client_status;
             if (ctx.js && ctx.js->has("onResponse") && !is_html_err && result.body.size() <= 4 * 1024 * 1024) {
                 auto original = json::parse(out_body, nullptr, false);
                 if (original.is_object()) {
-                    js_context["status"] = result.status;
+                    js_context["status"] = client_status;
                     auto edited = ctx.js->rewrite("onResponse", original, js_context);
                     if (edited != original) out_body = dumpJson(edited);
                 }
@@ -3605,7 +3622,7 @@ struct ProxyServer::Impl {
                 // cache must hold what this client would have been sent, or a
                 // later hit would hand an Anthropic client an OpenAI body.
                 response_cache.store(cache_key,
-                                     CachedResponse{result.status, out_content_type, out_body},
+                                     CachedResponse{client_status, out_content_type, out_body},
                                      nowUnix());
                 // Marked only when the cache actually stored something. A
                 // disabled cache that still answered "miss" would be claiming a
@@ -3616,7 +3633,7 @@ struct ProxyServer::Impl {
 
             finish(ctx, {.provider = provider->id,
                          .upstream_model = upstream_model,
-                         .status = result.status,
+                         .status = client_status,
                          .bytes = out_body.size(),
                          .prompt_tokens = usage.tokens_prompt,
                          .completion_tokens = usage.tokens_completion,
@@ -3918,22 +3935,29 @@ struct ProxyServer::Impl {
         }
 
         int status = 0;
+        std::string initial_content_type;
         {
             std::scoped_lock lock{bridge->mutex};
             status = bridge->status;
+            initial_content_type = headerValue(bridge->headers, "content-type");
         }
+        // A WAF challenge or captive portal can answer 200 text/html. Left to
+        // the SSE adapter, every line is dropped and the client sees an empty
+        // completed turn instead of an error or a failover.
+        const bool html_2xx = !opaque_response && status >= 200 && status < 300 &&
+                              isHtmlResponseBody(initial_content_type, {});
 
 
         // The status alone does not decide this any more: a relay that reports
-        // its own capacity problem under a 400 still has to be covered for by
-        // the next candidate. The body is drained either way, because a
-        // retryable failure needs the reason for the log and a terminal one
-        // needs the body to answer the client with — so drain first, decide
-        // after, and let the gate below act on the verdict.
+        // its own capacity problem under a 400 (or a WAF returning 200 HTML)
+        // still has to be covered for by the next candidate. The body is drained
+        // either way, because a retryable failure needs the reason for the log
+        // and a terminal one needs the body to answer the client with — so drain
+        // first, decide after, and let the gate below act on the verdict.
         std::string error_detail;
         std::vector<std::pair<std::string, std::string>> error_headers;
         UpstreamFailure verdict;
-        if (status >= 400) {
+        if (status >= 400 || html_2xx) {
             {
                 std::unique_lock lock{bridge->mutex};
                 bridge->cv.wait_for(lock, std::chrono::seconds(10),
@@ -3957,11 +3981,16 @@ struct ProxyServer::Impl {
                 std::erase_if(error_headers, [](const auto &header) { return !ciEqual(header.first, "retry-after"); });
             }
             verdict = classifyUpstreamFailure(status, error_detail, error_headers);
+            if (html_2xx) {
+                verdict.html_page = true;
+                verdict.worth_retrying = true;
+            }
         }
 
         if (verdict.worth_retrying && attempt + 1 < budget) {
             last_error = std::format("{}: HTTP {} {}", provider.id, status,
-                                     truncateUtf8(trim(error_detail), 160));
+                                     html_2xx ? std::string{"unexpected HTML response"}
+                                              : truncateUtf8(trim(error_detail), 160));
             // The transfer was cut short, so its socket is not one to hand back.
             retireUpstreamConnection(client);
             // A streamed 429 has the same thing to say about when it will be
@@ -3974,11 +4003,12 @@ struct ProxyServer::Impl {
             logFailover(ctx, provider.id, static_cast<int>(attempt), upstream_model,
                         (nowUnix() - attempt_started) * 1000.0, waited_ms(), status,
                         std::format("HTTP {} — failing over{}", status,
-                                    Router::retryableStatus(status)
-                                        ? std::string{}
-                                        : std::string{", capacity limit in the body"}),
+                                    html_2xx ? std::string{", unexpected HTML response"}
+                                             : (Router::retryableStatus(status)
+                                                    ? std::string{}
+                                                    : std::string{", capacity limit in the body"})),
                         static_cast<int>(budget));
-            return status;
+            return html_2xx ? 502 : status;
         }
 
         // ── a committed error is not a stream ───────────────────────────────
@@ -3990,7 +4020,7 @@ struct ProxyServer::Impl {
         // stream-termination call threw bad_function_call and killed the
         // process. Drain it and hand it back exactly like the non-streaming
         // path does: same status, same body, same headers.
-        if (status >= 400) {
+        if (status >= 400 || html_2xx) {
             // Already drained above, where the retry verdict was formed, and the
             // "retry or not" decision was made there too — reaching this point
             // means either the body was not retryable or there is no next
@@ -3999,10 +4029,11 @@ struct ProxyServer::Impl {
 
             const bool is_cf_block = verdict.cloudflare_blocked;
             const bool is_html_err = verdict.html_page;
+            const int client_status = html_2xx ? 502 : status;
             // Drained and stopped above: this socket is finished, not reusable.
             retireUpstreamConnection(client);
 
-            const bool ok_status = status >= 200 && status < 300;
+            const bool ok_status = status >= 200 && status < 300 && !html_2xx;
             const bool relay_behaved =
                 ok_status || (!verdict.worth_retrying && !is_html_err && status != 403);
             if (relay_behaved) {
@@ -4037,7 +4068,7 @@ struct ProxyServer::Impl {
                 out_content_type = "application/json";
             }
 
-            res.status = status;
+            res.status = client_status;
             for (const auto &[name, value] : error_headers) {
                 if (!isHopByHop(name) && (!is_html_err || !ciEqual(name, "content-type"))) {
                     res.set_header(name, value);
@@ -4046,15 +4077,16 @@ struct ProxyServer::Impl {
             res.set_content(out_body, out_content_type);
             finish(ctx, {.provider = provider.id,
                          .upstream_model = upstream_model,
-                         .status = status,
+                         .status = client_status,
                          .bytes = out_body.size(),
                          .prompt_tokens = error_usage.tokens_prompt,
                          .completion_tokens = error_usage.tokens_completion,
                          .cost_usd = error_cost,
                          .usage_reported = tokenUsageReported(body),
                          .request_bytes = payload.size(),
-                         .message = std::format(
-                             "stream rejected with HTTP {} — returned verbatim", status),
+                         .message = html_2xx
+                                        ? std::format("stream rejected with HTTP {} (unexpected HTML response) — returned as JSON error", status)
+                                        : std::format("stream rejected with HTTP {} — returned verbatim", status),
                          .response_body = logged_body(ctx, out_body),
                          .failover = attempt > 0,
                          .attempt = static_cast<int>(attempt) + 1,
