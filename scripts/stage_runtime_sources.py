@@ -36,7 +36,14 @@ def stage(output: Path):
     home = Path(os.environ.get('MCPP_HOME', Path.home() / '.mcpp'))
     registry = home / 'registry/data'
     recipes = registry / 'xim-pkgindex'
-    if not (recipes / '.agents/tools/graphics/build-glibc.sh').is_file():
+    graphics_dir = next(
+        (candidate for candidate in (
+            recipes / 'tools/res/graphics',
+            recipes / '.agents/tools/graphics',
+        ) if (candidate / 'build-glibc.sh').is_file()),
+        None,
+    )
+    if graphics_dir is None:
         raise RuntimeError('GNU runtime corresponding build scripts are not available in the registry')
     with tempfile.TemporaryDirectory(prefix='gale-runtime-sources-') as temporary:
         root = Path(temporary) / 'gale-linux-runtime-sources'
@@ -84,7 +91,7 @@ def stage(output: Path):
         def build_inputs(directory, names):
             return [name for name in names if not (Path(directory) / name).is_dir() and
                     Path(name).suffix not in ['.sh', '.py', '.lua', '.patch', '.md']]
-        shutil.copytree(recipes / '.agents/tools/graphics', root / 'build-and-relocation',
+        shutil.copytree(graphics_dir, root / 'build-and-relocation',
                         ignore=build_inputs)
         shutil.copytree(Path(__file__).resolve().parent, root / 'gale-packaging-scripts',
                         ignore=shutil.ignore_patterns('__pycache__', 'tests'))
