@@ -74,7 +74,12 @@ def stage(output: Path):
             manifest.append({'component': name, 'upstream_version': upstream,
                 'payload_version': installed['version'], 'payload_revision': installed.get('revision', 0),
                 'url': url, 'sha256': digest})
-            shutil.copy2(payload / '.xpkg.lua', root / (name + '-payload-recipe.lua'))
+            recipe = payload / '.xpkg.lua'
+            if not recipe.is_file():
+                recipe = recipes / 'pkgs' / name[0] / f'{name}.lua'
+            if not recipe.is_file():
+                raise RuntimeError(f'cannot locate payload recipe for {name}')
+            shutil.copy2(recipe, root / (name + '-payload-recipe.lua'))
             # Carry license/copyright files from the EXACT upstream source,
             # beside the archive so users need not extract all sources to read them.
             with tarfile.open(destination) as archive:
