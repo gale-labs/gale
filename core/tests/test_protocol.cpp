@@ -256,6 +256,116 @@ void testGeminiAdaptation() {
     LR_CHECK_MSG(tool_resp["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].get<std::string>()
                      .find("/etc/hostname") != std::string::npos,
                  "the arguments must be JSON text, not an object");
+
+    // JSON Schema keywords outside Gemini's Schema proto are stripped recursively,
+    // while `const` is rewritten so discriminated unions keep their tag values
+    // and property names that collide with schema keywords stay untouched.
+    std::string rich_tool_req = R"({
+        "model": "gemini-2.5-pro",
+        "messages": [{"role": "user", "content": "run"}],
+        "tools": [{"type": "function", "function": {
+            "name": "edit",
+            "description": "complex tool schema",
+            "parameters": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "additionalProperties": false,
+                "unevaluatedProperties": false,
+                "properties": {
+                    "meta": {
+                        "type": "object",
+                        "additionalProperties": true,
+                        "patternProperties": {"^x-": {"type": "string"}}
+                    },
+                    "entries": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "labels": {
+                                    "type": "object",
+                                    "patternProperties": {".*": {"type": "string"}}
+                                },
+                                "tags": {
+                                    "type": "array",
+                                    "items": {"type": "object", "additionalProperties": false}
+                                }
+                            }
+                        }
+                    },
+                    "op": {
+                        "description": "operation",
+                        "anyOf": [
+                            {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "properties": {
+                                    "kind": {"const": "replace"},
+                                    "retries": {"const": 3, "description": "retry count"},
+                                    "enabled": {"const": true},
+                                    "empty": {"const": null}
+                                },
+                                "required": ["kind"]
+                            },
+                            {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "properties": {
+                                    "kind": {"type": "string", "const": "delete"},
+                                    "const": {"type": "string", "additionalProperties": false},
+                                    "additionalProperties": {"type": "boolean"}
+                                }
+                            }
+                        ]
+                    }
+                },
+                "required": ["op"]
+            }
+        }}]
+    })";
+    const json rich_adapted = json::parse(adaptChatRequest(provider, "gemini-2.5-pro", rich_tool_req, false));
+    const json &params = rich_adapted["tools"][0]["functionDeclarations"][0]["parameters"];
+    LR_CHECK_MSG(!params.contains("additionalProperties"), params.dump());
+    LR_CHECK_MSG(!params.contains("$schema"), params.dump());
+    LR_CHECK_MSG(!params.contains("unevaluatedProperties"), params.dump());
+    LR_CHECK_MSG(!params["properties"]["meta"].contains("additionalProperties"), params.dump());
+    LR_CHECK_MSG(!params["properties"]["meta"].contains("patternProperties"), params.dump());
+    LR_CHECK_MSG(params["properties"]["entries"]["minItems"] == 1, params.dump());
+    LR_CHECK_MSG(!params["properties"]["entries"]["items"].contains("additionalProperties"), params.dump());
+    LR_CHECK_MSG(!params["properties"]["entries"]["items"]["properties"]["labels"].contains("patternProperties"),
+                 params.dump());
+    LR_CHECK_MSG(!params["properties"]["entries"]["items"]["properties"]["tags"]["items"].contains("additionalProperties"),
+                 params.dump());
+    const json &branch0 = params["properties"]["op"]["anyOf"][0];
+    const json &branch1 = params["properties"]["op"]["anyOf"][1];
+    LR_CHECK_MSG(!branch0.contains("additionalProperties"), branch0.dump());
+    LR_CHECK_MSG(!branch0["properties"]["kind"].contains("const"), branch0.dump());
+    LR_CHECK_MSG(branch0["properties"]["kind"]["type"] == "string", branch0.dump());
+    LR_CHECK_MSG(branch0["properties"]["kind"]["enum"] == json::array({"replace"}), branch0.dump());
+    LR_CHECK_MSG(!branch0["properties"]["retries"].contains("const"), branch0.dump());
+    LR_CHECK_MSG(!branch0["properties"]["retries"].contains("enum"), branch0.dump());
+    LR_CHECK_MSG(branch0["properties"]["retries"]["type"] == "integer", branch0.dump());
+    LR_CHECK_MSG(branch0["properties"]["retries"]["description"] == "retry count Must be 3.", branch0.dump());
+    LR_CHECK_MSG(!branch0["properties"]["enabled"].contains("const"), branch0.dump());
+    LR_CHECK_MSG(!branch0["properties"]["enabled"].contains("enum"), branch0.dump());
+    LR_CHECK_MSG(branch0["properties"]["enabled"]["type"] == "boolean", branch0.dump());
+    LR_CHECK_MSG(branch0["properties"]["enabled"]["description"] == "Must be true.", branch0.dump());
+    LR_CHECK_MSG(!branch0["properties"]["empty"].contains("const"), branch0.dump());
+    LR_CHECK_MSG(branch0["properties"]["empty"]["nullable"] == true, branch0.dump());
+    LR_CHECK_MSG(!branch1.contains("additionalProperties"), branch1.dump());
+    LR_CHECK_MSG(!branch1["properties"]["kind"].contains("const"), branch1.dump());
+    LR_CHECK_MSG(branch1["properties"]["kind"]["enum"] == json::array({"delete"}), branch1.dump());
+    LR_CHECK_MSG(branch1["properties"].contains("const"), branch1.dump());
+    LR_CHECK_MSG(!branch1["properties"]["const"].contains("additionalProperties"), branch1.dump());
+    LR_CHECK_MSG(branch1["properties"].contains("additionalProperties"), branch1.dump());
+
+    ProviderConfig vertex;
+    vertex.protocol = "vertex";
+    const json vertex_adapted = json::parse(adaptChatRequest(vertex, "gemini-2.5-pro", rich_tool_req, false));
+    LR_CHECK_MSG(!vertex_adapted["tools"][0]["functionDeclarations"][0]["parameters"].contains("additionalProperties"),
+                 vertex_adapted.dump());
 }
 
 void testOpenAiResponsesAdaptation() {

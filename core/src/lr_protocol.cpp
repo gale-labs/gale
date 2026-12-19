@@ -175,6 +175,81 @@ json responseFunctionToChat(const json &item) {
                           {"arguments", item.value("arguments", "")}}}};
 }
 
+// Gemini's FunctionDeclaration.parameters uses the restricted Schema proto
+// rather than full JSON Schema, rejecting keywords like additionalProperties,
+// patternProperties, and const with 400 Unknown name. Keep only fields the
+// Schema proto defines, recurse into nested schemas, and rewrite const so
+// discriminated unions keep their literal value.
+json sanitizeGeminiSchema(const json &schema) {
+    json out = json::object();
+    for (auto it = schema.begin(); it != schema.end(); ++it) {
+        const std::string &key = it.key();
+        const json &val = it.value();
+        if (key == "properties") {
+            if (!val.is_object()) continue;
+            json props = json::object();
+            for (auto pit = val.begin(); pit != val.end(); ++pit) {
+                if (pit.value().is_object()) {
+                    props[pit.key()] = sanitizeGeminiSchema(pit.value());
+                }
+            }
+            out["properties"] = std::move(props);
+        } else if (key == "items") {
+            if (val.is_object()) {
+                out["items"] = sanitizeGeminiSchema(val);
+            }
+        } else if (key == "anyOf") {
+            if (!val.is_array()) continue;
+            json branches = json::array();
+            for (const auto &branch : val) {
+                if (branch.is_object()) {
+                    branches.push_back(sanitizeGeminiSchema(branch));
+                }
+            }
+            if (!branches.empty()) {
+                out["anyOf"] = std::move(branches);
+            }
+        } else if (key == "type" || key == "format" || key == "title" ||
+                   key == "description" || key == "nullable" || key == "enum" ||
+                   key == "required" || key == "minItems" || key == "maxItems" ||
+                   key == "minProperties" || key == "maxProperties" ||
+                   key == "minLength" || key == "maxLength" || key == "pattern" ||
+                   key == "minimum" || key == "maximum" || key == "example" ||
+                   key == "propertyOrdering" || key == "default") {
+            out[key] = val;
+        }
+    }
+    if (schema.contains("const")) {
+        const json &c = schema["const"];
+        if (c.is_string()) {
+            if (!out.contains("enum")) {
+                out["enum"] = json::array({c});
+            }
+            if (!out.contains("type")) {
+                out["type"] = "string";
+            }
+        } else if (c.is_null()) {
+            out["nullable"] = true;
+        } else {
+            if (!out.contains("type")) {
+                if (c.is_boolean()) out["type"] = "boolean";
+                else if (c.is_number_integer() || c.is_number_unsigned()) out["type"] = "integer";
+                else if (c.is_number_float()) out["type"] = "number";
+                else if (c.is_object()) out["type"] = "object";
+                else if (c.is_array()) out["type"] = "array";
+            }
+            const std::string note = "Must be " + dumpJson(c) + ".";
+            if (out.contains("description") && out["description"].is_string() &&
+                !out["description"].get_ref<const std::string &>().empty()) {
+                out["description"] = out["description"].get<std::string>() + " " + note;
+            } else {
+                out["description"] = note;
+            }
+        }
+    }
+    return out;
+}
+
 // Only fields with the same meaning and spelling belong in this copy. The
 // protocol-specific ones below are translated, never forwarded as unknown keys.
 void copyResponseOptions(const json &source, json &target) {
@@ -658,7 +733,7 @@ std::string adaptChatRequest(const ProviderConfig &provider,
                     decl["description"] = fn["description"];
                 }
                 if (fn.contains("parameters") && fn["parameters"].is_object()) {
-                    decl["parameters"] = fn["parameters"];
+                    decl["parameters"] = sanitizeGeminiSchema(fn["parameters"]);
                 }
                 decls.push_back(std::move(decl));
             }
