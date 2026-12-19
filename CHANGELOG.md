@@ -5,6 +5,30 @@
 
 ---
 
+## [0.9.0] - 2026-12-19
+
+详细说明见 [docs/release-notes/v0.9.0.md](docs/release-notes/v0.9.0.md)。
+
+### Added
+- **外部插件源安装（npm / GitHub / ZIP）**：核心库引入 `libarchive`，CLI `gale plugin add` 与桌面控制台支持从 npm、GitHub 仓库及本地 ZIP 安装插件，插件市场统一由 `gale-labs/gale-plugins` 分发。
+- **插件独立页面、轮询登录与按中转站账号管理**：支持插件声明 refresh grant、轮询登录流程、`encode` 钩子附加请求头与请求 ID，以及按中转站隔离保存登录态（含 Linux keyring 持久化）和受管中转站的账号/模型/用量操作界面。
+- **桌面控制台改版**：简化概览页并新增交互式流量图，简化中转站与路由创建流程，移除旧版压缩设置区块。
+- **上游连接池复用与遥测增强**：缓冲与流式请求共享空闲上游连接，并对中断的 TLS 握手自动重试一次；遥测持久化中转站协议与累计耗时。
+- **文档**：补充 Magpie 插件迁移指南与 Agent Skill，精简 README 安装说明。
+
+### Fixed
+- **Gemini 工具参数 Schema 清洗**：`adaptChatRequest()` 按 Gemini `Schema` 白名单递归过滤 `additionalProperties`、`patternProperties`、`$schema`、`unevaluatedProperties` 等字段，保留与关键字同名的参数键，并安全重写 `const`。
+- **Gemini 工具调用与 `function_response.name` 恢复**：跨协议转换完整保留工具调用，按 `tool_call_id`（及顺序兜底）为 Chat / Responses / Anthropic 工具结果恢复 `function_response.name`，兼容 `role: "function"`、对象格式 `arguments`，合并多个 `system`/`developer` 到 `systemInstruction`，跳过与 `tool_calls` 并存的空文本块。
+- **Gemini SSE 流内错误与 safety 终止原因**：流内 `{"error": ...}` 不再被丢弃成空 `response.completed`，改为输出 `response.failed` / 错误 chunk；`SAFETY` 等阻断原因映射为 `content_filter` / `incomplete`。
+- **HTTP `200 text/html` 响应处理**：缓冲与流式路径识别非媒体 `2xx` HTML（如阿里云 WAF 验证页），有候选站时故障转移，无候选站时返回 `502` JSON 错误摘要，避免静默返回空流。
+- **轮询登录稳定性**：延长轮询登录会话生命周期并解包嵌套 token 响应。
+
+### Changed
+- **插件外置**：移除仓库内旧插件副本，WorkBuddy provider 插件与集成测试迁至 `gale-labs/gale-plugins` 分发。
+- **CI / Release 缓存修复**：补充 `~/.mcpp/cache` 缓存路径，缓存 key 纳入 `mcpp` 版本避免冻结，部分命中时仅回退未改动源码的 mtime。
+
+---
+
 ## [0.8.3] - 2026-12-12
 
 详细说明见 [docs/release-notes/v0.8.3.md](docs/release-notes/v0.8.3.md)。
