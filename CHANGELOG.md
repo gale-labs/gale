@@ -5,6 +5,18 @@
 
 ---
 
+## [0.9.1] - 2026-12-20
+
+详细说明见 [docs/release-notes/v0.9.1.md](docs/release-notes/v0.9.1.md)。
+
+### Fixed
+- **Gemini `thought_signature` 跨轮次保留与兼容兜底**：`adaptChatResponse()` 与 `StreamProtocolAdapter` 提取并保留 Gemini 返回的 `thoughtSignature` 到 `extra_content.google.thought_signature`，网关按 `call_id` 缓存并在 OpenAI Responses / Anthropic 等剥离扩展字段的客户端下一轮回传时自动还原；若无可用签名（如重启后恢复历史或跨模型切换），为该轮首个 `functionCall` 自动写入 Google 官方兜底标记 `skip_thought_signature_validator`，避免触发 HTTP 400。
+- **OpenAI Responses 工具项加固**：`adaptResponsesToChat()` 安全处理空或 `null` 的 `call_id`，并支持转换 `custom_tool_call` / `custom_tool_call_output`。
+- **桌面端令牌单位修正（`G` → `B`）**：修复 `lrdesktop::humanTokens()` 使用 `G` 而非 `B`（且缺 `T`）的问题，与 CLI `gale::humanTokens()` 统一为 `K`/`M`/`B`/`T`，并将桌面端概览、中转站详情、模型明细及日志视图共 7 处令牌展示从 `humanCount()` 切换为 `humanTokens()`。
+- **Linux 运行时源码打包脚本兼容**：`scripts/stage_runtime_sources.py` 兼容 `xim-pkgindex` 的 `tools/res/graphics` 与 `recipes/pkgs/<letter>/<name>.lua` 路径回退。
+
+---
+
 ## [0.9.0] - 2026-12-19
 
 详细说明见 [docs/release-notes/v0.9.0.md](docs/release-notes/v0.9.0.md)。
