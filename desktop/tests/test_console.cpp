@@ -1143,6 +1143,13 @@ int main() {
         LR_CHECK_EQ(humanCount(999), std::string{"999"});
         LR_CHECK_EQ(humanCount(1500), std::string{"1.5k"});
         LR_CHECK_EQ(humanCount(2'400'000), std::string{"2.4M"});
+        LR_CHECK_EQ(humanTokens(0), std::string{"0"});
+        LR_CHECK_EQ(humanTokens(999), std::string{"999"});
+        LR_CHECK_EQ(humanTokens(1500), std::string{"1.5K"});
+        LR_CHECK_EQ(humanTokens(6'000'000), std::string{"6.0M"});
+        LR_CHECK_EQ(humanTokens(1'600'000'000ull), std::string{"1.6B"});
+        LR_CHECK_EQ(humanTokens(1'000'000'000'000ull), std::string{"1.0T"});
+        LR_CHECK_EQ(humanTokens(999'500'000ull), std::string{"1.0B"});
         LR_CHECK_EQ(humanMillis(9.87), std::string{"9.87 ms"});
         LR_CHECK_EQ(humanMillis(123.4), std::string{"123 ms"});
     }

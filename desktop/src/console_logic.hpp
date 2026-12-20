@@ -4568,26 +4568,23 @@ inline LoginReply parseLoginReply(int status, std::string_view body) {
 
 // ── formatting ──────────────────────────────────────────────────────────────
 
-// Token counts read as `1.2k` / `3.4M`. A trailing `.0` is dropped because a
-// round number is not more precise for being written as one.
+// Decimal token counts matching `gale::humanTokens`: B means billion (not G),
+// with K/M/B/T promotion at 999.5 so rounded values never print as 1000.
 inline std::string humanTokens(std::uint64_t value) {
-    const auto scaled = [](double amount, std::string_view suffix) {
-        std::string text = std::format("{:.1f}", amount);
-        if (text.ends_with(".0")) {
-            text.erase(text.size() - 2);
-        }
-        return text + std::string{suffix};
-    };
     if (value < 1000) {
         return std::to_string(value);
     }
-    if (value < 1000000) {
-        return scaled(static_cast<double>(value) / 1000.0, "k");
-    }
-    if (value < 1000000000) {
-        return scaled(static_cast<double>(value) / 1000000.0, "M");
-    }
-    return scaled(static_cast<double>(value) / 1000000000.0, "G");
+    static constexpr std::array<std::string_view, 4> units{"K", "M", "B", "T"};
+    double scaled = static_cast<double>(value);
+    std::size_t divisions = 0;
+    do {
+        scaled /= 1000.0;
+        ++divisions;
+    } while (scaled >= 999.5 && divisions < units.size());
+
+    const std::string_view unit = units[divisions - 1];
+    return scaled < 10.0 ? std::format("{:.1f}{}", std::round(scaled * 10.0) / 10.0, unit)
+                         : std::format("{:.0f}{}", std::round(scaled), unit);
 }
 
 // The exact count with thousands separators, for the dialog behind a rounded

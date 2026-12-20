@@ -1521,7 +1521,7 @@ View RelayMetricsDrawer(const RelayStat &stat) {
                  stat.latency_ms_p95 > 0.0 ? humanMillis(stat.latency_ms_p95)
                                            : std::string{"—"}),
             cell(tr({"Tokens", "令牌"}),
-                 humanCount(stat.tokens_prompt + stat.tokens_completion)),
+                 humanTokens(stat.tokens_prompt + stat.tokens_completion)),
             cell(tr({"Bytes in", "入站字节"}), humanBytes(stat.bytes_in)),
             cell(tr({"Bytes out", "出站字节"}), humanBytes(stat.bytes_out)),
             cell(tr({"Cost", "花费"}), usd(stat.cost_usd)),
@@ -1721,8 +1721,8 @@ View ModelUsagePanel(const Overview &overview) {
                         .With(Frame{.width = 72.0F},
                               Foreground(stat.failures > 0 ? theme.colors.error
                                                            : theme.colors.on_surface_variant)),
-                    Mono(std::format("{} / {}", humanCount(stat.tokens_prompt),
-                                     humanCount(stat.tokens_completion)),
+                    Mono(std::format("{} / {}", humanTokens(stat.tokens_prompt),
+                                     humanTokens(stat.tokens_completion)),
                          12.0F, theme.colors.on_surface_variant)
                         .With(Frame{.width = 96.0F}),
                     Mono(usd(stat.cost_usd), 12.0F).With(Frame{.width = 70.0F}),
@@ -1878,7 +1878,7 @@ View OverviewPage(const PageData &data, State<std::string> key, State<bool> toke
     const ThemeSpec &theme = UseTheme();
     const Overview &overview = data.overview;
     auto details = UseState(false);
-    const std::string tokens = humanCount(overview.tokens_prompt + overview.tokens_completion);
+    const std::string tokens = humanTokens(overview.tokens_prompt + overview.tokens_completion);
     if (!details.Get()) {
         return ScrollView {
             Column {
@@ -1913,8 +1913,8 @@ View OverviewPage(const PageData &data, State<std::string> key, State<bool> toke
                          ProgressBar(static_cast<float>(share)))
                     .With(Grow()),
                 StatTile(tr({"Total tokens", "总令牌数"}), tokens,
-                         std::format("{} / {}", humanCount(overview.tokens_prompt),
-                                     humanCount(overview.tokens_completion)),
+                         std::format("{} / {}", humanTokens(overview.tokens_prompt),
+                                     humanTokens(overview.tokens_completion)),
                          Ico::Database, false, View{})
                     .With(Grow())
                     .OnClick([=] { token_open = true; }),
@@ -2042,8 +2042,8 @@ View LogRow(const LogLine &line, bool selected, std::function<void()> on_open) {
         meta.Add(Caption(line.provider));
     }
     if (line.prompt_tokens + line.completion_tokens > 0) {
-        meta.Add(Caption(std::format("{} tok", humanCount(line.prompt_tokens +
-                                                         line.completion_tokens))));
+        meta.Add(Caption(std::format("{} tok", humanTokens(line.prompt_tokens +
+                                                          line.completion_tokens))));
     }
     if (line.cost_usd > 0.0) {
         meta.Add(Caption(usd(line.cost_usd)));
@@ -2188,8 +2188,8 @@ View LogDetailCard(const LogLine &line, std::function<void()> on_close,
         TimingBar(line, theme),
         SectionTitle(tr({"Tokens & cost", "令牌与花费"})),
         Row {
-            FactRow(tr({"Prompt", "输入"}), humanCount(line.prompt_tokens)),
-            FactRow(tr({"Completion", "输出"}), humanCount(line.completion_tokens)),
+            FactRow(tr({"Prompt", "输入"}), humanTokens(line.prompt_tokens)),
+            FactRow(tr({"Completion", "输出"}), humanTokens(line.completion_tokens)),
             FactRow(tr({"Cost", "花费"}), usd(line.cost_usd)),
         }.With(Spacing(20.0F)),
         SectionTitle(tr({"Message", "消息"})),
@@ -5449,7 +5449,7 @@ View LogFilters(State<std::string> query, State<std::string> level, State<std::s
         // no number at all.
         Row {
             Caption(std::format("{} {}", totals.requests, tr({"requests", "请求"}))),
-            Caption(std::format("{} {}", humanCount(totals.tokens), tr({"tokens", "令牌"}))),
+            Caption(std::format("{} {}", humanTokens(totals.tokens), tr({"tokens", "令牌"}))),
             Caption(std::format("{} {}", totals.cache_hits, tr({"cache hits", "缓存命中"}))),
             Caption(std::format("{} {}", totals.failed, tr({"failed", "失败"}))),
             Caption(std::format("{} {}", usd(totals.cost_usd), tr({"spent", "花费"}))),
