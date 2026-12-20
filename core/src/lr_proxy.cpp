@@ -27,6 +27,7 @@ import nlohmann.json;
 #include "lr_http_tls.h"
 #include "lr_js_plugins.h"
 #include "lr_plugin_login.h"
+#include "lr_thought_sig.h"
 
 namespace gale {
 
@@ -3397,6 +3398,10 @@ struct ProxyServer::Impl {
                     } else {
                         payload = attempt_body;
                     }
+                } else if (wireShapeOf(egress_protocol) == WireShape::Gemini) {
+                    payload = adaptChatRequest(*provider, upstream_model,
+                                               detail::enrichChatThoughtSignatures(canonical_request),
+                                               effective_stream);
                 } else {
                     payload = adaptChatRequest(*provider, upstream_model, canonical_request, effective_stream);
                 }
@@ -3589,6 +3594,9 @@ struct ProxyServer::Impl {
                 } else {
                     std::string canonical_resp = plugin ? std::move(decoded)
                                                         : adaptChatResponse(*provider, result.body, ctx.model);
+                    if (wireShapeOf(egress_protocol) == WireShape::Gemini) {
+                        detail::rememberChatThoughtSignatures(canonical_resp);
+                    }
                     if (ingress_protocol == "openai") {
                         out_body = canonical_resp;
                     } else if (ingress_protocol == "openai_responses") {

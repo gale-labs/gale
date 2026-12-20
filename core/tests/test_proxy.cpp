@@ -5463,6 +5463,211 @@ void group44FlexibleGroupAndModelMapping(StubRelay &relay_a, StubRelay &relay_b)
     }
 }
 
+void group45GeminiThoughtSignatures() {
+    LR_GROUP("45. Responses to Gemini multi-turn thoughtSignature round-trip and fallback");
+
+    httplib::Server gemini_upstream;
+    std::mutex req_mutex;
+    std::vector<json> captured_requests;
+    std::atomic<int> stream_turn{0};
+
+    gemini_upstream.Post(R"(/v1beta/models/(.*?):streamGenerateContent)",
+                         [&](const httplib::Request &req, httplib::Response &res) {
+        const json body = json::parse(req.body, nullptr, false);
+        {
+            std::scoped_lock lock{req_mutex};
+            captured_requests.push_back(body);
+        }
+        const int turn = stream_turn.fetch_add(1);
+        std::string sse;
+        if (turn == 0) {
+            sse = "data: " +
+                  json{{"candidates",
+                        json::array({{{"content",
+                                       {{"role", "model"},
+                                        {"parts",
+                                         json::array({
+                                             {{"functionCall",
+                                               {{"id", "call_live_1"},
+                                                {"name", "todo"},
+                                                {"args", {{"action", "create"}}}}},
+                                              {"thoughtSignature", "realLiveThoughtSig=="}},
+                                             {{"functionCall",
+                                               {{"name", "codemode"},
+                                                {"args", {{"code", "1+1"}}}}}}
+                                         })}}},
+                                      {"finishReason", "STOP"}}})}}
+                      .dump() +
+                  "\n\n";
+        } else {
+            sse = "data: " +
+                  json{{"candidates",
+                        json::array({{{"content",
+                                       {{"role", "model"},
+                                        {"parts", json::array({{{"text", "all good"}}})}}},
+                                      {"finishReason", "STOP"}}})}}
+                      .dump() +
+                  "\n\n";
+        }
+        res.status = 200;
+        res.set_content(sse, "text/event-stream");
+    });
+
+    gemini_upstream.Post(R"(/v1beta/models/(.*?):generateContent)",
+                         [&](const httplib::Request &req, httplib::Response &res) {
+        const json body = json::parse(req.body, nullptr, false);
+        {
+            std::scoped_lock lock{req_mutex};
+            captured_requests.push_back(body);
+        }
+        const json resp = {
+            {"candidates",
+             json::array({{{"content",
+                            {{"role", "model"},
+                             {"parts",
+                              json::array({
+                                  {{"functionCall",
+                                    {{"id", "call_buf_1"},
+                                     {"name", "read"},
+                                     {"args", {{"path", "/tmp/x"}}}}},
+                                   {"thoughtSignature", "realBufferedSig=="}}
+                              })}}},
+                           {"finishReason", "STOP"}}})},
+            {"usageMetadata", {{"promptTokenCount", 5}, {"candidatesTokenCount", 2}, {"totalTokenCount", 7}}}};
+        res.status = 200;
+        res.set_content(resp.dump(), "application/json");
+    });
+
+    const int upstream_port = gemini_upstream.bind_to_any_port("127.0.0.1");
+    LR_CHECK_MSG(upstream_port > 0, "failed to bind Gemini stub server");
+    if (upstream_port <= 0) return;
+    std::thread upstream_thread([&] { gemini_upstream.listen_after_bind(); });
+    gemini_upstream.wait_until_ready();
+
+    gale::AppConfig cfg;
+    cfg.server.host = "127.0.0.1";
+    cfg.server.port = 0;
+    cfg.server.persist_telemetry = false;
+    gale::ProviderConfig gem;
+    gem.id = "gem-relay";
+    gem.name = "Gemini Relay";
+    gem.base_url = std::format("http://127.0.0.1:{}/v1", upstream_port);
+    gem.api_key = "test-key";
+    gem.protocol = "gemini";
+    gem.models = {"gemini-4-neon"};
+    cfg.providers.push_back(gem);
+    cfg.routes.push_back(gale::RouteConfig{
+        .model = "gemini-4-neon",
+        .targets = {gale::RouteTarget{.provider = "gem-relay", .model = "gemini-4-neon"}}});
+
+    gale::ProxyServer proxy;
+    const auto started = proxy.start(cfg);
+    LR_CHECK_MSG(started.has_value(), started ? "" : started.error());
+    if (started && waitForHealth(proxy.boundPort())) {
+        const int port = proxy.boundPort();
+
+        // 1. Streamed Responses -> Gemini turn 1 returns parallel function calls
+        //    with `thoughtSignature` on the first part.
+        const Hit turn1 = postJson(
+            port, "/v1/responses",
+            R"({"model":"gemini-4-neon","stream":true,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"start"}]}]})");
+        LR_CHECK_EQ(turn1.status, 200);
+        LR_CHECK_MSG(turn1.body.find(R"("call_id":"call_live_1")") != std::string::npos, turn1.body);
+        LR_CHECK_MSG(turn1.body.find(R"("name":"codemode")") != std::string::npos, turn1.body);
+
+        // Extract the generated call_id for the second tool call from Responses SSE.
+        std::string generated_call_id;
+        {
+            const std::size_t name_pos = turn1.body.find(R"("name":"codemode")");
+            const std::size_t call_pos =
+                name_pos != std::string::npos ? turn1.body.rfind(R"("call_id":")", name_pos) : std::string::npos;
+            if (call_pos != std::string::npos) {
+                const std::size_t begin = call_pos + std::string_view{R"("call_id":")"}.size();
+                const std::size_t end = turn1.body.find('"', begin);
+                if (end != std::string::npos) {
+                    generated_call_id = turn1.body.substr(begin, end - begin);
+                }
+            }
+        }
+        LR_CHECK_MSG(!generated_call_id.empty(), turn1.body);
+
+        // 2. Turn 2 replays function_call items without any signature fields
+        //    (matching `pi` over /v1/responses). The proxy must re-attach the
+        //    cached real `thoughtSignature` onto the first call and preserve
+        //    both `functionResponse.name` values.
+        const json turn2_req = {
+            {"model", "gemini-4-neon"},
+            {"stream", true},
+            {"input",
+             json::array({
+                 {{"type", "message"}, {"role", "user"}, {"content", json::array({{{"type", "input_text"}, {"text", "start"}}})}},
+                 {{"type", "function_call"}, {"id", "fc_0"}, {"call_id", "call_live_1"}, {"name", "todo"}, {"arguments", "{\"action\":\"create\"}"}},
+                 {{"type", "function_call"}, {"id", "fc_1"}, {"call_id", generated_call_id}, {"name", "codemode"}, {"arguments", "{\"code\":\"1+1\"}"}},
+                 {{"type", "function_call_output"}, {"call_id", "call_live_1"}, {"output", "created"}},
+                 {{"type", "function_call_output"}, {"call_id", generated_call_id}, {"output", "2"}}
+             })}};
+        const Hit turn2 = postJson(port, "/v1/responses", turn2_req.dump());
+        LR_CHECK_EQ(turn2.status, 200);
+        LR_CHECK_MSG(turn2.body.find("all good") != std::string::npos, turn2.body);
+
+        // 3. Cold/uncached history falls back to `skip_thought_signature_validator`.
+        const json cold_req = {
+            {"model", "gemini-4-neon"},
+            {"stream", true},
+            {"input",
+             json::array({
+                 {{"type", "message"}, {"role", "user"}, {"content", json::array({{{"type", "input_text"}, {"text", "resume"}}})}},
+                 {{"type", "function_call"}, {"call_id", "call_cold_after_restart"}, {"name", "todo"}, {"arguments", "{}"}},
+                 {{"type", "function_call_output"}, {"call_id", "call_cold_after_restart"}, {"output", "ok"}}
+             })}};
+        const Hit cold = postJson(port, "/v1/responses", cold_req.dump());
+        LR_CHECK_EQ(cold.status, 200);
+
+        // 4. Buffered Gemini response also caches its `thoughtSignature` for turn 2.
+        const Hit buf1 = postJson(
+            port, "/v1/responses",
+            R"({"model":"gemini-4-neon","stream":false,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"buf"}]}]})");
+        LR_CHECK_EQ(buf1.status, 200);
+        const json buf2_req = {
+            {"model", "gemini-4-neon"},
+            {"stream", true},
+            {"input",
+             json::array({
+                 {{"type", "message"}, {"role", "user"}, {"content", json::array({{{"type", "input_text"}, {"text", "buf"}}})}},
+                 {{"type", "function_call"}, {"call_id", "call_buf_1"}, {"name", "read"}, {"arguments", "{\"path\":\"/tmp/x\"}"}},
+                 {{"type", "function_call_output"}, {"call_id", "call_buf_1"}, {"output", "data"}}
+             })}};
+        const Hit buf2 = postJson(port, "/v1/responses", buf2_req.dump());
+        LR_CHECK_EQ(buf2.status, 200);
+
+        std::scoped_lock lock{req_mutex};
+        LR_CHECK_EQ(captured_requests.size(), std::size_t{5});
+        if (captured_requests.size() >= 5) {
+            const json &req2 = captured_requests[1];
+            LR_CHECK_MSG(req2["contents"][1]["parts"][0]["thoughtSignature"] == "realLiveThoughtSig==",
+                         req2.dump());
+            LR_CHECK_MSG(!req2["contents"][1]["parts"][1].contains("thoughtSignature"),
+                         req2.dump());
+            LR_CHECK_MSG(req2["contents"][2]["parts"][0]["functionResponse"]["name"] == "todo" &&
+                             req2["contents"][2]["parts"][1]["functionResponse"]["name"] == "codemode",
+                         req2.dump());
+
+            const json &req_cold = captured_requests[2];
+            LR_CHECK_MSG(req_cold["contents"][1]["parts"][0]["thoughtSignature"] ==
+                             "skip_thought_signature_validator",
+                         req_cold.dump());
+
+            const json &req_buf2 = captured_requests[4];
+            LR_CHECK_MSG(req_buf2["contents"][1]["parts"][0]["thoughtSignature"] == "realBufferedSig==",
+                         req_buf2.dump());
+        }
+        proxy.stop();
+    }
+
+    gemini_upstream.stop();
+    upstream_thread.join();
+}
+
 int main() {
     // A real server writes its telemetry where GALE_STATE_DIR points; the
     // guard is what keeps a test run out of the developer's own state dir.
@@ -5568,6 +5773,7 @@ int main() {
         group42SecurityRegressions(relay_a);
         group43AdminAndCompletions(relay_a);
         group44FlexibleGroupAndModelMapping(relay_a, relay_b);
+        group45GeminiThoughtSignatures();
         // Before the shared fixture is stopped: this group starts its own
         // servers, but it reads relay_a's answer through a forward proxy.
         group40UpstreamProxy(relay_a);

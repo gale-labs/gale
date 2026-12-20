@@ -12,6 +12,7 @@ import std;
 import nlohmann.json;
 
 #include "lr_dump.h"
+#include "lr_thought_sig.h"
 
 namespace gale {
 
@@ -168,11 +169,124 @@ json chatUsageToResponse(const json &usage) {
     return result;
 }
 
+std::string readNonEmptyString(const json &obj, std::string_view key) {
+    const auto it = obj.find(key);
+    if (it != obj.end() && it->is_string()) {
+        return it->get<std::string>();
+    }
+    return {};
+}
+
+std::string readFunctionCallId(const json &fc) {
+    std::string id = readNonEmptyString(fc, "id");
+    if (id.empty()) {
+        id = "call_" + hexId(8);
+    }
+    return id;
+}
+
+constexpr std::string_view kSkipThoughtSignatureValidator = "skip_thought_signature_validator";
+
+std::string extractGeminiThoughtSignature(const json &part, const json &fc) {
+    for (const char *key : {"thoughtSignature", "thought_signature"}) {
+        std::string sig = readNonEmptyString(part, key);
+        if (!sig.empty()) return sig;
+        sig = readNonEmptyString(fc, key);
+        if (!sig.empty()) return sig;
+    }
+    return {};
+}
+
+std::string extractChatThoughtSignature(const json &tc) {
+    if (!tc.is_object()) return {};
+    if (const auto extra = tc.find("extra_content"); extra != tc.end() && extra->is_object()) {
+        if (const auto google = extra->find("google"); google != extra->end() && google->is_object()) {
+            for (const char *key : {"thought_signature", "thoughtSignature"}) {
+                const std::string sig = readNonEmptyString(*google, key);
+                if (!sig.empty()) return sig;
+            }
+        }
+    }
+    for (const char *key : {"thoughtSignature", "thought_signature"}) {
+        const std::string sig = readNonEmptyString(tc, key);
+        if (!sig.empty()) return sig;
+    }
+    return {};
+}
+
+// Bounded FIFO+hash cache mapping Gemini `call_id`s to their returned
+// `thoughtSignature`s across turns for downstream wire shapes (OpenAI
+// Responses, Anthropic) that have no slot for Gemini per-call signatures.
+class ThoughtSignatureStore {
+    static constexpr std::size_t kCapacity = 4096;
+    static constexpr std::size_t kMaxSignatureBytes = 65536;
+    std::mutex mutex_;
+    std::unordered_map<std::string, std::string> by_id_;
+    std::deque<std::string> order_;
+
+public:
+    void remember(std::string_view call_id, std::string_view signature) {
+        if (call_id.empty() || signature.empty() || signature.size() > kMaxSignatureBytes) return;
+        std::scoped_lock lock{mutex_};
+        std::string key{call_id};
+        auto [it, inserted] = by_id_.emplace(key, std::string{signature});
+        if (!inserted) {
+            it->second = std::string{signature};
+            return;
+        }
+        order_.push_back(std::move(key));
+        while (order_.size() > kCapacity) {
+            by_id_.erase(order_.front());
+            order_.pop_front();
+        }
+    }
+
+    std::string lookup(std::string_view call_id) {
+        if (call_id.empty()) return {};
+        std::scoped_lock lock{mutex_};
+        const auto it = by_id_.find(std::string{call_id});
+        if (it == by_id_.end()) return {};
+        return it->second;
+    }
+
+    bool empty() {
+        std::scoped_lock lock{mutex_};
+        return by_id_.empty();
+    }
+};
+
+ThoughtSignatureStore &thoughtSignatureStore() {
+    static ThoughtSignatureStore store;
+    return store;
+}
+
 json responseFunctionToChat(const json &item) {
-    return {{"id", item.value("call_id", item.value("id", "call_" + hexId(8)))},
-            {"type", "function"},
-            {"function", {{"name", item.value("name", "")},
-                          {"arguments", item.value("arguments", "")}}}};
+    std::string call_id = readNonEmptyString(item, "call_id");
+    if (call_id.empty()) {
+        call_id = readNonEmptyString(item, "id");
+    }
+    if (call_id.empty()) {
+        call_id = "call_" + hexId(8);
+    }
+    std::string args;
+    if (const auto it = item.find("arguments"); it != item.end()) {
+        if (it->is_string()) args = it->get<std::string>();
+        else if (!it->is_null()) args = dumpJson(*it);
+    } else if (item.value("type", "") == "custom_tool_call") {
+        if (const auto in = item.find("input"); in != item.end()) {
+            if (in->is_object()) args = dumpJson(*in);
+            else if (in->is_string()) args = dumpJson(json{{"input", *in}});
+        }
+    }
+    json out = {{"id", std::move(call_id)},
+                {"type", "function"},
+                {"function", {{"name", readNonEmptyString(item, "name")},
+                              {"arguments", std::move(args)}}}};
+    const std::string sig = extractChatThoughtSignature(item);
+    if (!sig.empty()) {
+        out["extra_content"] = {{"google", {{"thought_signature", sig}}}};
+    }
+    return out;
 }
 
 // Gemini's FunctionDeclaration.parameters uses the restricted Schema proto
@@ -734,6 +848,7 @@ std::string adaptChatRequest(const ProviderConfig &provider,
                     if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
                         pending_tool_names.clear();
                         pending_tool_pos = 0;
+                        bool turn_has_signature = false;
                         for (const auto &tc : m["tool_calls"]) {
                             if (!tc.is_object() || !tc.contains("function") ||
                                 !tc["function"].is_object()) {
@@ -758,7 +873,20 @@ std::string adaptChatRequest(const ProviderConfig &provider,
                             json call_part = json::object();
                             call_part["name"] = fn_name;
                             call_part["args"] = args.is_object() ? args : json::object();
-                            parts.push_back({{"functionCall", std::move(call_part)}});
+                            json part = {{"functionCall", std::move(call_part)}};
+                            // Gemini 3+ requires a `thoughtSignature` on the first
+                            // functionCall part of each model turn. Prefer the
+                            // preserved/cached real signature, and fall back to
+                            // Google's documented bypass sentinel when absent.
+                            const std::string sig = extractChatThoughtSignature(tc);
+                            if (!sig.empty()) {
+                                part["thoughtSignature"] = sig;
+                                turn_has_signature = true;
+                            } else if (!turn_has_signature) {
+                                part["thoughtSignature"] = std::string{kSkipThoughtSignatureValidator};
+                                turn_has_signature = true;
+                            }
+                            parts.push_back(std::move(part));
                         }
                     }
                     if (!parts.empty()) {
@@ -1210,10 +1338,14 @@ std::string adaptChatResponse(const ProviderConfig &provider,
                     if (p.contains("functionCall") && p["functionCall"].is_object()) {
                         const auto &fc = p["functionCall"];
                         json call = json::object();
-                        call["id"] = fc.value("id", "call_" + hexId(8));
+                        call["id"] = readFunctionCallId(fc);
                         call["type"] = "function";
-                        call["function"] = {{"name", fc.value("name", "")},
+                        call["function"] = {{"name", readNonEmptyString(fc, "name")},
                                            {"arguments", fc.contains("args") ? dumpJson(fc["args"]) : "{}"}};
+                        const std::string sig = extractGeminiThoughtSignature(p, fc);
+                        if (!sig.empty()) {
+                            call["extra_content"] = {{"google", {{"thought_signature", sig}}}};
+                        }
                         tool_calls.push_back(std::move(call));
                         continue;
                     }
@@ -1340,7 +1472,7 @@ std::string adaptResponsesToChat(std::string_view responses_request_json) {
             for (const auto &item : req["input"]) {
                 if (!item.is_object()) continue;
                 const std::string type = item.value("type", "message");
-                if (type == "function_call") {
+                if (type == "function_call" || type == "custom_tool_call") {
                     // Parallel calls belong to the same assistant turn. A tool
                     // result following it can then reference each id exactly.
                     if (messages.empty() || messages.back().value("role", "") != "assistant") {
@@ -1349,19 +1481,19 @@ std::string adaptResponsesToChat(std::string_view responses_request_json) {
                     auto &message = messages.back();
                     if (!message.contains("tool_calls")) message["tool_calls"] = json::array();
                     const json call = responseFunctionToChat(item);
-                    const std::string call_id = call.value("id", "");
-                    const std::string fn_name = call["function"].value("name", "");
+                    const std::string call_id = readNonEmptyString(call, "id");
+                    const std::string fn_name = readNonEmptyString(call["function"], "name");
                     if (!call_id.empty() && !fn_name.empty()) {
                         call_names[call_id] = fn_name;
                     }
                     message["tool_calls"].push_back(std::move(call));
-                } else if (type == "function_call_output") {
-                    json output = item.value("output", json(""));
+                } else if (type == "function_call_output" || type == "custom_tool_call_output") {
+                    json output = item.contains("output") ? item["output"] : json("");
                     if (output.is_array()) output = responseContentToChat(output);
-                    const std::string call_id = item.value("call_id", "");
+                    const std::string call_id = readNonEmptyString(item, "call_id");
                     json tool_msg = {{"role", "tool"}, {"tool_call_id", call_id},
                                      {"content", std::move(output)}};
-                    std::string fn_name = item.value("name", "");
+                    std::string fn_name = readNonEmptyString(item, "name");
                     if (fn_name.empty() && !call_id.empty()) {
                         if (const auto found = call_names.find(call_id);
                             found != call_names.end()) {
@@ -1801,15 +1933,19 @@ std::string adaptGeminiToChat(std::string_view gemini_request_json, std::string_
                     if (!p.is_object()) continue;
                     if (p.contains("text")) {
                         text_acc += p["text"].get<std::string>();
-                    } else if (p.contains("functionCall")) {
+                    } else if (p.contains("functionCall") && p["functionCall"].is_object()) {
                         const auto &fc = p["functionCall"];
                         json tc = json::object();
-                        tc["id"] = "call_" + hexId(8);
+                        tc["id"] = readFunctionCallId(fc);
                         tc["type"] = "function";
                         json fn = json::object();
-                        fn["name"] = fc.value("name", "");
+                        fn["name"] = readNonEmptyString(fc, "name");
                         fn["arguments"] = fc.contains("args") ? dumpJson(fc["args"]) : "{}";
                         tc["function"] = fn;
+                        const std::string sig = extractGeminiThoughtSignature(p, fc);
+                        if (!sig.empty()) {
+                            tc["extra_content"] = {{"google", {{"thought_signature", sig}}}};
+                        }
                         tool_calls.push_back(tc);
                     } else if (p.contains("functionResponse")) {
                         const auto &fr = p["functionResponse"];
@@ -1965,7 +2101,12 @@ std::string adaptChatToGemini(std::string_view chat_completion_response_json,
                         json parsed = json::parse(args_str, nullptr, false);
                         fc["args"] = parsed.is_discarded() ? json::object() : parsed;
                     }
-                    parts.push_back({{"functionCall", fc}});
+                    json part = {{"functionCall", fc}};
+                    const std::string sig = extractChatThoughtSignature(tc);
+                    if (!sig.empty()) {
+                        part["thoughtSignature"] = sig;
+                    }
+                    parts.push_back(std::move(part));
                 }
             }
         }
@@ -2318,10 +2459,16 @@ public:
                                     const auto &fc = p["functionCall"];
                                     json call = json::object();
                                     call["index"] = tool_index_++;
-                                    call["id"] = fc.value("id", "call_" + hexId(8));
+                                    const std::string call_id = readFunctionCallId(fc);
+                                    call["id"] = call_id;
                                     call["type"] = "function";
-                                    call["function"] = {{"name", fc.value("name", "")},
+                                    call["function"] = {{"name", readNonEmptyString(fc, "name")},
                                                        {"arguments", fc.contains("args") ? dumpJson(fc["args"]) : "{}"}};
+                                    const std::string sig = extractGeminiThoughtSignature(p, fc);
+                                    if (!sig.empty()) {
+                                        call["extra_content"] = {{"google", {{"thought_signature", sig}}}};
+                                        detail::rememberThoughtSignature(call_id, sig);
+                                    }
                                     tool_calls_delta.push_back(std::move(call));
                                     continue;
                                 }
@@ -2585,7 +2732,12 @@ public:
                     json call_part = json::object();
                     call_part["name"] = fn.value("name", "");
                     call_part["args"] = args.is_object() ? args : json::object();
-                    parts.push_back({{"functionCall", std::move(call_part)}});
+                    json part = {{"functionCall", std::move(call_part)}};
+                    const std::string sig = extractChatThoughtSignature(call);
+                    if (!sig.empty()) {
+                        part["thoughtSignature"] = sig;
+                    }
+                    parts.push_back(std::move(part));
                 }
                 if (!parts.empty()) {
                     json gem = {
@@ -3478,5 +3630,70 @@ std::string applyCompactionSummary(std::string_view planned_body,
     replacePlaceholder(edited, text);
     return dumpJson(edited);
 }
+
+namespace detail {
+
+void rememberThoughtSignature(std::string_view call_id, std::string_view signature) {
+    thoughtSignatureStore().remember(call_id, signature);
+}
+
+void rememberChatThoughtSignatures(std::string_view canonical_chat_response_json) {
+    if (canonical_chat_response_json.find("thought_signature") == std::string_view::npos &&
+        canonical_chat_response_json.find("thoughtSignature") == std::string_view::npos) {
+        return;
+    }
+    const json resp = json::parse(canonical_chat_response_json, nullptr, false);
+    if (resp.is_discarded() || !resp.is_object() ||
+        !resp.contains("choices") || !resp["choices"].is_array()) {
+        return;
+    }
+    auto &store = thoughtSignatureStore();
+    for (const auto &choice : resp["choices"]) {
+        if (!choice.is_object() || !choice.contains("message") || !choice["message"].is_object()) continue;
+        const auto &msg = choice["message"];
+        if (!msg.contains("tool_calls") || !msg["tool_calls"].is_array()) continue;
+        for (const auto &tc : msg["tool_calls"]) {
+            const std::string call_id = readNonEmptyString(tc, "id");
+            const std::string sig = extractChatThoughtSignature(tc);
+            if (!call_id.empty() && !sig.empty()) {
+                store.remember(call_id, sig);
+            }
+        }
+    }
+}
+
+std::string enrichChatThoughtSignatures(std::string_view canonical_chat_request_json) {
+    auto &store = thoughtSignatureStore();
+    if (store.empty() || canonical_chat_request_json.find("\"tool_calls\"") == std::string_view::npos) {
+        return std::string{canonical_chat_request_json};
+    }
+    json req = json::parse(canonical_chat_request_json, nullptr, false);
+    if (req.is_discarded() || !req.is_object() ||
+        !req.contains("messages") || !req["messages"].is_array()) {
+        return std::string{canonical_chat_request_json};
+    }
+    bool changed = false;
+    for (auto &msg : req["messages"]) {
+        if (!msg.is_object() || !msg.contains("tool_calls") || !msg["tool_calls"].is_array()) continue;
+        for (auto &tc : msg["tool_calls"]) {
+            if (!tc.is_object() || !extractChatThoughtSignature(tc).empty()) continue;
+            const std::string call_id = readNonEmptyString(tc, "id");
+            if (call_id.empty()) continue;
+            const std::string sig = store.lookup(call_id);
+            if (sig.empty()) continue;
+            if (!tc.contains("extra_content") || !tc["extra_content"].is_object()) {
+                tc["extra_content"] = json::object();
+            }
+            if (!tc["extra_content"].contains("google") || !tc["extra_content"]["google"].is_object()) {
+                tc["extra_content"]["google"] = json::object();
+            }
+            tc["extra_content"]["google"]["thought_signature"] = sig;
+            changed = true;
+        }
+    }
+    return changed ? dumpJson(req) : std::string{canonical_chat_request_json};
+}
+
+} // namespace detail
 
 } // namespace gale

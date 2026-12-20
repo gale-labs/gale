@@ -436,6 +436,78 @@ void testGeminiAdaptation() {
         adaptChatRequest(provider, "gemini-4-neon", canonical_from_anthropic.dump(), false));
     LR_CHECK_MSG(gemini_from_anthropic["contents"].back()["parts"][0]["functionResponse"]["name"] == "grep",
                  gemini_from_anthropic.dump());
+
+    // Gemini thoughtSignature round-trip: real signatures on Gemini responses
+    // survive into OpenAI tool_calls[].extra_content.google.thought_signature
+    // and back onto the Part sibling of functionCall; unsigned turns emit
+    // `skip_thought_signature_validator` on the first functionCall part of each
+    // model turn so parallel/unsigned tool calls do not fail Gemini 3+ 400.
+    const std::string gemini_sig_resp = R"({
+        "candidates": [{"content": {"parts": [
+            {"functionCall": {"name": "todo", "args": {"action": "create"}, "id": "call_sig_1"},
+             "thoughtSignature": "EjQKrealSigTokenABC=="},
+            {"functionCall": {"name": "codemode", "args": {"code": "1+1"}}}
+        ], "role": "model"}, "finishReason": "STOP"}],
+        "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5, "totalTokenCount": 15}
+    })";
+    const json chat_with_sig = json::parse(adaptChatResponse(provider, gemini_sig_resp, "gemini-4-neon"));
+    LR_CHECK_MSG(chat_with_sig["choices"][0]["message"]["tool_calls"][0]["extra_content"]["google"]["thought_signature"] ==
+                     "EjQKrealSigTokenABC==",
+                 chat_with_sig.dump());
+    LR_CHECK_MSG(!chat_with_sig["choices"][0]["message"]["tool_calls"][1].contains("extra_content"),
+                 chat_with_sig.dump());
+    LR_CHECK_MSG(!chat_with_sig["choices"][0]["message"]["tool_calls"][1]["id"].get<std::string>().empty(),
+                 chat_with_sig.dump());
+
+    const std::string chat_parallel_signed = R"({
+        "model": "gemini-4-neon",
+        "messages": [
+            {"role": "user", "content": "1"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_sig_1", "type": "function",
+                 "extra_content": {"google": {"thought_signature": "EjQKrealSigTokenABC=="}},
+                 "function": {"name": "todo", "arguments": "{}"}},
+                {"id": "call_sig_2", "type": "function",
+                 "function": {"name": "codemode", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_sig_1", "content": "ok"},
+            {"role": "tool", "tool_call_id": "call_sig_2", "content": "2"}
+        ]
+    })";
+    const json gemini_parallel_signed = json::parse(
+        adaptChatRequest(provider, "gemini-4-neon", chat_parallel_signed, false));
+    LR_CHECK_MSG(gemini_parallel_signed["contents"][1]["parts"][0]["thoughtSignature"] == "EjQKrealSigTokenABC==",
+                 gemini_parallel_signed.dump());
+    LR_CHECK_MSG(!gemini_parallel_signed["contents"][1]["parts"][1].contains("thoughtSignature"),
+                 gemini_parallel_signed.dump());
+
+    // Unsigned multi-turn / Responses history (e.g. after gateway restart or
+    // custom_tool_call) emits skip_thought_signature_validator on the first
+    // functionCall of every unsigned model turn.
+    const std::string unsigned_responses_req = R"({
+        "model": "gemini-4-neon",
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "go"}]},
+            {"type": "function_call", "call_id": "c_1", "name": "todo", "arguments": "{}"},
+            {"type": "function_call", "call_id": "c_2", "name": "codemode", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c_1", "output": "ok"},
+            {"type": "function_call_output", "call_id": "c_2", "output": "done"},
+            {"type": "custom_tool_call", "call_id": null, "id": "ctc_3", "name": "apply_patch", "input": "*** Begin Patch"},
+            {"type": "custom_tool_call_output", "call_id": "ctc_3", "output": "patched"}
+        ]
+    })";
+    const json canonical_unsigned = json::parse(gale::adaptResponsesToChat(unsigned_responses_req));
+    const json gemini_unsigned = json::parse(
+        adaptChatRequest(provider, "gemini-4-neon", canonical_unsigned.dump(), false));
+    LR_CHECK_MSG(gemini_unsigned["contents"][1]["parts"][0]["thoughtSignature"] == "skip_thought_signature_validator",
+                 gemini_unsigned.dump());
+    LR_CHECK_MSG(!gemini_unsigned["contents"][1]["parts"][1].contains("thoughtSignature"),
+                 gemini_unsigned.dump());
+    LR_CHECK_MSG(gemini_unsigned["contents"][3]["parts"][0]["functionCall"]["name"] == "apply_patch" &&
+                     gemini_unsigned["contents"][3]["parts"][0]["thoughtSignature"] == "skip_thought_signature_validator",
+                 gemini_unsigned.dump());
+    LR_CHECK_MSG(gemini_unsigned["contents"][4]["parts"][0]["functionResponse"]["name"] == "apply_patch",
+                 gemini_unsigned.dump());
 }
 
 void testOpenAiResponsesAdaptation() {
@@ -1005,6 +1077,15 @@ void testStreamProtocolAdapterGemini() {
         "data: {\"candidates\": [{\"content\": {\"parts\": []}, \"finishReason\": \"SAFETY\"}]}\n\n");
     LR_CHECK_MSG(safety_out.find("event: response.incomplete") != std::string::npos, safety_out);
     LR_CHECK_MSG(safety_out.find(R"("reason":"content_filter")") != std::string::npos, safety_out);
+
+    // Streamed Gemini functionCall preserves thoughtSignature into OpenAI delta.
+    StreamProtocolAdapter sig_stream_adapter(provider, "gemini-4-neon", "req_gem_sig_stream");
+    std::string sig_stream_out = sig_stream_adapter.feed(
+        "data: {\"candidates\": [{\"content\": {\"parts\": [{\"functionCall\": "
+        "{\"name\": \"todo\", \"args\": {}}, \"thoughtSignature\": \"streamSigXYZ==\"}]}, "
+        "\"finishReason\": \"STOP\"}]}\n\n");
+    LR_CHECK_MSG(sig_stream_out.find(R"("thought_signature":"streamSigXYZ==")") != std::string::npos,
+                 sig_stream_out);
 }
 
 void testStreamProtocolAdapterOpenAiPassthrough() {
