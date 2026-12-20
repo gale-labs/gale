@@ -179,21 +179,19 @@ jobs:
             ~/.mcpp/xpkgs
             ~/.mcpp/git
             ~/.mcpp/indices
-          key: mcpp-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock') }}
+          key: mcpp-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock') }}
           restore-keys: |
-            mcpp-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-
-            mcpp-v3-${{ runner.os }}-${{ runner.arch }}-
+            mcpp-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-
 
       - name: Cache release build tree
         id: build-tree
         uses: actions/cache@v4
         with:
           path: target
-          key: target-release-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock', 'core/src/**', 'cli/src/**', 'desktop/src/**') }}
+          key: target-release-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock', 'core/src/**', 'cli/src/**', 'desktop/src/**') }}
           restore-keys: |
-            target-release-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock') }}
-            target-release-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-
-            target-release-v2-${{ runner.os }}-${{ runner.arch }}-
+            target-release-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock') }}
+            target-release-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-
 
       - name: Age sources below the restored build tree
         shell: bash

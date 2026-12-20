@@ -109,10 +109,9 @@ jobs:
             ~/.mcpp/xpkgs
             ~/.mcpp/git
             ~/.mcpp/indices
-          key: mcpp-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock') }}
+          key: mcpp-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock') }}
           restore-keys: |
-            mcpp-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-
-            mcpp-v3-${{ runner.os }}-${{ runner.arch }}-
+            mcpp-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-
 
       # Object files, module PCMs and linked images, so a run that changes only
       # sources rebuilds those sources instead of HuxerUI's 324 translation
@@ -132,11 +131,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target
-          key: target-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock', 'core/src/**', 'cli/src/**', 'desktop/src/**', 'core/tests/**', 'cli/tests/**', 'desktop/tests/**') }}
+          key: target-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock', 'core/src/**', 'cli/src/**', 'desktop/src/**', 'core/tests/**', 'cli/tests/**', 'desktop/tests/**') }}
           restore-keys: |
-            target-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock') }}
-            target-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-
-            target-v2-${{ runner.os }}-${{ runner.arch }}-
+            target-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock') }}
+            target-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-
 
       # ninja decides staleness by mtime, and `actions/checkout` stamps every
       # file with the checkout time — newer than anything the restored tree
