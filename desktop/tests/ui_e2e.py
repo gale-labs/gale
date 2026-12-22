@@ -288,6 +288,7 @@ class X11:
         self.xlib.XStringToKeysym.restype = ctypes.c_ulong
         self.xlib.XKeysymToKeycode.restype = ctypes.c_ubyte
         self.xlib.XFlush.argtypes = [ctypes.c_void_p]
+        self.xlib.XkbLockModifiers.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]
         self.xlib.XDefaultRootWindow.restype = ctypes.c_ulong
         self.window, self.origin = self._find(title)
         # The root is not the window: Xwayland scales the app into the space it
@@ -392,14 +393,12 @@ class X11:
         self.xlib.XFlush(self._display())
 
     def type(self, text):
-        """Type ASCII through the keyboard, one keysym per character.
+        """Type ASCII through XTest, locking XKB modifiers for shifted keys.
 
-        An uppercase letter is a shifted lowercase keysym: `XStringToKeysym("R")`
-        returns the keysym `R`, but no keycode maps to it unshifted, so typing it
-        without Shift produces `r`. The shift is held around that one keystroke.
-        The same holds for every symbol on the shifted half of a US layout: a
-        colon is Shift+semicolon, so typing the `colon` keysym unshifted lands a
-        semicolon and a URL silently becomes unparseable.
+        On the private Xwayland used by this test, injected Shift_L key events
+        did not set the Shift bit on following key events (verified by reading
+        their state with XNextEvent). XkbLockModifiers does set that bit, so use
+        it for uppercase letters and the shifted half of the US keyboard.
         """
         # XStringToKeysym resolves keysym *names*, not characters: it returns 0
         # for every punctuation mark, and a zero keysym is a zero keycode that
@@ -418,6 +417,9 @@ class X11:
                  "}": "braceright", "|": "bar", ":": "colon",
                  "\"": "quotedbl", "<": "less", ">": "greater",
                  "?": "question", "~": "asciitilde"}
+        # XkbUseCoreKbd and ShiftMask from X11/XKBlib.h.
+        xkb_core_keyboard = 0x0100
+        shift_mask = 1
         # Characters whose keysym only exists on the shifted half of the layout.
         shifted_symbols = set("!@#$%^&*()_+{}|:\"<>?~")
         for character in text:
@@ -428,23 +430,22 @@ class X11:
             # call produced `https://` on one run and `https//` on the next, so
             # each edge is flushed and allowed to land on its own.
             if shifted:
-                self._press("Shift_L", down=True)
+                self.xlib.XkbLockModifiers(self._display(), xkb_core_keyboard,
+                                           shift_mask, shift_mask)
+                self.xlib.XFlush(self._display())
                 time.sleep(0.05)
-            self.key(keysym)
-            if shifted:
-                time.sleep(0.05)
-                self._press("Shift_L", down=False)
+            try:
+                self.key(keysym)
+            finally:
+                if shifted:
+                    time.sleep(0.05)
+                    self.xlib.XkbLockModifiers(self._display(), xkb_core_keyboard,
+                                               shift_mask, 0)
+                    self.xlib.XFlush(self._display())
             # Each keystroke re-composes the field; typing faster than it can
             # re-render drops characters.
             time.sleep(0.28)
         time.sleep(0.4)
-
-    def _press(self, name, down):
-        keysym = self.xlib.XStringToKeysym(name.encode())
-        keycode = self.xlib.XKeysymToKeycode(self._display(), keysym)
-        self.xtst.XTestFakeKeyEvent(self._display(), keycode, bool(down), 0)
-        self.xlib.XFlush(self._display())
-
 
 # Sidebar rows are clicked by coordinate: the navigation pane has no per-item
 # accessibility hooks on this toolkit. These offsets are measured against the
