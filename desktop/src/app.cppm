@@ -720,10 +720,11 @@ const std::function<void(Path &)> &shape(Ico which) {
     static const std::array<std::function<void(Path &)>, 42> all = [] {
         std::array<std::function<void(Path &)>, 42> out{};
         out[static_cast<std::size_t>(Ico::Logo)] = [](Path &p) {
-            p.MoveTo({12.0F, 3.5F}).LineTo({19.5F, 7.8F}).LineTo({19.5F, 16.2F})
-                .LineTo({12.0F, 20.5F}).LineTo({4.5F, 16.2F}).LineTo({4.5F, 7.8F}).Close();
-            p.MoveTo({12.0F, 12.0F}).LineTo({12.0F, 20.2F});
-            p.MoveTo({4.8F, 8.0F}).LineTo({12.0F, 12.0F}).LineTo({19.2F, 8.0F});
+            p.MoveTo({3.0F, 11.0F}).LineTo({8.0F, 11.0F})
+                .QuadraticTo({11.0F, 11.0F}, {15.0F, 7.0F}).LineTo({20.0F, 9.0F});
+            p.MoveTo({3.0F, 14.0F}).LineTo({8.0F, 14.0F})
+                .QuadraticTo({11.0F, 14.0F}, {15.0F, 17.0F})
+                .LineTo({20.0F, 12.0F}).LineTo({15.0F, 12.0F});
         };
         out[static_cast<std::size_t>(Ico::Overview)] = [](Path &p) {
             p.MoveTo({4.0F, 4.0F}).LineTo({10.5F, 4.0F}).LineTo({10.5F, 10.5F}).LineTo({4.0F, 10.5F}).Close();
