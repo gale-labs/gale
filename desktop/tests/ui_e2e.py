@@ -959,12 +959,13 @@ def main():
         if shots:
             screenshot(display, os.path.join(shots, "06-name-typed.png"))
         before_save = frame_value(display)
-        x11.click(856, 645)          # Save
-        saved = mock.wait_for(lambda r: r["method"] == "PUT", what="config save")
+        save_mark = len(mock.requests)
+        saved = press(x11, display, mock, 856, 645,
+                      lambda r: r["method"] == "PUT", "config save")
+        saved_index = mock.requests.index(saved, save_mark)
         wait_frame_change(display, before_save)
         settle(display)
 
-        saved_index = mock.index_of(lambda r: r["method"] == "PUT")
         # The save refreshes the provider page. Navigate only after that read,
         # or the provider dialog is still closing when the next click lands.
         mock.wait_for(lambda r: r["method"] == "GET"

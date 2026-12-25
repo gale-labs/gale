@@ -3638,21 +3638,19 @@ void group27ConfigHotReload(StubRelay &relay_a) {
     // The watcher runs on the flush tick, so this is a poll with a deadline
     // rather than a sleep of a guessed length.
     bool applied = false;
+    bool saw_reload = false;
     for (int attempt = 0; attempt < 400; ++attempt) {
-        if (proxy.config().server.log_capacity == 500) {
-            applied = true;
-            break;
+        applied = proxy.config().server.log_capacity == 500;
+        for (const auto &entry : proxy.logsSince(0, 200)) {
+            if (entry.message.find("reloaded from") != std::string::npos) {
+                saw_reload = true;
+                break;
+            }
         }
+        if (applied && saw_reload) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
     LR_CHECK_MSG(applied, "the file change was not applied");
-
-    bool saw_reload = false;
-    for (const auto &entry : proxy.logsSince(0, 200)) {
-        if (entry.message.find("reloaded from") != std::string::npos) {
-            saw_reload = true;
-        }
-    }
     LR_CHECK_MSG(saw_reload, "no log entry says the config was reloaded");
 
     // Readable but invalid edits must leave the active routing model intact.
