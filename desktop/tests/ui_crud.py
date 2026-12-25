@@ -215,11 +215,11 @@ def main():
         mock.wait_for(lambda r: r["path"] == "/__gale/status", what="status")
         time.sleep(1.5)
         x11 = X11(display)
-        x11.click(568, 219)                 # the key field
+        x11.click(580, 430)                 # the key field
         x11.type(mock.key)
         time.sleep(0.3)
         b_login = frame_value(display)
-        x11.click(280, 255)                 # Connect
+        x11.click(580, 480)                 # Connect
         mock.wait_for(lambda r: r["auth"] == f"Bearer {mock.key}", what="authorized read")
         wait_frame_change(display, b_login)
         settle(display)
@@ -228,15 +228,18 @@ def main():
         navigate(x11, display, mock, 249, "/__gale/config")
         settle(display)
         open_dialog(862, 112, "add relay")  # Add relay
-        x11.click(400, 224)                 # id
-        time.sleep(0.4)
-        x11.type("extra")
-        x11.click(400, 286)                 # name
+        x11.click(250, 298)                 # name
         time.sleep(0.4)
         x11.type("Extra Relay")
-        x11.click(400, 348)                 # base URL
+        x11.click(650, 298)                 # id
+        time.sleep(0.4)
+        x11.type("extra")
+        x11.click(400, 359)                 # base URL
         time.sleep(0.4)
         x11.type("https://extra.example/v1")
+        x11.click(672, 608)                 # More options -> 4-tab editor
+        settle(display)
+        time.sleep(0.6)
         x11.click(568, 168)                 # Traffic tab
         settle(display)
         time.sleep(0.6)
@@ -343,7 +346,7 @@ def main():
         # ── 4. deleting a route names exactly one entry ─────────────────────
         time.sleep(3.2)
         mark = len(mock.requests)
-        open_dialog(856, 454, "remove route")  # Remove on the route card
+        open_dialog(860, 474, "remove route")  # Remove on the route card
         x11.click(860, 404)                 # Confirm inside the dialog
         _, no_route = put_after(mark, "remove route save")
         assert no_route["routes"] == [], no_route["routes"]
@@ -354,7 +357,7 @@ def main():
         navigate(x11, display, mock, 249, "/__gale/config")
         settle(display)
         mark = len(mock.requests)
-        open_dialog(856, 456, "remove relay")  # Remove on the second card
+        open_dialog(860, 448, "remove relay")  # Remove on the second card
         x11.click(860, 404)                 # Confirm inside the dialog
         _, no_relay = put_after(mark, "remove relay save")
         assert [p["id"] for p in no_relay["providers"]] == ["primary"], \
@@ -368,7 +371,7 @@ def main():
                       after=mark, what="settings status read")
         time.sleep(3)
         settle(display)
-        x11.click(330, 212)                 # Response Cache section
+        x11.click(330, 203)                 # Response Cache section
         time.sleep(1.5)
         settle(display)
         writes_before = len(mock.writes())

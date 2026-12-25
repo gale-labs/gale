@@ -55,10 +55,10 @@ def main():
         mock.wait_for(lambda r: r["path"].endswith("/status"))
         E.settle(display)
         x = E.X11(display)
-        x.click(568, 219)
+        x.click(580, 430)
         x.type(mock.key)
         b_login = E.frame_value(display)
-        x.click(280, 255)
+        x.click(580, 480)
         mock.wait_for(lambda r: r["auth"] == f"Bearer {mock.key}")
         E.wait_frame_change(display, b_login)
         E.settle(display)
@@ -123,31 +123,31 @@ def main():
         E.screenshot(display, os.path.join(args.shots, "04-logs.png"))
         mark = len(mock.requests)
         mock.wait_for(lambda r: "/logs?" in r["path"], after=mark, what="automatic log refresh")
-        x.click(572, 258)  # Pause
+        x.click(572, 313)  # Pause
         E.settle(display)
         E.screenshot(display, os.path.join(args.shots, "04a-paused.png"))
         time.sleep(1)
         mark = len(mock.requests)
         time.sleep(4)
         assert not any("/logs?" in r["path"] for r in mock.requests[mark:]), "pause must stop polling"
-        x.click(312, 258)  # CSV export
+        x.click(314, 313)  # CSV export
         E.settle(display)
         E.screenshot(display, os.path.join(args.shots, "04b-csv.png"))
         deadline = time.monotonic() + 10
         while not (work / "gale-logs.csv").exists() and time.monotonic() < deadline:
             time.sleep(0.1)
-        x.click(400, 258)  # JSON export
+        x.click(400, 313)  # JSON export
         deadline = time.monotonic() + 10
         while not (work / "gale-logs.json").exists() and time.monotonic() < deadline:
             time.sleep(0.1)
         assert (work / "gale-logs.csv").exists(), "CSV export must answer through the private file portal"
         assert (work / "gale-logs.json").exists(), "JSON export must answer through the private file portal"
         assert len(json.loads((work / "gale-logs.json").read_text())) == len(C.LOGS["entries"])
-        x.click(490, 258)  # Clear view also keeps polling paused.
+        x.click(488, 313)  # Clear view also keeps polling paused.
         E.settle(display)
         E.screenshot(display, os.path.join(args.shots, "05-logs-cleared.png"))
         mark = len(mock.requests)
-        x.click(572, 258)  # Resume
+        x.click(572, 313)  # Resume
         mock.wait_for(lambda r: "/logs?" in r["path"], after=mark, what="resumed log refresh")
         print("PASS: log auto-refresh, pause, CSV/JSON files, clear view and resume")
 
@@ -197,7 +197,7 @@ def main():
             what="local plugin install", after=mark)
         body = json.loads(installed["body"])
         assert "folder" not in body, body
-        assert body["files"] == {
+        assert {entry["path"]: entry["source"] for entry in body["files"]} == {
             "gale.json": (plugin_dir / "gale.json").read_text(),
             "index.mjs": (plugin_dir / "index.mjs").read_text(),
         }, body["files"]

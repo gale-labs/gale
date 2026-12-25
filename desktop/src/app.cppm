@@ -17,6 +17,7 @@ export module gale.desktop;
 import std;
 import huxerui;
 import gale.core;
+import gale.desktop.kit;
 
 using namespace huxerui;
 using namespace lrdesktop;
@@ -280,6 +281,10 @@ Task<Reply> sendRequest(HttpClient &http, std::string key, HttpMethod method, st
                         std::string body) {
     HttpRequest request{.url = consoleUrl(options.https, options.port, path), .method = method};
     request.headers.push_back({"Accept", "application/json"});
+    // Loopback admin replies need no gzip, and HuxerUI's libsoup3 transport passes
+    // compressed bytes straight to ReadStringAsync's UTF-8 check when zlib symbols
+    // collide or decoding is skipped. Ask for identity encoding explicitly.
+    request.headers.push_back({"Accept-Encoding", "identity"});
     if (!key.empty()) {
         request.headers.push_back({"Authorization", "Bearer " + key});
     }
@@ -377,932 +382,60 @@ Task<Reply> saveConfig(HttpClient &http, std::string key, std::string document) 
     return send(http, std::move(key), HttpMethod::Put, "/config", putBody(document));
 }
 
-// ── design system ───────────────────────────────────────────────────────────
-//
-// Material 3 tonal workbench: harmonious Cobalt-Indigo palette, four-tier
-// surface elevation, soft hairline outline_variant borders, five-level
-// typography, five-level button emphasis (Filled / Tonal / Outlined / Text /
-// Danger), and clean Outlined text inputs + pill SearchBar controls.
-
 bool darkMode = false;
 
-Color withAlpha(Color color, float alpha) {
-    color.alpha = alpha;
-    return color;
-}
 
-Color outlineSubtle(const ThemeSpec &theme) {
-    return withAlpha(theme.colors.outline, theme.brightness == ThemeBrightness::Dark ? 0.52F : 0.58F);
-}
-
-ThemeSpec md3(bool dark) {
-    ThemeSpec theme = dark ? MaterialDarkThemeSpec() : MaterialLightThemeSpec();
-    if (dark) {
-        theme.colors.primary = Color::Rgb(183, 196, 255);
-        theme.colors.on_primary = Color::Rgb(19, 34, 96);
-        theme.colors.primary_container = Color::Rgb(42, 62, 138);
-        theme.colors.on_primary_container = Color::Rgb(221, 226, 255);
-        theme.colors.secondary = Color::Rgb(189, 197, 218);
-        theme.colors.on_secondary = Color::Rgb(36, 42, 60);
-        theme.colors.secondary_container = Color::Rgb(46, 52, 69);
-        theme.colors.on_secondary_container = Color::Rgb(221, 226, 244);
-        theme.colors.tertiary_container = Color::Rgb(75, 51, 90);
-        theme.colors.on_tertiary_container = Color::Rgb(237, 220, 247);
-        theme.colors.background = Color::Rgb(17, 19, 25);
-        theme.colors.surface = Color::Rgb(17, 19, 25);
-        theme.colors.surface_container_low = Color::Rgb(25, 28, 36);
-        theme.colors.surface_container = Color::Rgb(30, 34, 43);
-        theme.colors.surface_container_high = Color::Rgb(39, 43, 55);
-        theme.colors.surface_container_highest = Color::Rgb(48, 53, 68);
-        theme.colors.on_surface = Color::Rgb(229, 231, 239);
-        theme.colors.on_surface_variant = Color::Rgb(173, 179, 196);
-        theme.colors.outline = Color::Rgb(68, 74, 92);
-        theme.colors.inverse_surface = Color::Rgb(229, 231, 239);
-        theme.colors.inverse_on_surface = Color::Rgb(25, 28, 36);
-        theme.colors.error = Color::Rgb(255, 180, 171);
-        theme.colors.scrim = Color::Rgb(0, 0, 0, 0.56F);
-    } else {
-        theme.colors.primary = Color::Rgb(59, 91, 219);
-        theme.colors.on_primary = Color::White();
-        theme.colors.primary_container = Color::Rgb(221, 226, 255);
-        theme.colors.on_primary_container = Color::Rgb(16, 28, 79);
-        theme.colors.secondary = Color::Rgb(87, 94, 113);
-        theme.colors.on_secondary = Color::White();
-        theme.colors.secondary_container = Color::Rgb(220, 226, 244);
-        theme.colors.on_secondary_container = Color::Rgb(21, 27, 44);
-        theme.colors.tertiary_container = Color::Rgb(237, 220, 247);
-        theme.colors.on_tertiary_container = Color::Rgb(48, 25, 62);
-        theme.colors.background = Color::Rgb(245, 246, 251);
-        theme.colors.surface = Color::Rgb(245, 246, 251);
-        theme.colors.surface_container_low = Color::Rgb(253, 253, 255);
-        theme.colors.surface_container = Color::Rgb(239, 241, 248);
-        theme.colors.surface_container_high = Color::Rgb(232, 235, 244);
-        theme.colors.surface_container_highest = Color::Rgb(224, 228, 239);
-        theme.colors.on_surface = Color::Rgb(25, 28, 36);
-        theme.colors.on_surface_variant = Color::Rgb(70, 74, 88);
-        theme.colors.outline = Color::Rgb(198, 202, 216);
-        theme.colors.inverse_surface = Color::Rgb(42, 46, 57);
-        theme.colors.inverse_on_surface = Color::Rgb(245, 246, 251);
-        theme.colors.error = Color::Rgb(186, 26, 26);
-        theme.colors.scrim = Color::Rgb(0, 0, 0, 0.36F);
-    }
-    theme.shapes = {.extra_small = 6.0F, .small = 10.0F, .medium = 12.0F, .large = 16.0F,
-                    .extra_large = 24.0F, .full = 10000.0F};
-    theme.typography = {.body_large = 15.0F, .body_medium = 14.0F, .body_small = 12.0F,
-                        .label_large = 13.5F, .title_large = 20.0F, .headline_small = 24.0F,
-                        .family = FontFamily::System()};
-    theme.spacing = {.extra_small = 4.0F, .small = 8.0F, .medium = 14.0F, .large = 20.0F,
-                     .extra_large = 28.0F};
-    theme.elevation = {.low = 1.0F, .medium = 2.0F, .high = 4.0F};
-    return theme;
-}
-
-Indication md3Indication(Color color, const ThemeSpec &theme) {
-    Color hover = color;
-    hover.alpha *= 0.08F;
-    Color press = color;
-    press.alpha *= 0.12F;
-    return {
-        .hover = IndicationLayer{
-            .fill = hover,
-            .enter = TweenSpec{.duration = theme.motion.fast, .easing = Easing::EaseOut},
-            .exit = TweenSpec{.duration = theme.motion.normal, .easing = Easing::EaseOut},
-        },
-        .ripple = RippleEffect{
-            .color = press,
-            .expansion = TweenSpec{.duration = theme.motion.slow, .easing = Easing::Linear},
-            .fade_out = TweenSpec{.duration = theme.motion.normal, .easing = Easing::Linear},
-        },
-    };
-}
-
-ThemeDefinition md3Definition(bool dark) {
-    const ThemeSpec theme = md3(dark);
-    ThemeDefinition def = MaterialThemeDefinition(theme);
-    const Color soft_outline = outlineSubtle(theme);
-    Color disabled_bg = theme.colors.on_surface;
-    disabled_bg.alpha *= 0.10F;
-    Color disabled_fg = theme.colors.on_surface;
-    disabled_fg.alpha *= 0.38F;
-
-    ButtonStyle primary_btn;
-    primary_btn.background = theme.colors.primary;
-    primary_btn.label_style = TextStyle{
-        Font::FromFamily(theme.typography.family, 13.5F).WithWeight(FontWeight::Medium),
-        theme.colors.on_primary};
-    primary_btn.disabled_background = disabled_bg;
-    primary_btn.disabled_label = disabled_fg;
-    primary_btn.padding = EdgeInsets::Symmetric(18.0F, 8.0F);
-    primary_btn.minimum_width = 0.0F;
-    primary_btn.minimum_height = 36.0F;
-    primary_btn.corner_radii = CornerRadii{20.0F};
-    primary_btn.indication = md3Indication(theme.colors.on_primary, theme);
-    def.Set(primary_btn);
-
-    IconButtonStyle ico_btn = IconButtonStyle::Default();
-    ico_btn.foreground = theme.colors.on_surface_variant;
-    ico_btn.disabled_foreground = disabled_fg;
-    ico_btn.icon_size = 24.0F;
-    ico_btn.minimum_interactive_size = 40.0F;
-    ico_btn.state_layer_size = 36.0F;
-    ico_btn.corner_radius = 18.0F;
-    ico_btn.indication = md3Indication(theme.colors.on_surface_variant, theme);
-    def.Set(ico_btn);
-
-    TextFieldStyle tf = TextFieldStyle::Default();
-    tf.variant = TextFieldVariant::Outlined;
-    tf.outlined.background = theme.colors.surface_container_low;
-    tf.outlined.disabled_background = withAlpha(theme.colors.on_surface, 0.04F);
-    tf.outlined.border = soft_outline;
-    tf.outlined.hovered_border = theme.colors.on_surface_variant;
-    tf.outlined.focused_border = theme.colors.primary;
-    tf.outlined.disabled_border = withAlpha(theme.colors.on_surface, 0.12F);
-    tf.outlined.corner_radii = CornerRadii{10.0F};
-    tf.outlined.minimum_height = 42.0F;
-    tf.filled.background = theme.colors.surface_container;
-    tf.filled.border = soft_outline;
-    tf.filled.hovered_border = theme.colors.on_surface_variant;
-    tf.filled.focused_border = theme.colors.primary;
-    tf.filled.corner_radii = CornerRadii::Top(10.0F);
-    tf.filled.minimum_height = 42.0F;
-    tf.text_style = TextStyle{Font::FromFamily(theme.typography.family, 14.0F),
-                              theme.colors.on_surface};
-    tf.label_style = TextStyle{Font::FromFamily(theme.typography.family, 13.5F),
-                               theme.colors.on_surface_variant};
-    tf.floating_label_style = TextStyle{Font::FromFamily(theme.typography.family, 12.0F),
-                                        theme.colors.on_surface_variant};
-    tf.placeholder_style = TextStyle{Font::FromFamily(theme.typography.family, 13.5F),
-                                     theme.colors.on_surface_variant};
-    tf.disabled_text = disabled_fg;
-    tf.disabled_label = disabled_fg;
-    tf.error_label = theme.colors.error;
-    tf.disabled_placeholder = disabled_fg;
-    tf.disabled_supporting_text = disabled_fg;
-    tf.leading_icon = theme.colors.on_surface_variant;
-    tf.focused_leading_icon = theme.colors.on_surface_variant;
-    tf.disabled_leading_icon = disabled_fg;
-    tf.error_leading_icon = theme.colors.error;
-    tf.trailing_icon = theme.colors.on_surface_variant;
-    tf.focused_trailing_icon = theme.colors.on_surface_variant;
-    tf.disabled_trailing_icon = disabled_fg;
-    tf.error_trailing_icon = theme.colors.error;
-    tf.padding = EdgeInsets::Symmetric(12.0F, 9.0F);
-    tf.leading_icon_size = 24.0F;
-    tf.trailing_icon_size = 24.0F;
-    tf.focused_label = theme.colors.primary;
-    tf.caret = theme.colors.primary;
-    tf.error_caret = theme.colors.error;
-    tf.composition = theme.colors.primary;
-    tf.validation_error = theme.colors.error;
-    tf.validation_text_style =
-        TextStyle{Font::FromFamily(theme.typography.family, 12.0F), theme.colors.error};
-    tf.selection = withAlpha(theme.colors.primary, 0.28F);
-    def.Set(tf);
-
-    SelectStyle sel = SelectStyle::Default();
-    sel.background = theme.colors.surface_container_low;
-    sel.foreground = theme.colors.on_surface;
-    sel.border = Border{soft_outline, 1.0F};
-    sel.indicator = theme.colors.on_surface_variant;
-    sel.popup_background = theme.colors.surface_container_high;
-    sel.active_item_background = withAlpha(theme.colors.primary, 0.08F);
-    sel.selected_item_background = withAlpha(theme.colors.primary, 0.14F);
-    sel.validation_error = theme.colors.error;
-    sel.validation_text_style =
-        TextStyle{Font::FromFamily(theme.typography.family, 12.0F), theme.colors.error};
-    sel.corner_radii = CornerRadii{10.0F};
-    sel.popup_corner_radii = CornerRadii{12.0F};
-    sel.minimum_height = 42.0F;
-    sel.minimum_item_height = 38.0F;
-    sel.trigger_padding = EdgeInsets::Symmetric(12.0F, 8.0F);
-    sel.item_padding = EdgeInsets::Symmetric(12.0F, 8.0F);
-    sel.indication = md3Indication(theme.colors.on_surface, theme);
-    sel.item_indication = md3Indication(theme.colors.on_surface, theme);
-    def.Set(sel);
-
-    ProgressBarStyle pb = ProgressBarStyle::Default();
-    pb.height = 6.0F;
-    pb.corner_radius = 3.0F;
-    pb.track_color = theme.colors.surface_container_highest;
-    pb.indicator_color = theme.colors.primary;
-    pb.track_gap = 0.0F;
-    pb.stop_indicator_size = 0.0F;
-    def.Set(pb);
-
-    TabsStyle tabs = TabsStyle::Default();
-    tabs.background = Color::Transparent();
-    tabs.label_style = TextStyle{
-        Font::FromFamily(theme.typography.family, 13.5F).WithWeight(FontWeight::Medium),
-        theme.colors.on_surface_variant};
-    tabs.selected_label = theme.colors.primary;
-    tabs.disabled_label = disabled_fg;
-    tabs.indicator = theme.colors.primary;
-    tabs.indicator_sizing = TabIndicatorSizing::Content;
-    tabs.indicator_min_width = 32.0F;
-    tabs.indicator_height = 3.0F;
-    tabs.indicator_corner_radius = 2.0F;
-    tabs.divider_color = soft_outline;
-    tabs.divider_height = 1.0F;
-    tabs.minimum_height = 44.0F;
-    tabs.expand_items = true;
-    tabs.indicator_animation_duration = 0.06;
-    tabs.indication = md3Indication(theme.colors.primary, theme);
-    def.Set(tabs);
-
-    SegmentedButtonStyle seg = SegmentedButtonStyle::Default();
-    seg.background = Color::Transparent();
-    seg.selected_background = theme.colors.secondary_container;
-    seg.label_style = TextStyle{Font::FromFamily(theme.typography.family, 13.0F),
-                                theme.colors.on_surface_variant};
-    seg.selected_label = theme.colors.on_secondary_container;
-    seg.border = Border{soft_outline, 1.0F};
-    seg.selected_border = Border{soft_outline, 1.0F};
-    seg.padding = EdgeInsets::Symmetric(14.0F, 7.0F);
-    seg.minimum_height = 36.0F;
-    seg.corner_radii = CornerRadii{18.0F};
-    seg.indication = md3Indication(theme.colors.on_surface, theme);
-    seg.selected_indication = md3Indication(theme.colors.on_secondary_container, theme);
-    def.Set(seg);
-
-    ChipStyle chip = ChipStyle::Default();
-    chip.background = Color::Transparent();
-    chip.selected_background = theme.colors.secondary_container;
-    chip.label_style = TextStyle{Font::FromFamily(theme.typography.family, 12.5F),
-                                 theme.colors.on_surface_variant};
-    chip.selected_label = theme.colors.on_secondary_container;
-    chip.disabled_background = Color::Transparent();
-    chip.disabled_selected_background = disabled_bg;
-    chip.disabled_label = disabled_fg;
-    chip.disabled_selected_label = disabled_fg;
-    chip.border = Border{soft_outline, 1.0F};
-    chip.selected_border = std::nullopt;
-    chip.disabled_border = Border{withAlpha(theme.colors.on_surface, 0.12F), 1.0F};
-    chip.padding = EdgeInsets::Symmetric(12.0F, 5.0F);
-    chip.minimum_height = 30.0F;
-    chip.corner_radii = CornerRadii{15.0F};
-    chip.indication = md3Indication(theme.colors.on_surface_variant, theme);
-    chip.selected_indication = md3Indication(theme.colors.on_secondary_container, theme);
-    def.Set(chip);
-
-    NavigationPaneStyle nav = NavigationPaneStyle::Default();
-    nav.background = theme.colors.surface_container_low;
-    nav.label_style = TextStyle{
-        Font::FromFamily(theme.typography.family, 13.5F).WithWeight(FontWeight::Medium),
-        theme.colors.on_surface_variant};
-    nav.selected_content = theme.colors.on_primary_container;
-    nav.disabled_content = disabled_fg;
-    nav.indicator = theme.colors.primary_container;
-    nav.item_margin = EdgeInsets::Symmetric(0.0F, 2.0F);
-    nav.item_padding = EdgeInsets::Symmetric(14.0F, 0.0F);
-    nav.expanded_min_width = 196.0F;
-    nav.item_height = 44.0F;
-    nav.icon_size = 24.0F;
-    nav.icon_spacing = 10.0F;
-    nav.indicator_corner_radius = theme.shapes.full;
-    nav.indication = md3Indication(theme.colors.on_primary_container, theme);
-    def.Set(nav);
-
-    return def;
-}
-
-// A status colour pair. The theme has no slot for these, so they are derived
-// from its brightness: the same roles, restated for each mode.
-struct Tone {
-    Color fg;
-    Color bg;
-};
-
-enum class ToneRole { Ok, Warn, Error, Info };
-
-Tone toneOf(const ThemeSpec &theme, ToneRole role) {
-    const bool dark = theme.brightness == ThemeBrightness::Dark;
-    switch (role) {
-        case ToneRole::Ok:
-            return dark ? Tone{Color::Rgb(110, 231, 183), Color::Rgb(17, 56, 43)}
-                        : Tone{Color::Rgb(4, 120, 87), Color::Rgb(220, 252, 231)};
-        case ToneRole::Warn:
-            return dark ? Tone{Color::Rgb(252, 211, 77), Color::Rgb(59, 41, 14)}
-                        : Tone{Color::Rgb(180, 83, 9), Color::Rgb(254, 243, 199)};
-        case ToneRole::Error:
-            return dark ? Tone{Color::Rgb(253, 164, 175), Color::Rgb(67, 22, 32)}
-                        : Tone{Color::Rgb(190, 18, 60), Color::Rgb(255, 228, 230)};
-        case ToneRole::Info:
-        default:
-            return dark ? Tone{Color::Rgb(199, 210, 254), Color::Rgb(37, 47, 92)}
-                        : Tone{Color::Rgb(59, 91, 219), Color::Rgb(221, 226, 255)};
-    }
-}
-
-// ── icons ───────────────────────────────────────────────────────────────────
-//
-// One 24dp line family, recorded once per process. The strokes are white and
-// every use tints them, because a VectorAsset bakes its brush at creation time
-// and a theme switch would otherwise leave the icons the old colour.
-
-enum class Ico {
-    Logo, Overview, Providers, Routes, Logs, Plugins, Settings, Refresh, Copy, Check, Plus, Edit,
-    Trash, Probe, Search, Pause, Play, Download, Upload, Key, Eye, EyeOff, Sun, Moon, Globe, Power,
-    Sliders, ExternalLink, ChevronDown, ChevronRight, ChevronLeft, ArrowUp, ArrowDown, ArrowRight,
-    Sparkles, Alert, Info, Database, Activity, Shield, X, Count,
-};
-
-void circleAt(Path &path, float cx, float cy, float r) {
-    path.MoveTo({cx + r, cy})
-        .ArcTo({r, r}, 0.0F, ArcSize::Large, ArcDirection::Clockwise, {cx - r, cy})
-        .ArcTo({r, r}, 0.0F, ArcSize::Large, ArcDirection::Clockwise, {cx + r, cy});
-}
-
-void dotAt(Path &path, float x, float y) {
-    circleAt(path, x, y, 0.85F);
-}
-
-const std::function<void(Path &)> &shape(Ico which) {
-    static const std::array<std::function<void(Path &)>, 42> all = [] {
-        std::array<std::function<void(Path &)>, 42> out{};
-        out[static_cast<std::size_t>(Ico::Logo)] = [](Path &p) {
-            p.MoveTo({3.0F, 11.0F}).LineTo({8.0F, 11.0F})
-                .QuadraticTo({11.0F, 11.0F}, {15.0F, 7.0F}).LineTo({20.0F, 9.0F});
-            p.MoveTo({3.0F, 14.0F}).LineTo({8.0F, 14.0F})
-                .QuadraticTo({11.0F, 14.0F}, {15.0F, 17.0F})
-                .LineTo({20.0F, 12.0F}).LineTo({15.0F, 12.0F});
-        };
-        out[static_cast<std::size_t>(Ico::Overview)] = [](Path &p) {
-            p.MoveTo({4.0F, 4.0F}).LineTo({10.5F, 4.0F}).LineTo({10.5F, 10.5F}).LineTo({4.0F, 10.5F}).Close();
-            p.MoveTo({13.5F, 4.0F}).LineTo({20.0F, 4.0F}).LineTo({20.0F, 10.5F}).LineTo({13.5F, 10.5F}).Close();
-            p.MoveTo({4.0F, 13.5F}).LineTo({10.5F, 13.5F}).LineTo({10.5F, 20.0F}).LineTo({4.0F, 20.0F}).Close();
-            p.MoveTo({13.5F, 13.5F}).LineTo({20.0F, 13.5F}).LineTo({20.0F, 20.0F}).LineTo({13.5F, 20.0F}).Close();
-        };
-        out[static_cast<std::size_t>(Ico::Providers)] = [](Path &p) {
-            p.MoveTo({4.0F, 4.5F}).LineTo({20.0F, 4.5F}).LineTo({20.0F, 10.0F}).LineTo({4.0F, 10.0F}).Close();
-            p.MoveTo({4.0F, 14.0F}).LineTo({20.0F, 14.0F}).LineTo({20.0F, 19.5F}).LineTo({4.0F, 19.5F}).Close();
-            p.MoveTo({7.5F, 7.25F}).LineTo({9.5F, 7.25F});
-            p.MoveTo({7.5F, 16.75F}).LineTo({9.5F, 16.75F});
-        };
-        out[static_cast<std::size_t>(Ico::Routes)] = [](Path &p) {
-            p.MoveTo({7.0F, 7.2F}).LineTo({7.0F, 16.8F});
-            circleAt(p, 7.0F, 5.2F, 2.0F);
-            circleAt(p, 7.0F, 18.8F, 2.0F);
-            circleAt(p, 17.5F, 6.2F, 2.0F);
-            p.MoveTo({7.0F, 15.0F}).QuadraticTo({17.5F, 14.5F}, {17.5F, 8.2F});
-        };
-        out[static_cast<std::size_t>(Ico::Logs)] = [](Path &p) {
-            p.MoveTo({5.0F, 3.5F}).LineTo({19.0F, 3.5F}).LineTo({19.0F, 20.5F}).LineTo({5.0F, 20.5F}).Close();
-            p.MoveTo({8.5F, 8.5F}).LineTo({15.5F, 8.5F});
-            p.MoveTo({8.5F, 12.5F}).LineTo({15.5F, 12.5F});
-            p.MoveTo({8.5F, 16.5F}).LineTo({12.5F, 16.5F});
-        };
-        out[static_cast<std::size_t>(Ico::Plugins)] = [](Path &p) {
-            p.MoveTo({9.0F, 3.5F}).LineTo({9.0F, 9.0F}).MoveTo({15.0F, 3.5F}).LineTo({15.0F, 9.0F})
-                .MoveTo({6.0F, 9.0F}).LineTo({18.0F, 9.0F}).LineTo({18.0F, 14.5F})
-                .QuadraticTo({18.0F, 20.5F}, {12.0F, 20.5F}).QuadraticTo({6.0F, 20.5F}, {6.0F, 14.5F})
-                .Close();
-        };
-        out[static_cast<std::size_t>(Ico::Settings)] = [](Path &p) {
-            p.MoveTo({4.0F, 7.5F}).LineTo({7.0F, 7.5F}).MoveTo({11.0F, 7.5F}).LineTo({20.0F, 7.5F});
-            circleAt(p, 9.0F, 7.5F, 2.0F);
-            p.MoveTo({4.0F, 16.5F}).LineTo({13.0F, 16.5F}).MoveTo({17.0F, 16.5F}).LineTo({20.0F, 16.5F});
-            circleAt(p, 15.0F, 16.5F, 2.0F);
-        };
-        out[static_cast<std::size_t>(Ico::Refresh)] = [](Path &p) {
-            p.MoveTo({20.0F, 12.0F}).ArcTo({8.0F, 8.0F}, 0.0F, ArcSize::Large,
-                                            ArcDirection::Clockwise, {4.0F, 12.0F});
-            p.MoveTo({4.0F, 12.0F}).LineTo({4.0F, 6.5F}).MoveTo({4.0F, 12.0F}).LineTo({9.5F, 12.0F});
-        };
-        out[static_cast<std::size_t>(Ico::Copy)] = [](Path &p) {
-            p.MoveTo({9.0F, 9.0F}).LineTo({19.0F, 9.0F}).LineTo({19.0F, 20.0F}).LineTo({9.0F, 20.0F}).Close();
-            p.MoveTo({15.0F, 9.0F}).LineTo({15.0F, 4.0F}).LineTo({5.0F, 4.0F}).LineTo({5.0F, 15.0F})
-                .LineTo({9.0F, 15.0F});
-        };
-        out[static_cast<std::size_t>(Ico::Check)] = [](Path &p) {
-            p.MoveTo({4.5F, 12.5F}).LineTo({9.5F, 17.5F}).LineTo({19.5F, 6.5F});
-        };
-        out[static_cast<std::size_t>(Ico::Plus)] = [](Path &p) {
-            p.MoveTo({12.0F, 5.0F}).LineTo({12.0F, 19.0F}).MoveTo({5.0F, 12.0F}).LineTo({19.0F, 12.0F});
-        };
-        out[static_cast<std::size_t>(Ico::Edit)] = [](Path &p) {
-            p.MoveTo({4.0F, 20.0F}).LineTo({4.0F, 15.5F}).LineTo({15.5F, 4.0F}).LineTo({20.0F, 8.5F})
-                .LineTo({8.5F, 20.0F}).Close();
-        };
-        out[static_cast<std::size_t>(Ico::Trash)] = [](Path &p) {
-            p.MoveTo({4.0F, 7.0F}).LineTo({20.0F, 7.0F}).MoveTo({9.0F, 7.0F}).LineTo({9.0F, 4.0F})
-                .LineTo({15.0F, 4.0F}).LineTo({15.0F, 7.0F});
-            p.MoveTo({6.0F, 7.0F}).LineTo({7.0F, 20.0F}).LineTo({17.0F, 20.0F}).LineTo({18.0F, 7.0F});
-        };
-        out[static_cast<std::size_t>(Ico::Probe)] = [](Path &p) {
-            p.MoveTo({12.0F, 3.0F}).LineTo({12.0F, 8.0F}).MoveTo({12.0F, 16.0F}).LineTo({12.0F, 21.0F})
-                .MoveTo({3.0F, 12.0F}).LineTo({8.0F, 12.0F}).MoveTo({16.0F, 12.0F}).LineTo({21.0F, 12.0F});
-            p.MoveTo({16.0F, 8.0F}).LineTo({16.0F, 16.0F}).LineTo({8.0F, 16.0F}).LineTo({8.0F, 8.0F}).Close();
-        };
-        out[static_cast<std::size_t>(Ico::Search)] = [](Path &p) {
-            p.MoveTo({17.0F, 10.5F}).ArcTo({7.0F, 7.0F}, 0.0F, ArcSize::Large,
-                                            ArcDirection::Clockwise, {3.0F, 10.5F});
-            p.MoveTo({3.0F, 10.5F}).ArcTo({7.0F, 7.0F}, 0.0F, ArcSize::Large,
-                                           ArcDirection::Clockwise, {17.0F, 10.5F});
-            p.MoveTo({15.5F, 15.5F}).LineTo({21.0F, 21.0F});
-        };
-        out[static_cast<std::size_t>(Ico::Pause)] = [](Path &p) {
-            p.MoveTo({9.0F, 5.0F}).LineTo({9.0F, 19.0F}).MoveTo({15.0F, 5.0F}).LineTo({15.0F, 19.0F});
-        };
-        out[static_cast<std::size_t>(Ico::Play)] = [](Path &p) {
-            p.MoveTo({7.0F, 4.5F}).LineTo({19.0F, 12.0F}).LineTo({7.0F, 19.5F}).Close();
-        };
-        out[static_cast<std::size_t>(Ico::Download)] = [](Path &p) {
-            p.MoveTo({12.0F, 3.5F}).LineTo({12.0F, 15.0F}).MoveTo({7.5F, 10.5F}).LineTo({12.0F, 15.0F})
-                .LineTo({16.5F, 10.5F});
-            p.MoveTo({4.0F, 20.0F}).LineTo({20.0F, 20.0F});
-        };
-        out[static_cast<std::size_t>(Ico::Upload)] = [](Path &p) {
-            p.MoveTo({12.0F, 15.0F}).LineTo({12.0F, 3.5F}).MoveTo({7.5F, 8.0F}).LineTo({12.0F, 3.5F})
-                .LineTo({16.5F, 8.0F});
-            p.MoveTo({4.0F, 20.0F}).LineTo({20.0F, 20.0F});
-        };
-        out[static_cast<std::size_t>(Ico::Key)] = [](Path &p) {
-            p.MoveTo({14.0F, 10.0F}).ArcTo({4.0F, 4.0F}, 0.0F, ArcSize::Large,
-                                            ArcDirection::Clockwise, {6.0F, 10.0F});
-            p.MoveTo({6.0F, 10.0F}).ArcTo({4.0F, 4.0F}, 0.0F, ArcSize::Large,
-                                           ArcDirection::Clockwise, {14.0F, 10.0F});
-            p.MoveTo({13.0F, 13.0F}).LineTo({20.5F, 20.5F}).MoveTo({17.5F, 17.5F}).LineTo({15.5F, 19.5F});
-        };
-        out[static_cast<std::size_t>(Ico::Eye)] = [](Path &p) {
-            p.MoveTo({2.5F, 12.0F}).QuadraticTo({12.0F, 3.5F}, {21.5F, 12.0F})
-                .QuadraticTo({12.0F, 20.5F}, {2.5F, 12.0F}).Close();
-            dotAt(p, 12.0F, 12.0F);
-        };
-        out[static_cast<std::size_t>(Ico::EyeOff)] = [](Path &p) {
-            p.MoveTo({3.0F, 12.0F}).QuadraticTo({12.0F, 4.5F}, {21.0F, 12.0F});
-            p.MoveTo({3.5F, 20.5F}).LineTo({20.5F, 3.5F});
-        };
-        out[static_cast<std::size_t>(Ico::Sun)] = [](Path &p) {
-            p.MoveTo({17.0F, 12.0F}).ArcTo({5.0F, 5.0F}, 0.0F, ArcSize::Large,
-                                            ArcDirection::Clockwise, {7.0F, 12.0F});
-            p.MoveTo({7.0F, 12.0F}).ArcTo({5.0F, 5.0F}, 0.0F, ArcSize::Large,
-                                           ArcDirection::Clockwise, {17.0F, 12.0F});
-            p.MoveTo({12.0F, 2.5F}).LineTo({12.0F, 5.0F}).MoveTo({12.0F, 19.0F}).LineTo({12.0F, 21.5F})
-                .MoveTo({2.5F, 12.0F}).LineTo({5.0F, 12.0F}).MoveTo({19.0F, 12.0F}).LineTo({21.5F, 12.0F});
-        };
-        out[static_cast<std::size_t>(Ico::Moon)] = [](Path &p) {
-            p.MoveTo({20.0F, 14.5F}).QuadraticTo({9.5F, 20.0F}, {4.5F, 9.5F})
-                .QuadraticTo({9.0F, 4.0F}, {13.0F, 4.0F}).QuadraticTo({9.5F, 11.0F}, {20.0F, 14.5F})
-                .Close();
-        };
-        out[static_cast<std::size_t>(Ico::Globe)] = [](Path &p) {
-            p.MoveTo({20.0F, 12.0F}).ArcTo({8.0F, 8.0F}, 0.0F, ArcSize::Large,
-                                            ArcDirection::Clockwise, {4.0F, 12.0F});
-            p.MoveTo({4.0F, 12.0F}).ArcTo({8.0F, 8.0F}, 0.0F, ArcSize::Large,
-                                           ArcDirection::Clockwise, {20.0F, 12.0F});
-            p.MoveTo({12.0F, 4.0F}).QuadraticTo({6.5F, 12.0F}, {12.0F, 20.0F})
-                .QuadraticTo({17.5F, 12.0F}, {12.0F, 4.0F});
-            p.MoveTo({4.5F, 12.0F}).LineTo({19.5F, 12.0F});
-        };
-        out[static_cast<std::size_t>(Ico::Power)] = [](Path &p) {
-            p.MoveTo({17.3F, 7.7F})
-                .ArcTo({7.5F, 7.5F}, 0.0F, ArcSize::Large, ArcDirection::Clockwise, {6.7F, 7.7F});
-            p.MoveTo({12.0F, 3.0F}).LineTo({12.0F, 11.5F});
-        };
-        out[static_cast<std::size_t>(Ico::Sliders)] = [](Path &p) {
-            p.MoveTo({5.5F, 4.0F}).LineTo({5.5F, 7.0F}).MoveTo({5.5F, 11.0F}).LineTo({5.5F, 20.0F});
-            circleAt(p, 5.5F, 9.0F, 2.0F);
-            p.MoveTo({12.0F, 4.0F}).LineTo({12.0F, 13.0F}).MoveTo({12.0F, 17.0F}).LineTo({12.0F, 20.0F});
-            circleAt(p, 12.0F, 15.0F, 2.0F);
-            p.MoveTo({18.5F, 4.0F}).LineTo({18.5F, 6.5F}).MoveTo({18.5F, 10.5F}).LineTo({18.5F, 20.0F});
-            circleAt(p, 18.5F, 8.5F, 2.0F);
-        };
-        out[static_cast<std::size_t>(Ico::ExternalLink)] = [](Path &p) {
-            p.MoveTo({13.0F, 4.0F}).LineTo({20.0F, 4.0F}).LineTo({20.0F, 11.0F});
-            p.MoveTo({20.0F, 4.0F}).LineTo({11.0F, 13.0F});
-            p.MoveTo({18.0F, 14.5F}).LineTo({18.0F, 20.0F}).LineTo({4.0F, 20.0F}).LineTo({4.0F, 6.0F})
-                .LineTo({9.5F, 6.0F});
-        };
-        out[static_cast<std::size_t>(Ico::ChevronDown)] = [](Path &p) {
-            p.MoveTo({6.0F, 9.5F}).LineTo({12.0F, 15.5F}).LineTo({18.0F, 9.5F});
-        };
-        out[static_cast<std::size_t>(Ico::ChevronRight)] = [](Path &p) {
-            p.MoveTo({9.5F, 6.0F}).LineTo({15.5F, 12.0F}).LineTo({9.5F, 18.0F});
-        };
-        out[static_cast<std::size_t>(Ico::ChevronLeft)] = [](Path &p) {
-            p.MoveTo({14.5F, 6.0F}).LineTo({8.5F, 12.0F}).LineTo({14.5F, 18.0F});
-        };
-        out[static_cast<std::size_t>(Ico::ArrowUp)] = [](Path &p) {
-            p.MoveTo({12.0F, 19.0F}).LineTo({12.0F, 5.0F}).MoveTo({6.0F, 11.0F}).LineTo({12.0F, 5.0F})
-                .LineTo({18.0F, 11.0F});
-        };
-        out[static_cast<std::size_t>(Ico::ArrowDown)] = [](Path &p) {
-            p.MoveTo({12.0F, 5.0F}).LineTo({12.0F, 19.0F}).MoveTo({6.0F, 13.0F}).LineTo({12.0F, 19.0F})
-                .LineTo({18.0F, 13.0F});
-        };
-        out[static_cast<std::size_t>(Ico::ArrowRight)] = [](Path &p) {
-            p.MoveTo({4.0F, 12.0F}).LineTo({19.0F, 12.0F}).MoveTo({13.5F, 6.5F}).LineTo({19.0F, 12.0F})
-                .LineTo({13.5F, 17.5F});
-        };
-        out[static_cast<std::size_t>(Ico::Sparkles)] = [](Path &p) {
-            p.MoveTo({10.0F, 3.0F}).LineTo({12.0F, 8.0F}).LineTo({17.0F, 10.0F}).LineTo({12.0F, 12.0F})
-                .LineTo({10.0F, 17.0F}).LineTo({8.0F, 12.0F}).LineTo({3.0F, 10.0F}).LineTo({8.0F, 8.0F})
-                .Close();
-            p.MoveTo({17.5F, 14.5F}).LineTo({18.5F, 17.5F}).LineTo({21.5F, 18.5F}).LineTo({18.5F, 19.5F})
-                .LineTo({17.5F, 22.5F}).LineTo({16.5F, 19.5F}).LineTo({13.5F, 18.5F}).LineTo({16.5F, 17.5F})
-                .Close();
-        };
-        out[static_cast<std::size_t>(Ico::Alert)] = [](Path &p) {
-            p.MoveTo({12.0F, 3.0F}).LineTo({22.0F, 20.5F}).LineTo({2.0F, 20.5F}).Close();
-            p.MoveTo({12.0F, 9.0F}).LineTo({12.0F, 14.5F});
-            dotAt(p, 12.0F, 17.5F);
-        };
-        out[static_cast<std::size_t>(Ico::Info)] = [](Path &p) {
-            p.MoveTo({20.0F, 12.0F}).ArcTo({8.0F, 8.0F}, 0.0F, ArcSize::Large,
-                                            ArcDirection::Clockwise, {4.0F, 12.0F});
-            p.MoveTo({4.0F, 12.0F}).ArcTo({8.0F, 8.0F}, 0.0F, ArcSize::Large,
-                                           ArcDirection::Clockwise, {20.0F, 12.0F});
-            p.MoveTo({12.0F, 11.0F}).LineTo({12.0F, 16.5F});
-            dotAt(p, 12.0F, 7.5F);
-        };
-        out[static_cast<std::size_t>(Ico::Database)] = [](Path &p) {
-            p.MoveTo({4.0F, 6.0F}).LineTo({4.0F, 18.0F}).QuadraticTo({12.0F, 22.0F}, {20.0F, 18.0F})
-                .LineTo({20.0F, 6.0F});
-            p.MoveTo({4.0F, 6.0F}).QuadraticTo({12.0F, 10.0F}, {20.0F, 6.0F})
-                .QuadraticTo({12.0F, 2.0F}, {4.0F, 6.0F});
-            p.MoveTo({4.0F, 12.0F}).QuadraticTo({12.0F, 16.0F}, {20.0F, 12.0F});
-        };
-        out[static_cast<std::size_t>(Ico::Activity)] = [](Path &p) {
-            p.MoveTo({2.5F, 12.5F}).LineTo({7.0F, 12.5F}).LineTo({9.5F, 5.0F}).LineTo({14.0F, 19.0F})
-                .LineTo({16.5F, 12.5F}).LineTo({21.5F, 12.5F});
-        };
-        out[static_cast<std::size_t>(Ico::Shield)] = [](Path &p) {
-            p.MoveTo({12.0F, 2.5F}).LineTo({20.0F, 6.0F}).LineTo({20.0F, 12.0F})
-                .QuadraticTo({20.0F, 19.0F}, {12.0F, 21.5F})
-                .QuadraticTo({4.0F, 19.0F}, {4.0F, 12.0F}).LineTo({4.0F, 6.0F}).Close();
-        };
-        out[static_cast<std::size_t>(Ico::X)] = [](Path &p) {
-            p.MoveTo({6.0F, 6.0F}).LineTo({18.0F, 18.0F}).MoveTo({18.0F, 6.0F}).LineTo({6.0F, 18.0F});
-        };
-        return out;
-    }();
-    return all[static_cast<std::size_t>(which)];
-}
-
-// One 24dp asset per glyph, recorded once.
-//
-// shortcut: every glyph draws at its 24dp ink size; `glyph()`'s size argument
-// only bounds the node, it does not scale the strokes. Assets built with a
-// custom intrinsic size, a view-box/intrinsic pair, or a builder transform all
-// painted nothing, so scaling stays out until the framework behaviour is known.
-const VectorAsset &icon(Ico which) {
-    static const std::array<VectorAsset, 42> all = [] {
-        const auto draw_of = [](const std::function<void(Path &)> &draw) {
-            return VectorAsset::Create({24.0F, 24.0F}, [draw](VectorBuilder &builder) {
-                Path path;
-                draw(path);
-                builder.StrokePath(std::move(path), Color::White(),
-                                   StrokeStyle{.width = 1.75F, .cap = StrokeCap::Round,
-                                               .join = StrokeJoin::Round});
-            });
-        };
-        std::array<VectorAsset, 42> out{};
-        for (std::size_t i = 0; i < static_cast<std::size_t>(Ico::Count); ++i) {
-            out[i] = draw_of(shape(static_cast<Ico>(i)));
-        }
-        return out;
-    }();
-    return all[static_cast<std::size_t>(which)];
-}
-
-// A tinted 16dp or 20dp icon. The asset strokes are white, so one asset serves
-// both themes and the tint is what colours it.
-//
-// An Image node with a tight Frame, the same path the sidebar navigation icons
-// take. A Canvas plus DrawImage recorded nothing for a VectorAsset here, which
-// left every glyph as an empty box; DrawRect in the same painter did draw, so
-// the painter ran and only the vector image was dropped.
-View glyph(Ico which, float size, Color color) {
-    // Bare Image, no Frame and no fit: those variants measured it to nothing in
-    // the KPI tile headers. The caller's box decides where it sits; `size` is
-    // kept for the layout contract only (see the shortcut note above).
-    (void)size;
-    return Image(ImageVariant{icon(which)}).Tint(color);
-}
-
-// ── MD3 button emphasis hierarchy & surfaces ────────────────────────────────
-
-[[huxerui::composable]]
-View TonalBtn(View button, bool compact = false) {
-    const ThemeSpec &theme = UseTheme();
-    ButtonStyle style;
-    style.background = theme.colors.secondary_container;
-    style.label_style = TextStyle{
-        Font::FromFamily(theme.typography.family, compact ? 13.0F : 13.5F)
-            .WithWeight(FontWeight::Medium),
-        theme.colors.on_secondary_container};
-    style.disabled_background = withAlpha(theme.colors.on_surface, 0.08F);
-    style.disabled_label = withAlpha(theme.colors.on_surface, 0.38F);
-    style.padding = compact ? EdgeInsets::Symmetric(12.0F, 6.0F)
-                            : EdgeInsets::Symmetric(16.0F, 8.0F);
-    style.minimum_width = 0.0F;
-    style.minimum_height = compact ? 32.0F : 36.0F;
-    style.corner_radii = CornerRadii{18.0F};
-    style.indication = md3Indication(theme.colors.on_secondary_container, theme);
-    return ProvideEnvironment(std::move(style), std::move(button));
-}
-
-[[huxerui::composable]]
-View OutlinedBtn(View button, bool compact = false) {
-    const ThemeSpec &theme = UseTheme();
-    ButtonStyle style;
-    style.background = Color::Transparent();
-    style.label_style = TextStyle{
-        Font::FromFamily(theme.typography.family, compact ? 13.0F : 13.5F)
-            .WithWeight(FontWeight::Medium),
-        theme.colors.on_surface};
-    style.disabled_background = Color::Transparent();
-    style.disabled_label = withAlpha(theme.colors.on_surface, 0.38F);
-    style.padding = compact ? EdgeInsets::Symmetric(12.0F, 6.0F)
-                            : EdgeInsets::Symmetric(16.0F, 8.0F);
-    style.minimum_width = 0.0F;
-    style.minimum_height = compact ? 32.0F : 36.0F;
-    style.corner_radii = CornerRadii{18.0F};
-    style.indication = md3Indication(theme.colors.on_surface, theme);
-    View outlined = button;
-    outlined = std::move(outlined).With(CornerRadius(18.0F),
-                                        Border{.color = outlineSubtle(theme), .width = 1.0F});
-    return ProvideEnvironment(std::move(style), std::move(outlined));
-}
-
-[[huxerui::composable]]
-View TextBtn(View button, bool muted = false) {
-    const ThemeSpec &theme = UseTheme();
-    const Color fg = muted ? theme.colors.on_surface_variant : theme.colors.primary;
-    ButtonStyle style;
-    style.background = Color::Transparent();
-    style.label_style = TextStyle{
-        Font::FromFamily(theme.typography.family, 13.0F).WithWeight(FontWeight::Medium), fg};
-    style.disabled_background = Color::Transparent();
-    style.disabled_label = withAlpha(theme.colors.on_surface, 0.38F);
-    style.padding = EdgeInsets::Symmetric(10.0F, 6.0F);
-    style.minimum_width = 0.0F;
-    style.minimum_height = 32.0F;
-    style.corner_radii = CornerRadii{16.0F};
-    style.indication = md3Indication(fg, theme);
-    return ProvideEnvironment(std::move(style), std::move(button));
-}
-
-[[huxerui::composable]]
-View DangerBtn(View button, bool filled_tonal = false) {
-    const ThemeSpec &theme = UseTheme();
-    const Tone err = toneOf(theme, ToneRole::Error);
-    ButtonStyle style;
-    style.background = filled_tonal ? err.bg : Color::Transparent();
-    style.label_style = TextStyle{
-        Font::FromFamily(theme.typography.family, 13.0F).WithWeight(FontWeight::Medium), err.fg};
-    style.disabled_background = Color::Transparent();
-    style.disabled_label = withAlpha(theme.colors.on_surface, 0.38F);
-    style.padding = filled_tonal ? EdgeInsets::Symmetric(14.0F, 7.0F)
-                                 : EdgeInsets::Symmetric(10.0F, 6.0F);
-    style.minimum_width = 0.0F;
-    style.minimum_height = filled_tonal ? 36.0F : 32.0F;
-    style.corner_radii = CornerRadii{18.0F};
-    style.indication = md3Indication(err.fg, theme);
-    return ProvideEnvironment(std::move(style), std::move(button));
-}
-
-[[huxerui::composable]]
-View SearchField(State<TextEditingValue> value, std::string placeholder,
-                 std::function<void(const TextEditingValue &)> on_changed) {
-    const ThemeSpec &theme = UseTheme();
-    TextFieldStyle style = TextFieldStyle::Default();
-    style.variant = TextFieldVariant::Outlined;
-    style.show_label = false;
-    style.outlined.background = theme.colors.surface_container_low;
-    style.outlined.border = outlineSubtle(theme);
-    style.outlined.hovered_border = theme.colors.on_surface_variant;
-    style.outlined.focused_border = theme.colors.primary;
-    style.outlined.corner_radii = CornerRadii{21.0F};
-    style.outlined.minimum_height = 40.0F;
-    style.text_style = TextStyle{Font::FromFamily(theme.typography.family, 13.5F),
-                                 theme.colors.on_surface};
-    style.placeholder_style = TextStyle{Font::FromFamily(theme.typography.family, 13.5F),
-                                        theme.colors.on_surface_variant};
-    style.padding = EdgeInsets::Symmetric(12.0F, 8.0F);
-    style.leading_icon = theme.colors.on_surface_variant;
-    style.leading_icon_size = 24.0F;
-    style.icon_spacing = 6.0F;
-    style.caret = theme.colors.primary;
-    style.selection = withAlpha(theme.colors.primary, 0.28F);
-    return ProvideEnvironment(
-        std::move(style),
-        TextField(value)
-            .LeadingIcon(ImageVariant{icon(Ico::Search)})
-            .Placeholder(std::move(placeholder))
-            .OnChanged(std::move(on_changed)));
-}
-
-// ── shared pieces ───────────────────────────────────────────────────────────
-
-View Busy(std::string label) {
-    return Row {
-        ProgressCircle(),
-        Text(std::move(label), TextRole::Label),
-    }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center));
-}
-
-// 13.5dp body text on the surface colour: the default for a row of data.
-[[huxerui::composable]]
-View Body(std::string text, std::optional<Color> color = std::nullopt) {
-    const ThemeSpec &theme = UseTheme();
-    return Text(std::move(text), TextRole::Body)
-        .With(Foreground(color.value_or(theme.colors.on_surface)));
-}
-
-// Identifiers, model names, URLs and numbers: monospace so digits line up in a
-// column and a slug never reads as prose.
-[[huxerui::composable]]
-View Mono(std::string text, float size = 12.5F, std::optional<Color> color = std::nullopt) {
-    const ThemeSpec &theme = UseTheme();
-    return Text(std::move(text), TextRole::Body)
-        .Style(TextStyle{.font = Font::Monospace(size),
-                         .foreground = color.value_or(theme.colors.on_surface)});
-}
-
-[[huxerui::composable]]
-View Caption(std::string text) {
-    const ThemeSpec &theme = UseTheme();
-    return Text(std::move(text), TextRole::Label)
-        .With(Foreground(theme.colors.on_surface_variant));
-}
-
-[[huxerui::composable]]
-View ErrorText(std::string text) {
-    // By value. A composable is called later than its call site, so a
-    // `string_view` over a temporary (every `std::format` result) is already
-    // dangling when the text is built, and the garbage reaches HuxerUI's UTF-8
-    // check and unmounts the window.
-    const ThemeSpec &theme = UseTheme();
-    return Text(std::move(text), TextRole::Label).With(Foreground(theme.colors.error));
-}
-
-// The one card shape: low tonal tier, 16dp radius, and subtle 1px outline.
-[[huxerui::composable]]
-View Card(View content) {
-    const ThemeSpec &theme = UseTheme();
-    View styled = content;
-    return std::move(styled).With(Padding(18.0F), Background(theme.colors.surface_container_low),
-                                  CornerRadius(theme.shapes.large),
-                                  Border{.color = outlineSubtle(theme), .width = 1.0F});
-}
-
-// MD3 Dialog surface: elevated container tier, 24dp radius, generous 24dp pad.
-[[huxerui::composable]]
-View DialogCard(View content) {
-    const ThemeSpec &theme = UseTheme();
-    const bool dark = theme.brightness == ThemeBrightness::Dark;
-    View styled = content;
-    return std::move(styled).With(
-        Padding(24.0F),
-        Background(dark ? theme.colors.surface_container_high : theme.colors.surface_container_low),
-        CornerRadius(theme.shapes.extra_large),
-        Shadow{Color::Rgb(0, 0, 0, dark ? 0.42F : 0.14F), {0.0F, 6.0F}, 20.0F, 0.0F},
-        Border{.color = outlineSubtle(theme), .width = 1.0F});
-}
-
-// A nested block inside a card: the next surface tier up, no border.
-[[huxerui::composable]]
-View TonalCard(View content, bool highlight = false) {
-    const ThemeSpec &theme = UseTheme();
-    View styled = content;
-    return std::move(styled).With(Padding(14.0F),
-                                  Background(highlight ? theme.colors.primary_container
-                                                       : theme.colors.surface_container),
-                                  CornerRadius(theme.shapes.medium));
-}
-
-// A status capsule.
-[[huxerui::composable]]
-View BadgePill(std::string label, ToneRole role = ToneRole::Info, bool dot = false) {
-    const ThemeSpec &theme = UseTheme();
-    const Tone tone = toneOf(theme, role);
-    Views parts;
-    if (dot) {
-        parts.Add(Canvas([tone](PaintContext &paint, Size size) {
-            paint.DrawCircle({size.width / 2.0F, size.height / 2.0F}, size.width / 2.0F, tone.fg);
-        }).With(Frame{.width = 6.0F, .height = 6.0F}));
-    }
-    parts.Add(Text(std::move(label), TextRole::Label)
-                  .Style(TextStyle{.font = Font::System(12.0F).WithWeight(FontWeight::Medium),
-                                   .foreground = tone.fg}));
-    return Row {
-        std::move(parts),
-    }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center),
-           Padding(EdgeInsets::Symmetric(10.0F, 3.5F)), Background(tone.bg),
-           CornerRadius(theme.shapes.full));
-}
-
-// A label/value line with the label muted, used inside every detail panel.
-[[huxerui::composable]]
-View FactRow(std::string label, std::string value, bool danger = false) {
-    const ThemeSpec &theme = UseTheme();
-    return Row {
-        Text(std::move(label), TextRole::Label)
-            .With(Foreground(theme.colors.on_surface_variant), Frame{.width = 128.0F}),
-        Mono(std::move(value), 12.5F,
-             danger ? theme.colors.error : theme.colors.on_surface)
-            .With(Grow()),
-    }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center));
-}
-
-[[huxerui::composable]]
-View SectionTitle(std::string title, std::string note = {}) {
-    const ThemeSpec &theme = UseTheme();
-    return Column {
-        Text(std::move(title), TextRole::Title)
-            .Style(TextStyle{.font = Font::System(16.0F).WithWeight(FontWeight::SemiBold),
-                             .foreground = theme.colors.on_surface}),
-        note.empty() ? View{}
-                     : Text(std::move(note), TextRole::Label)
-                           .Style(TextStyle{.font = Font::System(12.5F),
-                                            .foreground = theme.colors.on_surface_variant}),
-    }.With(Spacing(2.0F), CrossAlign(CrossAxisAlignment::Stretch));
-}
-
-// The page headline: one per page, larger than any card title so the eye lands
-// on it before the content.
-[[huxerui::composable]]
-View PageHeadline(std::string title, std::string subtitle) {
-    const ThemeSpec &theme = UseTheme();
-    return Column {
-        Text(std::move(title), TextRole::Title)
-            .Style(TextStyle{.font = Font::System(22.0F).WithWeight(FontWeight::SemiBold),
-                             .foreground = theme.colors.on_surface}),
-        subtitle.empty() ? View{}
-                         : Text(std::move(subtitle), TextRole::Body)
-                               .With(Foreground(theme.colors.on_surface_variant)),
-    }.With(Spacing(3.0F), CrossAlign(CrossAxisAlignment::Stretch));
-}
-
-// A KPI tile: label, big number, note, and an icon in a tonal circle.
-[[huxerui::composable]]
-View StatTile(std::string label, std::string value, std::string note, Ico which,
-              bool danger = false, View footer = {}) {
-    const ThemeSpec &theme = UseTheme();
-    return Column {
-        Row {
-            Text(std::move(label), TextRole::Label)
-                .Style(TextStyle{.font = Font::System(12.5F).WithWeight(FontWeight::Medium),
-                                 .foreground = theme.colors.on_surface_variant})
-                .With(Grow()),
-            Row { glyph(which, 18.0F, theme.colors.on_primary_container) }
-                .With(Frame{.width = 34.0F, .height = 34.0F},
-                      MainAlign(MainAxisAlignment::Center),
-                      CrossAlign(CrossAxisAlignment::Center),
-                      Background(theme.colors.primary_container),
-                      CornerRadius(theme.shapes.full)),
-        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
-        Text(std::move(value), TextRole::Title)
-            .Style(TextStyle{.font = Font::System(24.0F).WithWeight(FontWeight::SemiBold),
-                             .foreground = danger ? theme.colors.error : theme.colors.on_surface}),
-        Text(std::move(note), TextRole::Label)
-            .Style(TextStyle{.font = Font::System(12.0F),
-                             .foreground = theme.colors.on_surface_variant}),
-        std::move(footer),
-    }.With(Spacing(5.0F), CrossAlign(CrossAxisAlignment::Stretch), Padding(16.0F),
-           Background(theme.colors.surface_container_low), CornerRadius(theme.shapes.large),
-           Border{.color = outlineSubtle(theme), .width = 1.0F});
-}
-
-// Nothing to show, and what to do about it.
-[[huxerui::composable]]
-View EmptyState(Ico which, std::string title, std::string description, View action = {}) {
-    const ThemeSpec &theme = UseTheme();
-    return Column {
-        Row {
-            Row { glyph(which, 22.0F, theme.colors.on_primary_container) }
-                .With(Frame{.width = 48.0F, .height = 48.0F},
-                      MainAlign(MainAxisAlignment::Center),
-                      CrossAlign(CrossAxisAlignment::Center)),
-        }.With(Background(theme.colors.primary_container), CornerRadius(theme.shapes.large)),
-        Text(std::move(title), TextRole::Title)
-            .Style(TextStyle{.font = Font::System(16.0F).WithWeight(FontWeight::SemiBold),
-                             .foreground = theme.colors.on_surface}),
-        Text(std::move(description), TextRole::Body)
-            .With(Foreground(theme.colors.on_surface_variant)),
-        action,
-    }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center), Padding(24.0F));
-}
 
 // The key is asked for once, in place, rather than behind a dialog: the page
 // underneath is already drawn and only its data is missing.
 [[huxerui::composable]]
 View KeyPrompt(State<std::string> key, std::function<void()> on_connected, std::string message) {
+    const ThemeSpec &theme = UseTheme();
     auto input = UseState(TextEditingValue::FromText(""));
-    return Card(Column {
-        Text(tr({"Gateway key required", "需要网关密钥"}), TextRole::Title),
-        Text(std::string{message}, TextRole::Label),
-        TextField(input).Secure(true).Label(tr({"Gateway API key", "网关密钥"})).OnChanged(
-            [input](const TextEditingValue &value) { input = value; }),
+    auto reveal = UseState(false);
+    return Column {
+        Spacer(),
         Row {
-            Button(tr({"Connect", "连接"})).With(Enabled(!input->text.empty())).OnClick([=] {
-                key = input->text;
-                input = TextEditingValue::FromText("");
-                on_connected();
-            }),
-        },
-    }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)));
+            Spacer(),
+            AccentCard(Column {
+                Row {
+                    Row {
+                        glyph(Ico::Logo, 22.0F, theme.colors.on_primary),
+                    }
+                        .With(Frame{.width = 36.0F, .height = 36.0F},
+                              MainAlign(MainAxisAlignment::Center),
+                              CrossAlign(CrossAxisAlignment::Center),
+                              Background(theme.colors.primary),
+                              CornerRadius(theme.shapes.medium)),
+                    Spacer().With(Grow()),
+                },
+                Text(tr({"Connect to Gale gateway", "连接到 Gale 网关"}), TextRole::Title)
+                    .Style(TextStyle{.font = Font::System(20.0F).WithWeight(FontWeight::SemiBold),
+                                     .foreground = theme.colors.on_surface}),
+                Caption(std::string{message}),
+                TextField(input)
+                    .Secure(!reveal.Get())
+                    .Label(tr({"Gateway API key", "网关密钥"}))
+                    .TrailingIcon(ImageVariant{icon(reveal.Get() ? Ico::EyeOff : Ico::Eye)},
+                                  reveal.Get() ? tr({"Hide key", "隐藏密钥"})
+                                               : tr({"Show key", "显示密钥"}))
+                    .OnTrailingIconClick([reveal] { reveal = !reveal.Get(); })
+                    .OnChanged([input](const TextEditingValue &value) { input = value; }),
+                Button(tr({"Connect", "连接"}))
+                    .With(Enabled(!input->text.empty()), Align(HorizontalAlignment::Stretch))
+                    .OnClick([=] {
+                        key = input->text;
+                        input = TextEditingValue::FromText("");
+                        on_connected();
+                    }),
+                Caption(tr({"Check or reset server.api_key in your config file if needed.",
+                            "可在配置文件 server.api_key 中查看或修改密钥。"})),
+            }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch)))
+                .With(Frame{.width = 460.0F, .max_width = 460.0F}),
+            Spacer(),
+        }.With(CrossAlign(CrossAxisAlignment::Center)),
+        Spacer(),
+    }.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch));
 }
 
 // ── overview ───────────────────────────────────────────────────────────────
@@ -1328,8 +461,6 @@ View TrafficPanel(const Overview &overview, std::function<void()> on_details = {
     const Color fill = theme.colors.primary;
     const Color mark = toneOf(theme, ToneRole::Warn).fg;
     const Color label = theme.colors.on_surface_variant;
-    const Color tooltip_background = theme.colors.on_surface;
-    const Color tooltip_foreground = theme.colors.surface;
     auto hovered = UseState<std::size_t>(std::numeric_limits<std::size_t>::max());
 
     std::uint64_t requests = 0;
@@ -1344,8 +475,7 @@ View TrafficPanel(const Overview &overview, std::function<void()> on_details = {
     // and zero at the baseline, which is what makes a bar's height readable as
     // a number rather than only as a comparison.
     View chart = Canvas([buckets = overview.hourly, peak = trendPeak(overview.hourly), grid,
-                         fill, mark, label, selected = hovered.Get(),
-                         tooltip_background, tooltip_foreground](PaintContext &paint, Size size) {
+                         fill, mark, label, selected = hovered.Get()](PaintContext &paint, Size size) {
         if (size.width < 60.0F || size.height < 40.0F) {
             return;
         }
@@ -1377,25 +507,25 @@ View TrafficPanel(const Overview &overview, std::function<void()> on_details = {
         const auto height_of = [plot_h, peak](std::uint64_t value) {
             return plot_h * static_cast<float>(value) / static_cast<float>(peak);
         };
-        // A vertical gradient rather than a flat fill: the column reads as a
-        // quantity that thins out toward the baseline instead of as a block of
-        // colour competing with the buttons around it.
-        const LinearGradient wash{
-            .start = {0.0F, 0.0F},
-            .end = {0.0F, 1.0F},
-            .stops = {{0.0F, fill}, {1.0F, Color{fill.red, fill.green, fill.blue, 0.45F}}},
-        };
         std::size_t tallest = 0;
         for (std::size_t i = 1; i < buckets.size(); ++i) {
             if (buckets[i].requests > buckets[tallest].requests) {
                 tallest = i;
             }
         }
+        const bool any_hover = selected < buckets.size();
         for (std::size_t i = 0; i < buckets.size(); ++i) {
             const float x = slot * static_cast<float>(i) + (slot - bar_w) / 2.0F;
             const float h = std::max(1.0F, height_of(buckets[i].requests));
-            paint.DrawRect({x, plot_h - h, bar_w, h}, Brush{wash},
+            const Color bar_fill = !any_hover || i == selected ? fill : withAlpha(fill, 0.38F);
+            paint.DrawRect({x, plot_h - h, bar_w, h}, bar_fill,
                            CornerRadii{2.0F, 2.0F, 0.0F, 0.0F});
+            if (i == selected) {
+                // Crisp top highlight bar marks the hovered column without
+                // covering the chart with a tooltip box.
+                paint.DrawRect({x, plot_h - h, bar_w, 3.0F}, mark,
+                               CornerRadii{2.0F, 2.0F, 0.0F, 0.0F});
+            }
         }
         // Failures are drawn as a line, not stacked on top of the bar: a
         // failure is a different quantity from a request, and stacking made a
@@ -1432,28 +562,7 @@ View TrafficPanel(const Overview &overview, std::function<void()> on_details = {
         };
         tick(0, false);
         tick(buckets.size() - 1, true);
-        if (selected < buckets.size()) {
-            const auto &bucket = buckets[selected];
-            const float width = std::min(280.0F, plot_w);
-            const float center = slot * (static_cast<float>(selected) + 0.5F);
-            const float left = std::clamp(center - width / 2.0F, 0.0F, plot_w - width);
-            paint.DrawRect({left, 2.0F, width, 66.0F}, tooltip_background, CornerRadii{6.0F});
-            const std::array<std::string, 3> lines{
-                std::format("{} – {}", clockLabel(bucket.hour_unix, true),
-                            clockLabel(bucket.hour_unix + bucket.bucket_sec, true)),
-                std::format("{} {} · {} {} · {} {}", humanCount(bucket.requests),
-                            tr({"requests", "请求"}), humanCount(bucket.successes),
-                            tr({"ok", "成功"}), humanCount(bucket.failures), tr({"failed", "失败"})),
-                std::format("{} · {}", humanBytes(bucket.bytes_out), usd(bucket.cost_usd)),
-            };
-            for (std::size_t line = 0; line < lines.size(); ++line) {
-                paint.DrawText({left + 8.0F, 9.0F + 17.0F * static_cast<float>(line),
-                                width - 16.0F, 17.0F}, lines[line],
-                               TextStyle{.font = Font::System(11.5F),
-                                         .foreground = tooltip_foreground});
-            }
-        }
-    }).With(Frame{.height = 140.0F}, Grow());
+    }).With(Frame{.height = 150.0F}, Grow());
 
     View interactive_chart = Stack {
         std::move(chart),
@@ -1473,8 +582,16 @@ View TrafficPanel(const Overview &overview, std::function<void()> on_details = {
             }),
         }.With(Spacing(0.0F), CrossAlign(CrossAxisAlignment::Stretch),
                Padding(EdgeInsets{.right = 34.0F, .bottom = 18.0F})),
-    }.With(Frame{.height = 140.0F},
+    }.With(Frame{.height = 150.0F},
            Align(HorizontalAlignment::Stretch, VerticalAlignment::Stretch));
+
+    View readout = TonalCard(Row {
+        hovered.Get() < overview.hourly.size()
+            ? View{Mono(bucketDetail(overview.hourly[hovered.Get()]), 12.0F,
+                        theme.colors.on_surface)}
+            : View{Caption(tr({"Hover over bars to inspect requests, latency, and cost.",
+                               "悬停柱条查看该时段的请求量、延迟与花费。"}))},
+    }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)));
 
     return Card(Column {
         Row {
@@ -1483,7 +600,7 @@ View TrafficPanel(const Overview &overview, std::function<void()> on_details = {
                                      trendWindow(1, overview.traffic_bucket_sec)))
                 .With(Grow()),
             BadgePill(std::format("{} {}", humanCount(requests), tr({"requests", "请求"})),
-                      ToneRole::Info),
+                      ToneRole::Neutral),
             BadgePill(std::format("{} {}", humanCount(failures), tr({"failed", "失败"})),
                       failures > 0 ? ToneRole::Warn : ToneRole::Ok, failures > 0),
         }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
@@ -1493,6 +610,7 @@ View TrafficPanel(const Overview &overview, std::function<void()> on_details = {
                              "发送一个请求，这张图就开始记录。"}))
                   .With(Frame{.height = 160.0F}, Grow())
             : std::move(interactive_chart),
+        readout,
         on_details
             ? View{Row {
                   TextBtn(Button(std::format("{} ›", tr({"Monitoring", "运行详情"})))
@@ -1581,7 +699,7 @@ View RelayHealthPanel(const Overview &overview, State<std::string> key,
                 const ToneRole role = state == "open"       ? ToneRole::Error
                                       : state == "degraded" ? ToneRole::Warn
                                       : state == "healthy" && stat.requests > 0 ? ToneRole::Ok
-                                                                                : ToneRole::Info;
+                                                                                : ToneRole::Neutral;
                 const bool busy = probing.Get() == stat.provider;
                 return Column {
                     Row {
@@ -1767,8 +885,13 @@ View ExactTokenCard(std::string total, std::string prompt, std::string completio
 // the answer to "can my client ask for this name", which the usage table does
 // not give: a model can be routed and never have been called yet.
 [[huxerui::composable]]
-View AvailableModelsPanel(const Overview &overview, std::function<void()> on_routes = {}) {
+View AvailableModelsPanel(const Overview &overview, std::function<void()> on_routes = {},
+                          bool side_by_side = false) {
     const ThemeSpec &theme = UseTheme();
+    const auto clipboard = UseApplication().Clipboard();
+    auto toast = UseToast();
+    auto expanded = UseState(false);
+    const float win_w = UseWindow().ClientSize().width;
     View header = Row {
         SectionTitle(tr({"Available models", "可用模型"}),
                      overview.models_available.empty()
@@ -1777,7 +900,8 @@ View AvailableModelsPanel(const Overview &overview, std::function<void()> on_rou
                                        tr({"names", "个名称"}), "/v1/models"))
             .With(Grow()),
         on_routes ? View{OutlinedBtn(Button(tr({"Manage routes", "管理路由"}))
-                                         .OnClick(on_routes))}
+                                         .OnClick(on_routes),
+                                     true)}
                   : View{},
     }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center));
     if (overview.models_unavailable) {
@@ -1796,41 +920,106 @@ View AvailableModelsPanel(const Overview &overview, std::function<void()> on_rou
                            "在「路由」页添加一条规则，它的模型名会出现在这里和 /v1/models。"})),
         }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)));
     }
+
+    const ModelGridPlan plan =
+        planAvailableModelGrid(overview.models_available.size(), win_w, expanded.Get(), side_by_side);
+    const ModelGridPlan collapsed_plan =
+        planAvailableModelGrid(overview.models_available.size(), win_w, false, side_by_side);
+    const bool collapsible = overview.models_available.size() > collapsed_plan.visible_count;
+
+    const auto modelTile = [&](const AvailableModel &model) -> View {
+        std::string chain;
+        for (const auto &hop : model.targets) {
+            chain += chain.empty() ? hop : " → " + hop;
+        }
+        const std::string id = model.id;
+        const Color dot_color =
+            model.enabled ? toneOf(theme, ToneRole::Ok).fg : theme.colors.on_surface_variant;
+        std::string tag;
+        if (!model.enabled) {
+            tag = tr({"disabled", "停用"});
+        } else if (!model.policy.empty()) {
+            tag = model.policy;
+        }
+        return Column {
+            Row {
+                Canvas([dot_color](PaintContext &paint, Size size) {
+                    paint.DrawCircle({size.width / 2.0F, size.height / 2.0F}, size.width / 2.0F,
+                                     dot_color);
+                }).With(Frame{.width = 7.0F, .height = 7.0F}),
+                Text(model.id, TextRole::Body)
+                    .Style(TextStyle{.font = Font::Monospace(13.0F).WithWeight(FontWeight::Medium),
+                                     .foreground = theme.colors.on_surface})
+                    .LineLimit(1)
+                    .Overflow(TextOverflow::Ellipsis)
+                    .With(Grow()),
+                tag.empty()
+                    ? View{}
+                    : Row {
+                          Text(tag, TextRole::Label)
+                              .Style(TextStyle{.font = Font::System(11.0F),
+                                               .foreground = theme.colors.on_surface_variant}),
+                      }.With(Padding(EdgeInsets::Symmetric(7.0F, 1.5F)),
+                             Background(theme.colors.surface_container_high),
+                             CornerRadius(theme.shapes.full)),
+                CompactIconBtn(
+                    IconButton(ImageVariant{icon(Ico::Copy)}, tr({"Copy model name", "复制模型名"}))
+                        .With(Tooltip(tr({"Copy model name", "复制模型名"})))
+                        .OnClick([clipboard, toast, id] {
+                            clipboard->WriteText(id);
+                            toast.Show(tr({"Model name copied", "已复制模型名"}));
+                        })),
+            }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)),
+            Text(chain.empty() ? std::string{tr({"Default route", "默认路由"})} : chain,
+                 TextRole::Label)
+                .Style(TextStyle{.font = chain.empty() ? Font::System(11.5F) : Font::Monospace(11.5F),
+                                 .foreground = theme.colors.on_surface_variant})
+                .LineLimit(1)
+                .Overflow(TextOverflow::Ellipsis),
+        }
+            .Key(model.id)
+            .With(Spacing(5.0F), CrossAlign(CrossAxisAlignment::Stretch),
+                  Padding(EdgeInsets::Symmetric(12.0F, 9.0F)),
+                  Background(theme.colors.surface_container), CornerRadius(theme.shapes.medium),
+                  Border{.color = outlineSubtle(theme), .width = 1.0F}, Grow());
+    };
+
+    Views rows;
+    for (std::size_t start = 0; start < plan.visible_count; start += plan.columns) {
+        Views row_cells;
+        const std::size_t row_end = std::min(start + plan.columns, plan.visible_count);
+        for (std::size_t i = start; i < row_end; ++i) {
+            row_cells.Add(modelTile(overview.models_available[i]));
+        }
+        for (std::size_t pad = row_end - start; pad < plan.columns; ++pad) {
+            row_cells.Add(Spacer().With(Grow()));
+        }
+        rows.Add(Row { std::move(row_cells) }.With(Spacing(10.0F),
+                                                     CrossAlign(CrossAxisAlignment::Stretch)));
+    }
+
+    View footer = !collapsible
+        ? View{}
+        : View{Row {
+              Caption(plan.truncated
+                          ? std::format("{} {} / {} {}", tr({"Showing", "已显示"}),
+                                        plan.visible_count, overview.models_available.size(),
+                                        tr({"models", "个模型"}))
+                          : std::format("{} {} {}", tr({"Showing all", "已显示全部"}),
+                                        overview.models_available.size(), tr({"models", "个模型"})))
+                  .With(Grow()),
+              TextBtn(Button(plan.truncated
+                                 ? std::format("{} ({}) ▾", tr({"Show all", "展开全部"}),
+                                               overview.models_available.size())
+                                 : std::format("{} ▴", tr({"Collapse", "收起"})))
+                          .OnClick([expanded] { expanded = !expanded.Get(); })),
+          }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center))};
+
     return Card(Column {
         std::move(header),
-        Column {
-            ForEach(overview.models_available, [&](const AvailableModel &model) {
-                std::string chain;
-                for (const auto &hop : model.targets) {
-                    chain += chain.empty() ? hop : " → " + hop;
-                }
-                return Column {
-                    Text(model.id, TextRole::Body)
-                        .Style(TextStyle{.font = Font::Monospace(13.0F),
-                                         .foreground = theme.colors.on_surface})
-                        .LineLimit(1)
-                        .Overflow(TextOverflow::Ellipsis),
-                    Flow {
-                        BadgePill(model.enabled ? tr({"enabled", "启用"})
-                                                : tr({"disabled", "停用"}),
-                                  model.enabled ? ToneRole::Ok : ToneRole::Info),
-                        model.policy.empty()
-                            ? View{}
-                            : BadgePill(model.policy, ToneRole::Info),
-                    }.With(Spacing(6.0F)),
-                    chain.empty() ? View{}
-                                  : Text(chain, TextRole::Label)
-                                        .Style(TextStyle{
-                                            .font = Font::Monospace(11.5F),
-                                            .foreground = theme.colors.on_surface_variant})
-                                        .LineLimit(1)
-                                        .Overflow(TextOverflow::Ellipsis),
-                }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch), Padding(8.0F),
-                       Background(theme.colors.surface_container),
-                       CornerRadius(theme.shapes.small));
-            }),
-        }.With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Stretch)),
-    }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)));
+        Column { std::move(rows) }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)),
+        std::move(footer),
+    }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)));
 }
 
 // The one card an operator copies out of this window. It shows the bound
@@ -1841,6 +1030,7 @@ View AvailableModelsPanel(const Overview &overview, std::function<void()> on_rou
 View EndpointCard(std::string config_path) {
     const ThemeSpec &theme = UseTheme();
     const auto clipboard = UseApplication().Clipboard();
+    auto toast = UseToast();
     const std::string url = consoleUrl(options.https, options.port, "/v1");
     const std::string models = consoleUrl(options.https, options.port, "/v1/models");
     return Card(Column {
@@ -1850,7 +1040,11 @@ View EndpointCard(std::string config_path) {
                              "把任何兼容 OpenAI 的客户端指向这里"}))
                 .With(Grow()),
             IconButton(ImageVariant{icon(Ico::Copy)}, tr({"Copy the base URL", "复制基础地址"}))
-                .OnClick([clipboard, url] { clipboard->WriteText(url); }),
+                .With(Tooltip(tr({"Copy the base URL", "复制基础地址"})))
+                .OnClick([clipboard, toast, url] {
+                    clipboard->WriteText(url);
+                    toast.Show(tr({"Endpoint copied", "已复制本地接口地址"}));
+                }),
         }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
         Row {
             glyph(Ico::ExternalLink, 15.0F, theme.colors.on_primary_container),
@@ -1871,6 +1065,155 @@ View EndpointCard(std::string config_path) {
     }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)));
 }
 
+// Quick-start card: the local URL plus a ready-to-paste snippet for the client
+// the user picked. Copy actions report through a toast.
+[[huxerui::composable]]
+View QuickConnectCard(const Overview &overview) {
+    const ThemeSpec &theme = UseTheme();
+    const auto clipboard = UseApplication().Clipboard();
+    auto toast = UseToast();
+    auto client_kind = UseState<std::size_t>(0);
+    const std::string url = consoleUrl(options.https, options.port, "/v1");
+    const std::string model = overview.models_available.empty()
+                                  ? std::string{"gpt-4o"}
+                                  : overview.models_available.front().id;
+    const std::string kind = client_kind.Get() == 1 ? "claude"
+                             : client_kind.Get() == 2 ? "curl"
+                                                      : "openai";
+    const std::string snippet = clientConnectSnippet(kind, url, model);
+    return Card(Column {
+        SectionTitle(tr({"Quick connect", "快速接入"}),
+                     tr({"Use this local URL in any OpenAI-compatible or Anthropic client",
+                         "在任意 OpenAI 兼容或 Anthropic 客户端中填入下方本地地址"})),
+        Row {
+            Row {
+                glyph(Ico::ExternalLink, 15.0F, theme.colors.on_primary_container),
+                Text(url, TextRole::Body)
+                    .Style(TextStyle{.font = Font::Monospace(12.0F),
+                                     .foreground = theme.colors.on_primary_container})
+                    .LineLimit(1)
+                    .Overflow(TextOverflow::Ellipsis)
+                    .With(Grow()),
+            }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center), Padding(11.0F),
+                   Background(theme.colors.primary_container), CornerRadius(theme.shapes.medium))
+                .With(Grow()),
+            TonalBtn(Button(tr({"Copy URL", "复制地址"})).OnClick([clipboard, toast, url] {
+                clipboard->WriteText(url);
+                toast.Show(tr({"Endpoint copied", "已复制本地接口地址"}));
+            }), true),
+        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
+        SegmentedButton({"OpenAI", "Claude Code", "cURL"}, client_kind.Get())
+            .OnChanged([client_kind](std::size_t choice) { client_kind = choice; }),
+        Row {
+            Caption(tr({"Configuration / command example", "配置与调用示例"})).With(Grow()),
+            OutlinedBtn(Button(tr({"Copy snippet", "复制示例"})).OnClick([clipboard, toast, snippet] {
+                clipboard->WriteText(snippet);
+                toast.Show(tr({"Snippet copied", "已复制示例代码"}));
+            }), true),
+        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
+        SelectionArea { Mono(snippet, 11.5F, theme.colors.on_surface) }
+            .With(Padding(12.0F), Background(theme.colors.surface_container),
+                  CornerRadius(theme.shapes.medium)),
+    }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)));
+}
+
+// Compact runtime pulse card beside the quick-connect card in simple overview.
+[[huxerui::composable]]
+View GatewayPulseCard(const Overview &overview, double uptime_boost) {
+    const ThemeSpec &theme = UseTheme();
+    return Card(Column {
+        Row {
+            SectionTitle(tr({"Gateway pulse", "网关脉搏"})).With(Grow()),
+            BadgePill(overview.running ? std::string{tr({"Running", "运行中"})}
+                                       : std::string{tr({"Stopped", "已停止"})},
+                      overview.running ? ToneRole::Ok : ToneRole::Error, true),
+        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
+        FactRow(tr({"Uptime", "运行时长"}),
+                overview.running ? humanUptime(overview.uptime_sec + uptime_boost)
+                                 : std::string{tr({"stopped", "已停止"})}),
+        FactRow(tr({"Avg latency", "平均延迟"}),
+                overview.total_requests == 0 ? std::string{"—"}
+                                             : humanMillis(overview.latency_ms_avg)),
+        FactRow(tr({"Open breakers", "已熔断"}),
+                std::format("{} / {}", overview.breakers_open, overview.relays.size()),
+                overview.breakers_open > 0),
+        FactRow(tr({"Total requests", "总请求数"}), humanCount(overview.total_requests)),
+    }.With(Spacing(9.0F), CrossAlign(CrossAxisAlignment::Stretch)));
+}
+
+// Three-step onboarding checklist derived from `/status` and `/v1/models`.
+[[huxerui::composable]]
+View OnboardingCard(const Overview &overview, std::function<void(std::size_t)> navigate) {
+    const ThemeSpec &theme = UseTheme();
+    const auto clipboard = UseApplication().Clipboard();
+    auto toast = UseToast();
+    const OnboardingStatus status = computeOnboarding(overview);
+    auto collapsed = UseState(status.all_done);
+    const std::string endpoint = consoleUrl(options.https, options.port, "/v1");
+
+    const auto stepsView = [&]() -> View {
+        Views rows;
+        for (std::size_t i = 0; i < status.steps.size(); ++i) {
+            const OnboardingStep &step = status.steps[i];
+            const bool copy_step = step.id == "request";
+            rows.Add(Row {
+                step.done ? View{BadgePill("✓", ToneRole::Ok)}
+                          : View{BadgePill(std::to_string(i + 1), ToneRole::Neutral)},
+                Column {
+                    Text(tr(step.title), TextRole::Body)
+                        .Style(TextStyle{.font = Font::System(13.5F).WithWeight(FontWeight::Medium),
+                                         .foreground = theme.colors.on_surface}),
+                    Caption(tr(step.description)),
+                }.With(Grow(), Spacing(2.0F), CrossAlign(CrossAxisAlignment::Stretch)),
+                step.done
+                    ? View{BadgePill(std::string{tr({"Done", "已完成"})}, ToneRole::Ok)}
+                    : View{TonalBtn(Button(tr(step.action)).OnClick([=] {
+                          if (copy_step) {
+                              clipboard->WriteText(endpoint);
+                              toast.Show(tr({"Endpoint copied", "已复制本地接口地址"}));
+                          } else {
+                              navigate(step.target_page);
+                          }
+                      }), true)},
+            }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)));
+        }
+        return Column { std::move(rows) }
+            .With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch));
+    };
+
+    if (status.all_done) {
+        View strip = Row {
+            BadgePill(std::format("{} · {}/{} {}", std::string{tr({"Ready", "已就绪"})},
+                                  status.completed, status.total,
+                                  std::string{tr({"steps completed", "步已完成"})}),
+                      ToneRole::Ok, true),
+            Spacer().With(Grow()),
+            TextBtn(Button(collapsed.Get() ? tr({"View guide", "查看向导"})
+                                           : tr({"Hide guide", "收起向导"}))
+                        .OnClick([collapsed] { collapsed = !collapsed.Get(); })),
+        }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center));
+        if (collapsed.Get()) {
+            return strip;
+        }
+        return Column {
+            std::move(strip),
+            AccentCard(stepsView()),
+        }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch));
+    }
+    return AccentCard(Column {
+        Row {
+            SectionTitle(tr({"3-step quick start", "3 步快速上手"}),
+                         tr({"Get from zero to your first relayed request",
+                             "从零开始完成首次中转请求"}))
+                .With(Grow()),
+            BadgePill(std::format("{}/{}", status.completed, status.total), ToneRole::Neutral),
+        }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
+        ProgressBar(static_cast<float>(status.completed) /
+                    static_cast<float>(status.total)),
+        stepsView(),
+    }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)));
+}
+
 // Keep the monitoring dashboard available behind a single action.
 [[huxerui::composable]]
 View OverviewPage(const PageData &data, State<std::string> key, State<bool> token_open,
@@ -1880,9 +1223,29 @@ View OverviewPage(const PageData &data, State<std::string> key, State<bool> toke
     const Overview &overview = data.overview;
     auto details = UseState(false);
     const std::string tokens = humanTokens(overview.tokens_prompt + overview.tokens_completion);
+    View header = Row {
+        SectionTitle(details.Get() ? tr({"Live telemetry", "实时遥测"})
+                                   : tr({"Quick start", "快捷工作台"}),
+                     details.Get() ? tr({"Traffic, relay health, and token breakdown",
+                                         "请求趋势、节点健康与令牌开销"})
+                                   : tr({"Connect any AI client or switch to monitoring",
+                                         "接入任意 AI 客户端或切换完整运行监控"}))
+            .With(Grow()),
+        SegmentedButton({tr({"Simple overview", "简洁概览"}),
+                         tr({"Full monitoring", "运行监控"})},
+                        details.Get() ? 1 : 0)
+            .OnChanged([details](std::size_t choice) { details = (choice == 1); }),
+    }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center));
     if (!details.Get()) {
         return ScrollView {
             Column {
+                std::move(header),
+                OnboardingCard(overview, navigate),
+                Row {
+                    QuickConnectCard(overview).With(Grow(3)),
+                    GatewayPulseCard(overview, uptime_boost)
+                        .With(Frame{.width = 268.0F}),
+                }.With(Spacing(16.0F), CrossAlign(CrossAxisAlignment::Start)),
                 TrafficPanel(overview, [details] { details = true; }),
                 AvailableModelsPanel(overview, [navigate] { navigate(2); }),
             }.With(Spacing(16.0F), CrossAlign(CrossAxisAlignment::Stretch),
@@ -1895,9 +1258,7 @@ View OverviewPage(const PageData &data, State<std::string> key, State<bool> toke
                                    static_cast<double>(overview.total_requests);
     return ScrollView {
         Column {
-            Row {
-                OutlinedBtn(Button(tr({"Back to overview", "返回概览"})).OnClick([details] { details = false; })),
-            },
+            std::move(header),
             Row {
                 StatTile(tr({"Total requests", "总请求数"}),
                          humanCount(overview.total_requests),
@@ -1930,8 +1291,8 @@ View OverviewPage(const PageData &data, State<std::string> key, State<bool> toke
                 Column {
                     Card(Column {
                         Row {
-                            BadgePill(overview.running ? tr({"Running", "运行中"})
-                                                       : tr({"Stopped", "已停止"}),
+                            BadgePill(overview.running ? std::string{tr({"Running", "运行中"})}
+                                                       : std::string{tr({"Stopped", "已停止"})},
                                       overview.running ? ToneRole::Ok : ToneRole::Error, true),
                             Spacer().With(Grow()),
                             glyph(Ico::Power, 16.0F, theme.colors.on_surface_variant),
@@ -1939,7 +1300,7 @@ View OverviewPage(const PageData &data, State<std::string> key, State<bool> toke
                         FactRow(tr({"Uptime", "运行时长"}),
                                 overview.running
                                     ? humanUptime(overview.uptime_sec + uptime_boost)
-                                    : tr({"stopped", "已停止"})),
+                                    : std::string{tr({"stopped", "已停止"})}),
                         FactRow(tr({"Avg latency", "平均延迟"}),
                                 overview.total_requests == 0
                                     ? std::string{"—"}
@@ -1955,9 +1316,9 @@ View OverviewPage(const PageData &data, State<std::string> key, State<bool> toke
                         Row {
                             glyph(Ico::Database, 15.0F, theme.colors.on_surface_variant),
                             Caption(tr({"Response cache", "响应缓存"})).With(Grow()),
-                            BadgePill(overview.cache_enabled ? tr({"on", "开启"})
-                                                             : tr({"off", "关闭"}),
-                                      overview.cache_enabled ? ToneRole::Ok : ToneRole::Info),
+                            BadgePill(overview.cache_enabled ? std::string{tr({"on", "开启"})}
+                                                             : std::string{tr({"off", "关闭"})},
+                                      overview.cache_enabled ? ToneRole::Ok : ToneRole::Neutral),
                         }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
                         Row {
                             Column {
@@ -1980,12 +1341,17 @@ View OverviewPage(const PageData &data, State<std::string> key, State<bool> toke
             }.With(Spacing(16.0F), CrossAlign(CrossAxisAlignment::Stretch)),
             RelayHealthPanel(overview, key, std::move(on_logs)),
             ModelUsagePanel(overview),
-            Row {
-                AvailableModelsPanel(overview).With(Grow()),
-                Column {
-                    EndpointCard(data.config_path),
-                }.With(Frame{.width = 320.0F}, CrossAlign(CrossAxisAlignment::Stretch)),
-            }.With(Spacing(16.0F), CrossAlign(CrossAxisAlignment::Start)),
+            UseWindow().ClientSize().width >= 1140.0F
+                ? View{Row {
+                      AvailableModelsPanel(overview, {}, true).With(Grow()),
+                      Column {
+                          EndpointCard(data.config_path),
+                      }.With(Frame{.width = 320.0F}, CrossAlign(CrossAxisAlignment::Stretch)),
+                  }.With(Spacing(16.0F), CrossAlign(CrossAxisAlignment::Start))}
+                : View{Column {
+                      AvailableModelsPanel(overview),
+                      EndpointCard(data.config_path),
+                  }.With(Spacing(16.0F), CrossAlign(CrossAxisAlignment::Stretch))},
         }.With(Spacing(16.0F), CrossAlign(CrossAxisAlignment::Stretch),
                Padding(EdgeInsets{.right = 14.0F})),
     }.With(ScrollBar(), Grow());
@@ -2011,7 +1377,7 @@ View LogRow(const LogLine &line, bool selected, std::function<void()> on_open) {
     const ThemeSpec &theme = UseTheme();
     const ToneRole role = line.level == "error"   ? ToneRole::Error
                           : line.level == "warn"  ? ToneRole::Warn
-                                                  : ToneRole::Ok;
+                                                  : ToneRole::Neutral;
     const bool failed = !line.status.empty() && line.status.front() != '2';
 
     Views tags;
@@ -2117,6 +1483,7 @@ View LogDetailCard(const LogLine &line, std::function<void()> on_close,
                    std::function<void()> on_settings) {
     const ThemeSpec &theme = UseTheme();
     const auto clipboard = UseApplication().Clipboard();
+    auto toast = UseToast();
     const ToneRole role = line.level == "error"   ? ToneRole::Error
                           : line.level == "warn"  ? ToneRole::Warn
                                                   : ToneRole::Ok;
@@ -2210,7 +1577,11 @@ View LogDetailCard(const LogLine &line, std::function<void()> on_close,
                       SectionTitle(tr({"Request body", "请求正文"})).With(Grow()),
                       IconButton(ImageVariant{icon(Ico::Copy)},
                                  tr({"Copy", "复制"}))
-                          .OnClick([=] { clipboard->WriteText(line.request_body); }),
+                          .OnClick([=] {
+                              if (clipboard->WriteText(line.request_body)) {
+                                  toast.Show(tr({"Request body copied", "已复制请求正文"}));
+                              }
+                          }),
                   }.With(CrossAlign(CrossAxisAlignment::Center)),
                   SelectionArea { Mono(line.request_body, 11.5F) }.With(
                       Padding(10.0F), Background(theme.colors.surface_container_low),
@@ -2219,7 +1590,11 @@ View LogDetailCard(const LogLine &line, std::function<void()> on_close,
                       SectionTitle(tr({"Response body", "响应正文"})).With(Grow()),
                       IconButton(ImageVariant{icon(Ico::Copy)},
                                  tr({"Copy", "复制"}))
-                          .OnClick([=] { clipboard->WriteText(line.response_body); }),
+                          .OnClick([=] {
+                              if (clipboard->WriteText(line.response_body)) {
+                                  toast.Show(tr({"Response body copied", "已复制响应正文"}));
+                              }
+                          }),
                   }.With(CrossAlign(CrossAxisAlignment::Center)),
                   SelectionArea { Mono(line.response_body, 11.5F) }.With(
                       Padding(10.0F), Background(theme.colors.surface_container_low),
@@ -2287,6 +1662,7 @@ View ProviderCard(const Provider &provider, std::size_t index, PageData data,
     const ThemeSpec &theme = UseTheme();
     auto http = UseService<HttpClient>();
     const auto clipboard = UseApplication().Clipboard();
+    auto toast = UseToast();
     auto busy = UseState(false);
     auto probe = UseState(std::string{});
     auto tasks = UseTaskScope();
@@ -2348,20 +1724,21 @@ View ProviderCard(const Provider &provider, std::size_t index, PageData data,
     };
 
     Views tags;
-    tags.Add(BadgePill(provider.protocol));
+    tags.Add(BadgePill(provider.protocol, ToneRole::Info));
     for (const auto &group : provider.groups) {
         tags.Add(BadgePill("@" + group, ToneRole::Ok));
     }
-    tags.Add(BadgePill(std::format("P{}", provider.priority), ToneRole::Info));
-    tags.Add(BadgePill(std::format("W{}", provider.weight), ToneRole::Info));
+    tags.Add(BadgePill(std::format("P{}", provider.priority), ToneRole::Neutral));
+    tags.Add(BadgePill(std::format("W{}", provider.weight), ToneRole::Neutral));
 
     Views chips;
-    const std::size_t shown = std::min<std::size_t>(provider.models.size(), 3);
+    const std::size_t shown = std::min<std::size_t>(provider.models.size(), 4);
     for (std::size_t i = 0; i < shown; ++i) {
-        chips.Add(BadgePill(provider.models[i]));
+        chips.Add(BadgePill(provider.models[i], ToneRole::Neutral));
     }
     if (provider.models.size() > shown) {
-        chips.Add(BadgePill(std::format("+{}", provider.models.size() - shown)));
+        chips.Add(BadgePill(std::format("+{}", provider.models.size() - shown),
+                            ToneRole::Neutral));
     }
     if (provider.models.empty()) {
         chips.Add(Caption(tr({"no models listed", "未列出模型"})));
@@ -2388,7 +1765,9 @@ View ProviderCard(const Provider &provider, std::size_t index, PageData data,
                 Mono(provider.id, 12.0F, theme.colors.on_surface_variant),
             }.With(Spacing(1.0F), CrossAlign(CrossAxisAlignment::Stretch), Grow()),
             managed ? BadgePill(tr({"Managed by WorkBuddy", "WorkBuddy 托管"})) :
-                View{Switch(tr({"Enabled", "启用"}), provider.enabled).OnChanged(toggle)},
+                View{Switch(provider.enabled)
+                         .With(Semantics{.label = tr({"Enabled", "启用"})})
+                         .OnChanged(toggle)},
         }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Center)),
         Flow { std::move(tags) }.With(Spacing(6.0F)),
         Row {
@@ -2397,7 +1776,11 @@ View ProviderCard(const Provider &provider, std::size_t index, PageData data,
                       Background(theme.colors.surface_container),
                       CornerRadius(theme.shapes.small)),
             IconButton(ImageVariant{icon(Ico::Copy)}, tr({"Copy the base URL", "复制基础地址"}))
-                .OnClick([clipboard, url = provider.base_url] { clipboard->WriteText(url); }),
+                .With(Tooltip(tr({"Copy the base URL", "复制基础地址"})))
+                .OnClick([clipboard, toast, url = provider.base_url] {
+                    clipboard->WriteText(url);
+                    toast.Show(tr({"Base URL copied", "已复制中转站地址"}));
+                }),
         }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)),
         Row {
             glyph(credential_warning ? Ico::Alert : Ico::Key, 13.0F,
@@ -2435,7 +1818,7 @@ View ProviderCard(const Provider &provider, std::size_t index, PageData data,
                     });
                 }),
                 true),
-            managed ? View{} : TextBtn(Button(tr({"Copy", "复制"})).With(Enabled(!busy)).OnClick(duplicate), true),
+            managed ? View{} : TextBtn(Button(tr({"Duplicate", "克隆"})).With(Enabled(!busy)).OnClick(duplicate), true),
             managed ? View{} : OutlinedBtn(
                 Button(tr({"Edit", "编辑"})).OnClick([=] {
                     editor = ProviderEditor{.open = true, .creating = false, .index = index, .id = id};
@@ -2450,7 +1833,7 @@ View ProviderCard(const Provider &provider, std::size_t index, PageData data,
         }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)),
         probe->empty() ? View{} : Caption(probe.Get()),
     }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)))
-        .With(Frame{.min_height = 290.0F});
+        .With(Frame{.min_height = 252.0F});
 }
 
 // Removing a relay takes its route targets with it, so the confirmation names
@@ -2740,6 +2123,33 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
     Views connection;
     Views advanced;
     if (creating) {
+        if (fresh) {
+            Views preset_buttons;
+            for (const auto &preset : builtinProviderPresets()) {
+                const ProviderPreset choice = preset;
+                preset_buttons.Add(OutlinedBtn(
+                    Button(choice.name).OnClick([=] {
+                        name = TextEditingValue::FromText(choice.name);
+                        id = TextEditingValue::FromText(
+                            presetProvider(choice, data.providers).id);
+                        base_url = TextEditingValue::FromText(choice.base_url);
+                        protocol = TextEditingValue::FromText(choice.protocol);
+                        manual_protocol = true;
+                        stream = choice.supports_stream;
+                        if (!choice.models.empty()) {
+                            models = TextEditingValue::FromText(joinStringList(choice.models));
+                        }
+                        discovery = ProviderDiscovery{};
+                        picked = std::vector<std::string>{};
+                    }),
+                    true));
+            }
+            connection.Add(TonalCard(Column {
+                Caption(tr({"Quick template (optional) — pick a provider to prefill URL & protocol:",
+                            "快速模板（可选）— 点击自动填充地址与协议："})),
+                Flow { std::move(preset_buttons) }.With(Spacing(6.0F)),
+            }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch))));
+        }
         connection.Add(Row {
             TextField(name)
                 .Label(tr({"Name", "名称"}))
@@ -2797,21 +2207,21 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
     }
     const auto display_protocol = creating ? (manual_protocol.Get() ? selected_protocol + 1 : 0)
                                           : selected_protocol;
-    connection.Add(Select(display_choices, display_protocol, [](const std::string &item) {
-                       return Text(item);
-                   })
-                       .Label(tr({"Protocol", "协议"}))
-                       .OnChanged([=](std::size_t position) {
-                           if (creating && position == 0) {
-                               manual_protocol = false;
-                           } else if ((creating ? position - 1 : position) < choices.size()) {
-                               manual_protocol = true;
-                               protocol = TextEditingValue::FromText(choices[creating ? position - 1 : position]);
-                           }
-                           if (!discovery->models.empty()) models = TextEditingValue::FromText(initial.models);
-                           discovery = ProviderDiscovery{};
-                           picked = std::vector<std::string>{};
-                       }));
+    connection.Add(LabeledSelect(
+        tr({"Protocol", "协议"}),
+        Select(display_choices, display_protocol, [](const std::string &item) {
+            return Text(item);
+        }).OnChanged([=](std::size_t position) {
+            if (creating && position == 0) {
+                manual_protocol = false;
+            } else if ((creating ? position - 1 : position) < choices.size()) {
+                manual_protocol = true;
+                protocol = TextEditingValue::FromText(choices[creating ? position - 1 : position]);
+            }
+            if (!discovery->models.empty()) models = TextEditingValue::FromText(initial.models);
+            discovery = ProviderDiscovery{};
+            picked = std::vector<std::string>{};
+        })));
     advanced.Add(Row {
         Switch(tr({"Enabled", "启用"}), enabled).OnChanged(
             [enabled](bool value) { enabled = value; }),
@@ -3204,23 +2614,6 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
     }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch)));
 }
 
-// A compact summary tile for the page toolbars. One line — number then label —
-// so three of them fit in the height a caption line used to take.
-[[huxerui::composable]]
-View SummaryTile(std::string label, std::string value) {
-    const ThemeSpec &theme = UseTheme();
-    return Row {
-        Text(std::move(value), TextRole::Title)
-            .Style(TextStyle{.font = Font::System(17.0F).WithWeight(FontWeight::SemiBold),
-                             .foreground = theme.colors.on_surface}),
-        Text(std::move(label), TextRole::Label)
-            .With(Foreground(theme.colors.on_surface_variant)),
-    }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center), Padding(EdgeInsets{
-               .top = 6.0F, .right = 12.0F, .bottom = 6.0F, .left = 12.0F}),
-           Background(theme.colors.surface_container_low), CornerRadius(theme.shapes.medium),
-           Border{.color = theme.colors.outline, .width = 1.0F});
-}
-
 // The page's toolbar: one search box, one status segment, and the groups the
 // relays actually declare. A filter that offers a group nothing belongs to is a
 // filter that always returns nothing, so the chips come from the data.
@@ -3281,9 +2674,10 @@ View ProviderToolbar(State<std::string> query, State<std::string> status,
             SummaryTile(tr({"relays", "个中转站"}),
                         visible == providers.size()
                             ? std::to_string(providers.size())
-                            : std::format("{} / {}", visible, providers.size())),
-            SummaryTile(tr({"enabled", "已启用"}), std::to_string(enabled)),
-            SummaryTile(tr({"protocols", "种协议"}), std::to_string(protocols)),
+                            : std::format("{} / {}", visible, providers.size()),
+                        ToneRole::Neutral),
+            SummaryTile(tr({"enabled", "已启用"}), std::to_string(enabled), ToneRole::Ok),
+            SummaryTile(tr({"protocols", "种协议"}), std::to_string(protocols), ToneRole::Info),
             Spacer().With(Grow()),
             Flow { std::move(chips) }.With(Spacing(6.0F)),
         }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
@@ -3441,7 +2835,9 @@ View MappingCard(PageData data, State<std::string> key, State<MappingPreview> ma
 
     return DialogCard(Column {
         Row {
-            SectionTitle(tr({"Automatic model mapping", "自动模型映射"}))
+            SectionTitle(tr({"Automatic model mapping", "自动模型映射"}),
+                         tr({"Group matching models across relays into failover chains.",
+                             "按同名模型自动归类，生成跨中转站主备切换链。"}))
                 .With(Grow()),
             TonalBtn(
                 Button(probing.Get() ? tr({"Discovering...", "探测中…"})
@@ -3643,64 +3039,63 @@ View EditRouteCard(std::size_t index, bool creating, PageData data, State<std::s
         Views steps;
         steps.Add(Caption(std::format("{}", i + 1)).With(Frame{.width = 18.0F}));
         const std::vector<std::string> kinds{"provider", "group", "route"};
-        steps.Add(Select(kinds, kind == "group" ? 1 : kind == "route" ? 2 : 0,
-                         [](const std::string &item) { return Text(item); })
-                      .Label(tr({"Kind", "类型"}))
-                      .With(Frame{.width = 132.0F})
-                      .OnChanged([=](std::size_t position) {
-                          RouteTarget next = chain.At(i);
-                          const std::string wanted =
-                              position == 1 ? "group" : position == 2 ? "route" : "provider";
-                          switchTargetKind(next, wanted, provider_ids, groups, route_names);
-                          if (i < hop_kinds.Size()) {
-                              hop_kinds.Set(i, wanted);
-                          }
-                          chain.Set(i, std::move(next));
-                      }));
-        steps.Add(Select(names, selected_name, [](const std::string &item) {
-                      return Text(item.empty() ? std::string{tr({"(none)", "（未选）"})} : item);
-                  })
-                      .Label(kind == "group" ? tr({"Group", "分组"})
-                             : kind == "route" ? tr({"Route", "路由"})
-                                               : tr({"Relay", "中转站"}))
-                      .With(Grow())
-                      .OnChanged([=](std::size_t position) {
-                          if (position >= names.size()) {
-                              return;
-                          }
-                          RouteTarget next = chain.At(i);
-                          setTargetName(next, kind, names[position]);
-                          chain.Set(i, std::move(next));
-                      }));
-        steps.Add(Select(models, selected_model, [](const std::string &item) {
-                      return Text(item.empty() ? std::string{tr({"route's own model", "路由自身模型"})}
-                                               : item);
-                  })
-                      .Label(tr({"Upstream model", "上游模型"}))
-                      .With(Frame{.width = 200.0F})
-                      .OnChanged([=](std::size_t position) {
-                          if (position >= models.size()) {
-                              return;
-                          }
-                          RouteTarget next = chain.At(i);
-                          next.model = models[position];
-                          chain.Set(i, std::move(next));
-                      }));
-        steps.Add(Select(policies, selected_policy, [=](const std::string &item) {
-                      return Text(item.empty()
-                                      ? std::format("{} ({})", tr({"inherit", "继承"}), server_policy)
-                                      : item);
-                  })
-                      .Label(tr({"Policy", "策略"}))
-                      .With(Frame{.width = 150.0F})
-                      .OnChanged([=](std::size_t position) {
-                          if (position >= policies.size()) {
-                              return;
-                          }
-                          RouteTarget next = chain.At(i);
-                          next.policy = policies[position];
-                          chain.Set(i, std::move(next));
-                      }));
+        steps.Add(LabeledSelect(
+            tr({"Kind", "类型"}),
+            Select(kinds, kind == "group" ? 1 : kind == "route" ? 2 : 0,
+                   [](const std::string &item) { return Text(item); })
+                .With(Frame{.width = 132.0F})
+                .OnChanged([=](std::size_t position) {
+                    RouteTarget next = chain.At(i);
+                    const std::string wanted =
+                        position == 1 ? "group" : position == 2 ? "route" : "provider";
+                    switchTargetKind(next, wanted, provider_ids, groups, route_names);
+                    if (i < hop_kinds.Size()) {
+                        hop_kinds.Set(i, wanted);
+                    }
+                    chain.Set(i, std::move(next));
+                })));
+        steps.Add(LabeledSelect(
+            kind == "group" ? tr({"Group", "分组"})
+            : kind == "route" ? tr({"Route", "路由"})
+                               : tr({"Relay", "中转站"}),
+            Select(names, selected_name, [](const std::string &item) {
+                return Text(item.empty() ? std::string{tr({"(none)", "（未选）"})} : item);
+            }).OnChanged([=](std::size_t position) {
+                if (position >= names.size()) {
+                    return;
+                }
+                RouteTarget next = chain.At(i);
+                setTargetName(next, kind, names[position]);
+                chain.Set(i, std::move(next));
+            }))
+                .With(Grow()));
+        steps.Add(LabeledSelect(
+            tr({"Upstream model", "上游模型"}),
+            Select(models, selected_model, [](const std::string &item) {
+                return Text(item.empty() ? std::string{tr({"route's own model", "路由自身模型"})}
+                                         : item);
+            }).With(Frame{.width = 200.0F}).OnChanged([=](std::size_t position) {
+                if (position >= models.size()) {
+                    return;
+                }
+                RouteTarget next = chain.At(i);
+                next.model = models[position];
+                chain.Set(i, std::move(next));
+            })));
+        steps.Add(LabeledSelect(
+            tr({"Policy", "策略"}),
+            Select(policies, selected_policy, [=](const std::string &item) {
+                return Text(item.empty()
+                                ? std::format("{} ({})", tr({"inherit", "继承"}), server_policy)
+                                : item);
+            }).With(Frame{.width = 150.0F}).OnChanged([=](std::size_t position) {
+                if (position >= policies.size()) {
+                    return;
+                }
+                RouteTarget next = chain.At(i);
+                next.policy = policies[position];
+                chain.Set(i, std::move(next));
+            })));
         steps.Add(IconButton(ImageVariant{icon(Ico::ArrowUp)}, tr({"Move up", "上移"}))
                       .With(Enabled(i > 0))
                       .OnClick([=] {
@@ -3751,20 +3146,23 @@ View EditRouteCard(std::size_t index, bool creating, PageData data, State<std::s
         TextField(model).Label(tr({"Model name or wildcard", "模型名或通配符"})).OnChanged(
             [model](const TextEditingValue &value) { model = value; }),
         Row {
-            Select(policies, static_cast<std::size_t>(
-                                 std::ranges::find(policies, policy.Get()) - policies.begin()),
-                   [=](const std::string &item) {
-                       return Text(item.empty()
-                                       ? std::format("{} ({})", tr({"inherit", "继承"}), server_policy)
-                                       : item);
-                   })
-                .Label(tr({"Policy", "策略"}))
-                .With(Grow())
-                .OnChanged([=](std::size_t position) {
-                    if (position < policies.size()) {
-                        policy = policies[position];
-                    }
-                }),
+            LabeledSelect(
+                tr({"Policy", "策略"}),
+                Select(policies,
+                       static_cast<std::size_t>(std::ranges::find(policies, policy.Get()) -
+                                                policies.begin()),
+                       [=](const std::string &item) {
+                           return Text(item.empty()
+                                           ? std::format("{} ({})", tr({"inherit", "继承"}),
+                                                         server_policy)
+                                           : item);
+                       })
+                    .OnChanged([=](std::size_t position) {
+                        if (position < policies.size()) {
+                            policy = policies[position];
+                        }
+                    }))
+                .With(Grow()),
             Switch(tr({"Enabled", "启用"}), enabled).OnChanged(
                 [enabled](bool value) { enabled = value; }),
         }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Center)),
@@ -3957,7 +3355,9 @@ View RouteCard(const Route &route, std::size_t index, PageData data, State<std::
                        Background(theme.colors.primary_container),
                        CornerRadius(theme.shapes.small)));
     head.Add(Mono(model, 13.5F).With(Grow()));
-    head.Add(Switch(tr({"Enabled", "启用"}), route.enabled).OnChanged(toggle));
+    head.Add(Switch(route.enabled)
+                 .With(Semantics{.label = tr({"Enabled", "启用"})})
+                 .OnChanged(toggle));
 
     return Card(Column {
         Row { std::move(head) }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
@@ -3965,8 +3365,8 @@ View RouteCard(const Route &route, std::size_t index, PageData data, State<std::
             route.policy.empty()
                 ? BadgePill(std::format("{} · {}", tr({"policy", "策略"}),
                                         routingPolicyOf(data.config_json)),
-                            ToneRole::Info)
-                : BadgePill(route.policy, ToneRole::Ok),
+                            ToneRole::Neutral)
+                : BadgePill(route.policy, ToneRole::Info),
             model.find('*') != std::string::npos
                 ? BadgePill(tr({"wildcard", "通配"}), ToneRole::Warn)
                 : View{},
@@ -5183,7 +4583,7 @@ View PluginRow(const Plugin &plugin, State<std::string> key, State<LoginFlow> fl
 
     Views badges;
     if (!plugin.title.empty()) {
-        badges.Add(BadgePill(plugin.title));
+        badges.Add(BadgePill(plugin.title, ToneRole::Neutral));
     }
     if (!plugin.management && !plugin.login_status.empty()) {
         const ToneRole login_tone =
@@ -5197,7 +4597,7 @@ View PluginRow(const Plugin &plugin, State<std::string> key, State<LoginFlow> fl
                                          tr({"failures", "次失败"})), ToneRole::Error));
     }
     if (!plugin.version.empty()) {
-        badges.Add(BadgePill(std::format("v{}", plugin.version), ToneRole::Info));
+        badges.Add(BadgePill(std::format("v{}", plugin.version), ToneRole::Neutral));
     }
     if (plugin.official) {
         badges.Add(BadgePill(tr({"official", "官方"}), ToneRole::Ok));
@@ -5219,8 +4619,8 @@ View PluginRow(const Plugin &plugin, State<std::string> key, State<LoginFlow> fl
                 badges.Size() == 0 ? View{} : Flow { std::move(badges) }.With(Spacing(6.0F)),
                 plugin.error.empty() ? View{} : ErrorText(plugin.error),
             }.With(Grow(), Spacing(4.0F), CrossAlign(CrossAxisAlignment::Stretch)),
-            Switch(tr({"Enabled", "启用"}), plugin.enabled)
-                .With(Enabled(!busy))
+            Switch(plugin.enabled)
+                .With(Enabled(!busy), Semantics{.label = tr({"Enabled", "启用"})})
                 .OnChanged([=](bool value) {
                     if (!busy && value != plugin.enabled) {
                         post("/plugins", pluginToggleRequest(plugin.id, value));
@@ -5264,19 +4664,20 @@ View PluginRow(const Plugin &plugin, State<std::string> key, State<LoginFlow> fl
         // gateway's hourly pass actually obeys, and pinning turns it off.
         Row {
             Caption(tr({"Auto-update", "自动更新"})),
-            Switch(tr({"Auto-update", "自动更新"}), plugin.auto_update == "on")
-                .With(Enabled(!busy && !plugin.pinned))
+            Switch(plugin.auto_update == "on")
+                .With(Enabled(!busy && !plugin.pinned),
+                      Semantics{.label = tr({"Auto-update", "自动更新"})})
                 .OnChanged([=](bool value) {
                     if (!busy && !plugin.pinned && value != (plugin.auto_update == "on")) {
                         post("/plugins",
                              pluginAutoUpdateRequest(plugin.id, value ? "on" : "off"));
                     }
                 }),
-            Text(plugin.auto_update_effective
-                     ? tr({"updates automatically", "会自动更新"})
-                     : tr({"updates manually", "需手动更新"}),
-                 TextRole::Label)
-                .With(Grow()),
+            BadgePill(plugin.auto_update_effective
+                          ? tr({"Automatic", "自动更新"})
+                          : tr({"Manual", "手动更新"}),
+                      plugin.auto_update_effective ? ToneRole::Ok : ToneRole::Neutral),
+            Spacer().With(Grow()),
             plugin.source.empty() ? View{} : Caption(plugin.source),
         }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
         plugin.actions.empty()
@@ -5385,24 +4786,24 @@ View LogFilters(State<std::string> query, State<std::string> level, State<std::s
                             query = value.text;
                         })
                 .With(Grow()),
-            pick(levelIds(), level.Get(), levelLabel)
-                .Label(tr({"Level", "级别"}))
-                .With(Frame{.width = 126.0F})
-                .OnChanged([=](std::size_t position) {
-                    if (position < levelIds().size()) {
-                        level = levelIds()[position];
-                    }
-                }),
-            pick(kindIds(), kind.Get(), kindLabel)
-                .Label(tr({"Kind", "类型"}))
-                .With(Frame{.width = 132.0F})
-                .OnChanged([=](std::size_t position) {
-                    if (position < kindIds().size()) {
-                        kind = kindIds()[position];
-                    }
-                }),
+            LabeledSelect(tr({"Level", "级别"}),
+                          pick(levelIds(), level.Get(), levelLabel)
+                              .OnChanged([=](std::size_t position) {
+                                  if (position < levelIds().size()) {
+                                      level = levelIds()[position];
+                                  }
+                              }))
+                .With(Frame{.width = 126.0F}),
+            LabeledSelect(tr({"Kind", "类型"}),
+                          pick(kindIds(), kind.Get(), kindLabel)
+                              .OnChanged([=](std::size_t position) {
+                                  if (position < kindIds().size()) {
+                                      kind = kindIds()[position];
+                                  }
+                              }))
+                .With(Frame{.width = 132.0F}),
             BadgePill(tr(pulse_text), pulse, true),
-        }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
+        }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::End)),
         Row {
             ForEach(std::vector<std::string>{"all", "cache", "failover", "errors"},
                     [=](const std::string &id) {
@@ -5423,13 +4824,19 @@ View LogFilters(State<std::string> query, State<std::string> level, State<std::s
         // The totals describe what the filters currently match, not the ring:
         // a number that disagreed with the rows below it would be worse than
         // no number at all.
-        Row {
-            Caption(std::format("{} {}", totals.requests, tr({"requests", "请求"}))),
-            Caption(std::format("{} {}", humanTokens(totals.tokens), tr({"tokens", "令牌"}))),
-            Caption(std::format("{} {}", totals.cache_hits, tr({"cache hits", "缓存命中"}))),
-            Caption(std::format("{} {}", totals.failed, tr({"failed", "失败"}))),
-            Caption(std::format("{} {}", usd(totals.cost_usd), tr({"spent", "花费"}))),
-        }.With(Spacing(16.0F), CrossAlign(CrossAxisAlignment::Center)),
+        TonalCard(Row {
+            Caption(tr({"Matched", "匹配结果"})),
+            BadgePill(std::format("{} {}", totals.requests, tr({"requests", "请求"})),
+                      ToneRole::Neutral),
+            BadgePill(std::format("{} {}", humanTokens(totals.tokens), tr({"tokens", "令牌"})),
+                      ToneRole::Neutral),
+            BadgePill(std::format("{} {}", totals.cache_hits, tr({"cache hits", "缓存命中"})),
+                      ToneRole::Ok),
+            BadgePill(std::format("{} {}", totals.failed, tr({"failed", "失败"})),
+                      totals.failed > 0 ? ToneRole::Error : ToneRole::Neutral),
+            BadgePill(std::format("{} {}", usd(totals.cost_usd), tr({"spent", "花费"})),
+                      ToneRole::Neutral),
+        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center))),
     }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch));
 }
 
@@ -5595,6 +5002,14 @@ View SettingRow(const Setting &setting, State<PageData> data, State<SettingDraft
         });
     };
 
+    if (setting.kind == "switch") {
+        return Column {
+            SettingToggleRow(setting.label, setting.hint, setting.value == "true", !busy,
+                             [=](bool value) { commitNow(value ? "true" : "false"); }),
+            error->empty() ? View{} : ErrorText(error.Get()),
+        }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch));
+    }
+
     const std::string target = [&] {
         const auto found = drafts->find(setting.key);
         return found != drafts->end() ? found->second : setting.value;
@@ -5608,10 +5023,9 @@ View SettingRow(const Setting &setting, State<PageData> data, State<SettingDraft
         }
     }
 
+    const bool edited = drafts->contains(setting.key);
     View control;
-    bool labelled = false;
     if (setting.kind == "number" || setting.kind == "secret" || setting.kind == "text") {
-        labelled = true;
         control = TextField(field)
                       .Label(setting.label)
                       .Secure(setting.kind == "secret")
@@ -5625,10 +5039,6 @@ View SettingRow(const Setting &setting, State<PageData> data, State<SettingDraft
                               }
                           });
                       });
-    } else if (setting.kind == "switch") {
-        const bool on = setting.value == "true";
-        control = Switch(tr({"Enabled", "启用"}), on).OnChanged(
-            [=](bool value) { commitNow(value ? "true" : "false"); });
     } else {
         std::size_t selected = 0;
         std::vector<StringVariant> labels;
@@ -5647,17 +5057,31 @@ View SettingRow(const Setting &setting, State<PageData> data, State<SettingDraft
     }
 
     // A TextField draws its own label; adding one above it prints the same word
-    // twice. A Switch and a SegmentedButton carry no visible label of their own,
-    // so those keep the outer row.
-    const bool edited = drafts->contains(setting.key);
-    Views rows;
-    if (!labelled) {
-        rows.Add(Text(setting.label, TextRole::Label));
+    // twice. A SegmentedButton carries no visible label of its own, so it keeps
+    // the outer label and hint.
+    if (setting.kind == "choice") {
+        return Column {
+            Text(setting.label, TextRole::Body)
+                .Style(TextStyle{.font = Font::System(13.5F).WithWeight(FontWeight::Medium),
+                                 .foreground = UseTheme().colors.on_surface}),
+            setting.hint.empty() ? View{} : Caption(setting.hint),
+            std::move(control),
+            error->empty() ? View{} : ErrorText(error.Get()),
+        }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch));
     }
+
+    Views rows;
     rows.Add(std::move(control));
     if (!setting.hint.empty() || edited) {
-        rows.Add(Text(edited ? std::string{tr({"unsaved", "未保存"})} : setting.hint,
-                      TextRole::Label));
+        Views hint_row;
+        if (!setting.hint.empty()) {
+            hint_row.Add(Caption(setting.hint).With(Grow()));
+        }
+        if (edited) {
+            hint_row.Add(BadgePill(tr({"Unsaved", "未保存"}), ToneRole::Warn));
+        }
+        rows.Add(Row { std::move(hint_row) }
+                      .With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)));
     }
     if (!error->empty()) {
         rows.Add(ErrorText(error.Get()));
@@ -5674,6 +5098,7 @@ View AdminKeyCard(const Setting &setting, State<SettingDrafts> drafts, State<boo
                   State<std::string> key) {
     const Setting row = setting;
     const auto clipboard = UseApplication().Clipboard();
+    auto toast = UseToast();
     const std::string target = [&] {
         const auto found = drafts->find("api_key");
         return found != drafts->end() ? found->second : row.value;
@@ -5725,7 +5150,11 @@ View AdminKeyCard(const Setting &setting, State<SettingDrafts> drafts, State<boo
             TextBtn(
                 Button(tr({"Copy", "复制"}))
                     .With(Enabled(clipboard->SupportsSynchronousText()))
-                    .OnClick([clipboard, text] { clipboard->WriteText(text->text); })),
+                    .OnClick([clipboard, toast, text] {
+                        if (clipboard->WriteText(text->text)) {
+                            toast.Show(tr({"Key copied", "已复制密钥"}));
+                        }
+                    })),
             Spacer().With(Grow()),
             confirm_clear.Get()
                 ? View{Row {
@@ -5847,6 +5276,7 @@ View SettingCard(SettingsSection section, State<PageData> data, State<SettingDra
 View MarketRow(const MarketEntry &entry, State<std::string> key, std::function<void()> on_changed) {
     auto http = UseService<HttpClient>();
     auto clipboard = UseApplication().Clipboard();
+    auto toast = UseToast();
     auto busy = UseState(false);
     auto error = UseState(std::string{});
     auto tasks = UseTaskScope();
@@ -5860,7 +5290,7 @@ View MarketRow(const MarketEntry &entry, State<std::string> key, std::function<v
                     Text(entry.name.empty() ? entry.id : entry.name)
                         .LineLimit(1)
                         .With(Grow()),
-                    BadgePill(tr(marketKindLabel(entry.kind))),
+                    BadgePill(tr(marketKindLabel(entry.kind)), ToneRole::Neutral),
                     entry.official ? View{BadgePill(tr({"official", "官方"}), ToneRole::Ok)}
                                    : View{},
                 }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
@@ -5903,7 +5333,11 @@ View MarketRow(const MarketEntry &entry, State<std::string> key, std::function<v
                   Caption(tr({"Source", "源码"})),
                   SelectionArea { Mono(entry.url, 11.5F) }.With(Grow()),
                   IconButton(ImageVariant{icon(Ico::Copy)}, tr({"Copy", "复制"}))
-                      .OnClick([=] { clipboard->WriteText(entry.url); }),
+                      .OnClick([=] {
+                          if (clipboard->WriteText(entry.url)) {
+                              toast.Show(tr({"Source URL copied", "已复制来源链接"}));
+                          }
+                      }),
               }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
     }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)));
 }
@@ -6391,11 +5825,26 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                 }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
                 TonalCard(Row {
                     glyph(Ico::Routes, 15.0F, toneOf(UseTheme(), ToneRole::Info).fg),
-                    Caption(std::format("{} {}", tr({"Server routing policy", "服务器路由策略"}),
-                                        policy)),
-                    Caption(tr({"· every route inherits it unless it overrides one",
-                                "· 每条路由默认继承，可单独覆盖"})),
-                }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center))),
+                    Column {
+                        Text(tr({"Model routing & automatic failover",
+                                 "模型路由与自动故障转移"}),
+                             TextRole::Body)
+                            .Style(TextStyle{
+                                .font = Font::System(13.5F).WithWeight(FontWeight::Medium),
+                                .foreground = UseTheme().colors.on_surface}),
+                        Caption(tr({"Requests try each hop top-to-bottom until one answers. Each route "
+                                    "inherits the global policy unless overridden.",
+                                    "请求按顺序自上而下尝试目标中转站；每条路由默认继承全局策略，也可单独覆盖。"})),
+                    }.With(Grow(), Spacing(2.0F), CrossAlign(CrossAxisAlignment::Stretch)),
+                    BadgePill(std::format("{} · {}", tr({"Policy", "策略"}), policy),
+                              ToneRole::Info),
+                    TextBtn(Button(tr({"Adjust policy", "调整策略"}))
+                                .OnClick([=] {
+                                    settings_section =
+                                        static_cast<std::size_t>(SettingsSection::Routing);
+                                    on_navigate(5);
+                                })),
+                }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center))),
                 Row {
                     Caption(std::format("{} / {} {}", visible_routes.size(), data->routes.size(),
                                         tr({"routes shown", "条路由"})))
@@ -6737,7 +6186,11 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                                             tr({"Listening at", "监听地址"}), address)).With(Grow()),
                         IconButton(ImageVariant{icon(Ico::Copy)},
                                    tr({"Copy the address", "复制地址"}))
-                            .OnClick([clipboard, address] { clipboard->WriteText(address); }),
+                            .OnClick([=] {
+                                if (clipboard->WriteText(address)) {
+                                    toast.Show(tr({"Listening address copied", "已复制监听地址"}));
+                                }
+                            }),
                     }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)))
                         .Key("conn-listen"));
                 if (const Setting *admin_key = find_setting("api_key")) {
@@ -7138,6 +6591,7 @@ View Sidebar(State<std::size_t> selected, State<bool> dark, State<bool> chinese,
     const ThemeSpec &theme = UseTheme();
     const ApplicationHandle application = UseApplication();
     const auto clipboard = application.Clipboard();
+    auto toast = UseToast();
 
     std::vector<NavigationItem> items;
     const std::array<Ico, 6> icons{Ico::Overview, Ico::Providers, Ico::Routes, Ico::Logs,
@@ -7165,7 +6619,7 @@ View Sidebar(State<std::size_t> selected, State<bool> dark, State<bool> chinese,
         items.emplace_back(ImageVariant{icon(Ico::Plugins)}, page.title);
     }
 
-    const std::string address = consoleUrl(options.https, options.port);
+    const std::string endpoint = consoleUrl(options.https, options.port, "/v1");
     const Label role = options.serving ? Label{"hosting the gateway", "正在托管网关"}
                                        : Label{"attached to a gateway", "连接到已有网关"};
 
@@ -7179,8 +6633,10 @@ View Sidebar(State<std::size_t> selected, State<bool> dark, State<bool> chinese,
                   Background(theme.colors.primary),
                   CornerRadius(theme.shapes.medium)),
         Text("gale", TextRole::Body)
-            .Style(TextStyle{.font = Font::Monospace(15.0F).WithWeight(FontWeight::SemiBold),
-                             .foreground = theme.colors.on_surface}),
+            .Style(TextStyle{.font = Font::Monospace(15.5F).WithWeight(FontWeight::SemiBold),
+                             .foreground = theme.colors.on_surface})
+            .With(Grow()),
+        BadgePill(std::format("v{}", gale::kVersion), ToneRole::Neutral),
     }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center));
 
     // The badge reports what the last read actually found. It is the card's
@@ -7193,12 +6649,17 @@ View Sidebar(State<std::size_t> selected, State<bool> dark, State<bool> chinese,
 
     View status = Column {
         Row {
-            BadgePill(tr(gatewayLabel(reach)), reach_role, true),
+            BadgePill(std::string{tr(gatewayLabel(reach))}, reach_role, true),
             Spacer().With(Grow(1.0F)),
-            IconButton(ImageVariant{icon(Ico::Copy)}, tr({"Copy the base URL", "复制基础地址"}))
-                .OnClick([clipboard, address] { clipboard->WriteText(address); }),
+            IconButton(ImageVariant{icon(Ico::Copy)},
+                       tr({"Copy endpoint URL", "复制本地接口地址"}))
+                .With(Tooltip(tr({"Copy endpoint URL", "复制本地接口地址"})))
+                .OnClick([=] {
+                    clipboard->WriteText(endpoint);
+                    toast.Show(tr({"Endpoint copied", "已复制本地接口地址"}));
+                }),
         }.With(CrossAlign(CrossAxisAlignment::Center)),
-        Mono(address, 12.0F, theme.colors.on_surface),
+        Mono(endpoint, 11.5F, theme.colors.on_surface),
         Caption(tr(role)),
     }.With(Spacing(5.0F), CrossAlign(CrossAxisAlignment::Stretch), Padding(12.0F),
            Background(theme.colors.surface_container), CornerRadius(theme.shapes.medium),
@@ -7207,14 +6668,20 @@ View Sidebar(State<std::size_t> selected, State<bool> dark, State<bool> chinese,
     View dock = Row {
         IconButton(ImageVariant{icon(dark.Get() ? Ico::Sun : Ico::Moon)},
                    dark.Get() ? tr({"Light mode", "浅色模式"}) : tr({"Dark mode", "深色模式"}))
+            .With(Tooltip(dark.Get() ? tr({"Switch to light mode", "切换到浅色模式"})
+                                     : tr({"Switch to dark mode", "切换到深色模式"})))
             .OnClick([dark] { dark = !dark.Get(); }),
         IconButton(ImageVariant{icon(Ico::Globe)},
                    chinese.Get() ? std::string{"Switch to English"} : std::string{"切换到中文"})
+            .With(Tooltip(chinese.Get() ? std::string{"Switch to English"}
+                                        : std::string{"切换到中文"}))
             .OnClick([chinese] {
                 setLanguage(!chinese.Get());
                 chinese = !chinese.Get();
             }),
         IconButton(ImageVariant{icon(Ico::Sliders)}, tr({"Service control", "服务控制"}))
+            .With(Tooltip(tr({"Reload, reset, or shut down the gateway",
+                              "重新加载、重置统计或关闭网关"})))
             .OnClick(on_service),
     }.With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Center));
 
@@ -7240,7 +6707,8 @@ View Sidebar(State<std::size_t> selected, State<bool> dark, State<bool> chinese,
     sidebar.Add(Row {
         Caption(tr({"Start at login", "开机自启"})).With(Grow()),
         Switch(autostart_state == AutostartState::Enabled)
-            .With(Enabled(autostart_state != AutostartState::Unsupported))
+            .With(Enabled(autostart_state != AutostartState::Unsupported),
+                  Semantics{.label = tr({"Start at login", "开机自启"})})
             .OnChanged([](bool value) {
                 autostart_state = value
                                       ? enableAutostart(autostartArguments(last_args)).state

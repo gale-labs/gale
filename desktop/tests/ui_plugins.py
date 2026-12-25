@@ -221,10 +221,10 @@ def main():
         mock.wait_for(lambda r: r["path"] == "/__gale/status", what="status")
         settle(display)
         x11 = X11(display)
-        x11.click(568, 219)
+        x11.click(580, 430)
         x11.type(mock.key)
         before_connect = frame_value(display)
-        x11.click(280, 255)
+        x11.click(580, 480)
         mock.wait_for(lambda r: r["auth"] == f"Bearer {mock.key}", what="authorized read")
         wait_frame_change(display, before_connect)
         settle(display)
@@ -237,7 +237,7 @@ def main():
         settle(display)
         shot("02-preset-dialog.png")
         mark = len(mock.requests)
-        x11.click(860, 636)
+        x11.click(860, 612)
         saved = mock.wait_for(lambda r: r["method"] == "PUT", what="preset save", after=mark)
         mock.wait_for(lambda r: r["method"] == "GET" and
                       r["path"] == "/__gale/config",
@@ -260,7 +260,7 @@ def main():
                       what="market read")
         settle(display)
         shot("04-plugin-actions.png")
-        action = press(x11, display, mock, 312, 462,
+        action = press(x11, display, mock, 315, 522,
                        lambda r: r["path"] == "/__gale/plugins/action",
                        "plugin action")
         assert action["method"] == "POST", action["method"]
@@ -274,7 +274,7 @@ def main():
         navigate(294, "/__gale/config", "route read")
         shot("06-route-panel.png")
         before = frame_value(display)
-        x11.click(885, 288)
+        x11.click(885, 325)
         panel_read = mock.wait_for(lambda r: r["method"] == "GET"
                                    and r["path"] == "/__gale/plugins",
                                    what="panel plugin read")

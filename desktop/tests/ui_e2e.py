@@ -267,8 +267,30 @@ class XWindowAttributes(ctypes.Structure):
     ]
 
 
-# display -> the app's own X window id, filled in by `X11.__init__`.
+# display -> the app's own X window id and cached X11 connection.
 _APP_WINDOWS = {}
+_X11_CLIENTS = {}
+
+
+class _XImage(ctypes.Structure):
+    _fields_ = [
+        ("width", ctypes.c_int),
+        ("height", ctypes.c_int),
+        ("xoffset", ctypes.c_int),
+        ("format", ctypes.c_int),
+        ("data", ctypes.POINTER(ctypes.c_ubyte)),
+        ("byte_order", ctypes.c_int),
+        ("bitmap_unit", ctypes.c_int),
+        ("bitmap_bit_order", ctypes.c_int),
+        ("bitmap_pad", ctypes.c_int),
+        ("depth", ctypes.c_int),
+        ("bytes_per_line", ctypes.c_int),
+        ("bits_per_pixel", ctypes.c_int),
+        ("red_mask", ctypes.c_ulong),
+        ("green_mask", ctypes.c_ulong),
+        ("blue_mask", ctypes.c_ulong),
+        ("obdata", ctypes.c_void_p),
+    ]
 
 
 class X11:
@@ -309,6 +331,7 @@ class X11:
         # mapped, so capturing the root returns a stale picture and every
         # "did the screen change?" assertion reads the past.
         _APP_WINDOWS[display] = self.window
+        _X11_CLIENTS[display] = self
 
     def _display(self):
         return ctypes.c_void_p(self.display)
@@ -386,12 +409,22 @@ class X11:
             time.sleep(0.12)
         time.sleep(0.4)
 
-    def key(self, name):
+    def _press(self, name, down=True):
+        if name in ("Control_L", "Control_R"):
+            xkb_core_keyboard = 0x0100
+            control_mask = 4
+            self.xlib.XkbLockModifiers(self._display(), xkb_core_keyboard,
+                                       control_mask, control_mask if down else 0)
+            self.xlib.XFlush(self._display())
+            return
         keysym = self.xlib.XStringToKeysym(name.encode())
         keycode = self.xlib.XKeysymToKeycode(self._display(), keysym)
-        self.xtst.XTestFakeKeyEvent(self._display(), keycode, True, 0)
-        self.xtst.XTestFakeKeyEvent(self._display(), keycode, False, 0)
+        self.xtst.XTestFakeKeyEvent(self._display(), keycode, bool(down), 0)
         self.xlib.XFlush(self._display())
+
+    def key(self, name):
+        self._press(name, True)
+        self._press(name, False)
 
     def type(self, text):
         """Type ASCII through XTest, locking XKB modifiers for shifted keys.
@@ -493,6 +526,49 @@ def press(x11, display, mock, x, y, predicate, what, attempts=3):
                          f"saw {[r['path'] for r in mock.requests[start:]]}")
 
 
+def _xget_bgrx(display):
+    """Capture the target window directly from X11 as packed (width, height, BGRX bytes)."""
+    client = _X11_CLIENTS.get(display)
+    if client is None:
+        return None
+    xlib = client.xlib
+    if not hasattr(xlib, "_gale_ximage_setup"):
+        xlib.XGetImage.restype = ctypes.POINTER(_XImage)
+        xlib.XGetImage.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+            ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_int,
+        ]
+        xlib.XDestroyImage.restype = ctypes.c_int
+        xlib.XDestroyImage.argtypes = [ctypes.POINTER(_XImage)]
+        xlib._gale_ximage_setup = True
+    dpy = client._display()
+    win = _APP_WINDOWS.get(display) or xlib.XDefaultRootWindow(dpy)
+    attrs = XWindowAttributes()
+    if not xlib.XGetWindowAttributes(dpy, ctypes.c_ulong(win), ctypes.byref(attrs)):
+        return None
+    if attrs.map_state != 2:
+        return None
+    w, h = attrs.width, attrs.height
+    if w <= 0 or h <= 0:
+        return None
+    img = xlib.XGetImage(dpy, ctypes.c_ulong(win), 0, 0, w, h, 0xFFFFFFFF, 2)  # ZPixmap
+    if not img:
+        return None
+    try:
+        xi = img.contents
+        if (xi.bits_per_pixel != 32 or xi.byte_order != 0 or
+                xi.red_mask != 0xFF0000 or xi.green_mask != 0xFF00 or xi.blue_mask != 0xFF):
+            return None
+        stride = xi.bytes_per_line
+        buf = ctypes.string_at(xi.data, stride * h)
+        if stride != w * 4:
+            row_w = w * 4
+            buf = b"".join(buf[y * stride:y * stride + row_w] for y in range(h))
+        return w, h, buf
+    finally:
+        xlib.XDestroyImage(img)
+
+
 def _target(display):
     """The window to capture: the app's, or the root before it is known."""
     window = _APP_WINDOWS.get(display)
@@ -523,6 +599,11 @@ def frame_mean(display):
 
 def frame_value(display):
     """The same fingerprint as a number, so it can be compared with a tolerance."""
+    snap = _xget_bgrx(display)
+    if snap is not None:
+        w, h, raw = snap
+        rgb_sum = sum(raw[0::4]) + sum(raw[1::4]) + sum(raw[2::4])
+        return (rgb_sum * 257.0) / (w * h * 3.0)
     raw = subprocess.run(["magick", "import", "-display", display, "-window", _target(display),
                           "png:-"], check=True, capture_output=True).stdout
     out = subprocess.run(["magick", "-", "-format", "%[mean]", "info:"], input=raw,
@@ -537,9 +618,15 @@ def badge_color(display):
     it accepts this key, so the two failure states are asserted on pixels rather
     than on a label a screenshot would only show if it were read by eye.
     """
+    snap = _xget_bgrx(display)
+    if snap is not None:
+        w, h, raw = snap
+        if w > 39 and h > 94:
+            off = (94 * w + 39) * 4
+            return f"srgb({raw[off + 2]},{raw[off + 1]},{raw[off]})"
     raw = subprocess.run(["magick", "import", "-display", display, "-window", _target(display),
                           "png:-"], check=True, capture_output=True).stdout
-    out = subprocess.run(["magick", "-", "-crop", "1x1+37+93", "-format", "%[pixel:p{0,0}]",
+    out = subprocess.run(["magick", "-", "-crop", "1x1+39+94", "-format", "%[pixel:p{0,0}]",
                           "info:"], input=raw, check=True, capture_output=True)
     return out.stdout.decode().strip()
 
@@ -549,10 +636,20 @@ def badge_color(display):
 BADGE_OK = {"srgb(4,120,87)", "srgb(110,231,183)"}
 BADGE_WARN = {"srgb(180,83,9)", "srgb(252,211,77)"}
 BADGE_ERROR = {"srgb(190,18,60)", "srgb(253,164,175)"}
+_HOTPINK_RE = re.compile(rb"(?=[\xae-\xba][\x63-\x6f][\xf9-\xff])", re.DOTALL)
 
 
 def assert_no_fallback_paint(display, what):
     """Fail if GTK4's GskCairoRenderer drew its #FF69B4 fallback rectangle."""
+    snap = _xget_bgrx(display)
+    if snap is not None:
+        w, h, raw = snap
+        hits = sum(1 for m in _HOTPINK_RE.finditer(raw) if (m.start() & 3) == 0)
+        ratio = hits / (w * h)
+        assert ratio <= 0.001, (
+            f"{what}: detected GTK fallback hotpink (#FF69B4) area ratio={ratio:.4f}"
+        )
+        return
     raw = subprocess.run(["magick", "import", "-display", display, "-window", _target(display),
                           "png:-"], check=True, capture_output=True).stdout
     out = subprocess.run(
@@ -585,11 +682,11 @@ def wait_frame_change(display, baseline, timeout=30.0):
     while time.time() < deadline:
         if abs(frame_value(display) - baseline) > STILL:
             return
-        time.sleep(0.3)
+        time.sleep(0.12)
     raise AssertionError("the window never left the previous frame")
 
 
-def settle(display, quiet=1.2, timeout=30.0):
+def settle(display, quiet=0.7, timeout=30.0):
     """Wait until the frame stops changing.
 
     The private Xwayland renders in software: a page with a few rows takes
@@ -600,7 +697,7 @@ def settle(display, quiet=1.2, timeout=30.0):
     last = frame_value(display)
     stable_since = time.time()
     while time.time() < deadline:
-        time.sleep(0.3)
+        time.sleep(0.12)
         current = frame_value(display)
         if abs(current - last) > STILL:
             last = current
@@ -664,16 +761,16 @@ def verify_relay_creation(x11, display, mock, shots):
     settle(display)
     if shots:
         screenshot(display, os.path.join(shots, "add-01-form.png"))
-    x11.click(200, 250)
+    x11.click(200, 298)
     x11.type("My Relay")
-    x11.click(650, 250)
+    x11.click(650, 298)
     x11.type("my-relay")
-    x11.click(400, 310)
+    x11.click(400, 359)
     x11.type("easy-relay.example/v1/chat/completions")
-    x11.click(400, 370)
+    x11.click(400, 420)
     x11.type("\u0024{NEW_RELAY_KEY}")
     before_detection = frame_value(display)
-    detected = press(x11, display, mock, 460, 468,
+    detected = press(x11, display, mock, 460, 543,
                      lambda r: r["path"] == "/__gale/probe", "draft model discovery")
     request = json.loads(detected["body"])
     assert request["base_url"] == "https://easy-relay.example/v1", request["base_url"]
@@ -752,7 +849,7 @@ def verify_plugin_login(x11, display, mock, shots):
 
     # 8. A login is started on request and cancelled on request. Neither
     #    step may be reached by merely opening the page.
-    started = press(x11, display, mock, 678, 306,
+    started = press(x11, display, mock, 730, 306,
                     lambda r: r["path"].endswith("/plugins/login/start"), "login start")
     assert started["method"] == "POST", started["method"]
     # `/plugins/login/start` names the provider; only the later complete and
@@ -772,7 +869,7 @@ def verify_plugin_login(x11, display, mock, shots):
     # 8b. The native OAuth dialog is exercised all the way through: start,
     # read the address on screen, paste the callback, and complete. This
     # is the flow described in plugins.md — cancel alone is not enough.
-    started = press(x11, display, mock, 678, 306,
+    started = press(x11, display, mock, 730, 306,
                     lambda r: r["path"].endswith("/plugins/login/start"), "login start again")
     assert json.loads(started["body"])["provider"] == "claude-code", started["body"]
     settle(display)
@@ -792,7 +889,7 @@ def verify_plugin_login(x11, display, mock, shots):
         screenshot(display, os.path.join(shots, "13c-login-complete.png"))
 
     mock.polls = 0
-    press(x11, display, mock, 678, 306,
+    press(x11, display, mock, 730, 306,
           lambda r: r["path"].endswith("/plugins/login/start"), "poll login")
     settle(display)
     if shots:
@@ -856,13 +953,13 @@ def main():
         #    key is never sent anywhere else.
         x11 = X11(display)
         print(f"window at {x11.origin}")
-        x11.click(568, 219)          # the key field
+        x11.click(580, 430)          # the key field
         x11.type(mock.key)
         time.sleep(0.2)
         if shots:
             screenshot(display, os.path.join(shots, "02-key-entered.png"))
         before_connect = frame_value(display)
-        x11.click(280, 255)          # Connect
+        x11.click(580, 480)          # Connect
         authed = mock.wait_for(lambda r: r["auth"] == f"Bearer {mock.key}",
                                what="authorized read")
         assert authed["path"] == "/__gale/status", authed["path"]
@@ -914,11 +1011,15 @@ def main():
         if args.add_relay_only:
             verify_relay_creation(x11, display, mock, shots)
             return
-        press(x11, display, mock, 820, 420,
+        scroll_base = frame_value(display)
+        x11.mouse_wheel(500, 450, 20)
+        wait_frame_change(display, scroll_base)
+        settle(display)
+        press(x11, display, mock, 853, 602,
               lambda r: r["path"] == "/__gale/config", "manage routes from model card")
         navigate(x11, display, mock, 204, "/__gale/status")
         before_details = frame_value(display)
-        x11.click(836, 332)          # Monitoring at the bottom of the traffic card
+        x11.click(860, 115)          # Full monitoring segmented toggle
         wait_frame_change(display, before_details)
         settle(display)
         lower_base = frame_value(display)
@@ -947,7 +1048,7 @@ def main():
             screenshot(display, os.path.join(shots, "04-providers.png"))
 
         before_edit = frame_value(display)
-        x11.click(408, 490)          # Edit on the first provider
+        x11.click(408, 481)          # Edit on the first provider
         wait_frame_change(display, before_edit)
         settle(display)
         if shots:
@@ -1000,7 +1101,7 @@ def main():
         writes = lambda: [r for r in mock.requests if r["method"] != "GET"]
         before = len(writes())
         before_reopen = frame_value(display)
-        x11.click(408, 490)          # Edit
+        x11.click(408, 481)          # Edit
         wait_frame_change(display, before_reopen)
         settle(display)
         before_cancel = frame_value(display)
@@ -1068,7 +1169,7 @@ def main():
         navigate(x11, display, mock, 336, "/__gale/logs?since=0&limit=80")
         before_typing = frame_mean(display)
         writes_before = len(writes())
-        x11.click(400, 131)          # the search field
+        x11.click(400, 156)          # the search field
         x11.type("gpt-4o")
         time.sleep(0.6)
         after_typing = frame_mean(display)
@@ -1080,7 +1181,7 @@ def main():
 
         # A chip narrows by outcome. Same rule: no request, but the picture moves.
         before_chip = frame_mean(display)
-        x11.click(525, 176)          # 错误 / errors
+        x11.click(525, 200)          # 错误 / errors
         time.sleep(0.8)
         assert frame_mean(display) != before_chip, "an outcome chip must redraw the list"
         if shots:
@@ -1144,7 +1245,7 @@ def main():
             if shots:
                 screenshot(display, os.path.join(shots, "13e-installed.png"))
             start = len(mock.requests)
-            x11.click(536, 306)      # the enable switch on the first row
+            x11.click(660, 306)      # the enable switch on the first row
             deadline = time.time() + 5.0
             while time.time() < deadline and toggled is None:
                 for request in list(mock.requests[start:]):
@@ -1214,7 +1315,7 @@ def main():
         # proves the write path end to end: the document that reaches the
         # gateway keeps the secrets it was read with and only the flag moved.
         switch_index = len(mock.requests)
-        x11.click(502, 597)          # the "reload on config change" switch
+        x11.click(848, 593)          # the "reload on config change" switch
         toggled = mock.wait_for(lambda r: r["method"] == "PUT", what="settings save",
                                 after=switch_index)
         document = json.loads(toggled["body"])["config"]
@@ -1239,7 +1340,7 @@ def main():
         # that land are not the point — the badge and the absent write are.
         writes_before_draft = len(writes())
         draft_before = frame_mean(display)
-        x11.click(600, 493)          # the port field
+        x11.click(600, 518)          # the port field
         time.sleep(0.6)
         x11.type("9")
         time.sleep(1.0)

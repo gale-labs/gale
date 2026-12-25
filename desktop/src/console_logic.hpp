@@ -2147,6 +2147,137 @@ inline Provider presetProvider(const ProviderPreset &preset, const std::vector<P
     return provider;
 }
 
+// The six relays a first-time operator can add in one click. These live in the
+// window rather than the gateway so the list can grow without a config change.
+inline const std::vector<ProviderPreset> &builtinProviderPresets() {
+    static const std::vector<ProviderPreset> presets{
+        ProviderPreset{"openai", "openai", "OpenAI", "https://api.openai.com/v1", "openai",
+                       {"gpt-4o", "gpt-4o-mini"}, true},
+        ProviderPreset{"deepseek", "deepseek", "DeepSeek", "https://api.deepseek.com/v1",
+                       "openai", {"deepseek-chat", "deepseek-reasoner"}, true},
+        ProviderPreset{"anthropic", "anthropic", "Anthropic", "https://api.anthropic.com",
+                       "anthropic", {"claude-sonnet-4-20250514", "claude-3-5-haiku-20241022"},
+                       true},
+        ProviderPreset{"gemini", "gemini", "Gemini",
+                       "https://generativelanguage.googleapis.com/v1beta", "gemini",
+                       {"gemini-2.5-flash", "gemini-2.5-pro"}, true},
+        ProviderPreset{"ollama", "ollama", "Ollama", "http://127.0.0.1:11434/v1", "openai",
+                       {}, true},
+        ProviderPreset{"openrouter", "openrouter", "OpenRouter",
+                       "https://openrouter.ai/api/v1", "openai", {}, true},
+    };
+    return presets;
+}
+
+inline Label presetTagLabel(std::string_view key) {
+    if (key == "ollama") {
+        return {"Local", "本地"};
+    }
+    if (key == "openai" || key == "deepseek" || key == "anthropic" || key == "gemini") {
+        return {"Official", "官方"};
+    }
+    if (key == "openrouter") {
+        return {"Aggregator", "聚合"};
+    }
+    return {"Preset", "预设"};
+}
+
+// ── onboarding checklist ────────────────────────────────────────────────────
+
+struct OnboardingStep {
+    std::string id;
+    Label title;
+    Label description;
+    Label action;
+    bool done = false;
+    std::size_t target_page = 0;
+};
+
+struct OnboardingStatus {
+    bool has_relays = false;
+    bool has_models = false;
+    bool has_traffic = false;
+    int completed = 0;
+    int total = 3;
+    bool all_done = false;
+    std::vector<OnboardingStep> steps;
+};
+
+// Pure computation over what `/status` and `/v1/models` already report, so the
+// overview checklist needs no extra management endpoint.
+inline OnboardingStatus computeOnboarding(const Overview &overview) {
+    OnboardingStatus status;
+    status.has_relays = !overview.relays.empty();
+    status.has_models = !overview.models_available.empty();
+    status.has_traffic = overview.total_requests > 0;
+    status.steps.push_back(OnboardingStep{
+        "relay",
+        {"Add an AI relay", "添加 AI 中转站"},
+        {"Connect OpenAI, DeepSeek, Claude, or local Ollama.",
+         "接入 OpenAI、DeepSeek、Claude 或本地 Ollama 等服务。"},
+        {"Add relay", "去添加"},
+        status.has_relays,
+        1,
+    });
+    status.steps.push_back(OnboardingStep{
+        "route",
+        {"Set up model routes", "配置模型路由"},
+        {"Auto-map models from relays or define failover chains.",
+         "一键自动映射模型，或配置主备容灾切换链。"},
+        {"Configure routes", "去配置"},
+        status.has_models,
+        2,
+    });
+    status.steps.push_back(OnboardingStep{
+        "request",
+        {"Send your first request", "发起首次请求"},
+        {"Copy the local endpoint below into any AI client.",
+         "复制下方本地接口地址填入任意 AI 客户端即可使用。"},
+        {"Copy endpoint", "复制地址"},
+        status.has_traffic,
+        0,
+    });
+    status.completed = 0;
+    for (const auto &step : status.steps) {
+        if (step.done) {
+            ++status.completed;
+        }
+    }
+    status.total = 3;
+    status.all_done = status.completed == status.total;
+    return status;
+}
+
+// A copy-ready snippet for the client the operator picked. `origin_url` may be
+// either the bare origin or the `/v1` base the window displays; the snippet
+// normalizes it so the pasted URL never carries a doubled `/v1`.
+inline std::string clientConnectSnippet(std::string_view kind, std::string_view origin_url,
+                                        std::string_view model_name) {
+    std::string base{origin_url};
+    while (!base.empty() && base.back() == '/') {
+        base.pop_back();
+    }
+    if (base.size() >= 3 && base.compare(base.size() - 3, 3, "/v1") == 0) {
+        base.resize(base.size() - 3);
+        while (!base.empty() && base.back() == '/') {
+            base.pop_back();
+        }
+    }
+    const std::string_view model = model_name.empty() ? std::string_view{"gpt-4o"} : model_name;
+    if (kind == "openai") {
+        return std::format("BASE_URL: {}/v1\nAPI_KEY:  none (or server.api_key)\nMODEL:    {}",
+                           base, model);
+    }
+    if (kind == "claude") {
+        return std::format("export ANTHROPIC_BASE_URL={}\nexport ANTHROPIC_AUTH_TOKEN=none",
+                           base);
+    }
+    return std::format(
+        "curl {}/v1/chat/completions \\\n  -H \"Content-Type: application/json\" \\\n"
+        "  -d '{{\"model\":\"{}\",\"messages\":[{{\"role\":\"user\",\"content\":\"Hello!\"}}]}}'",
+        base, model);
+}
+
 // ── model-map preview ───────────────────────────────────────────────────────
 
 // A model-map plugin rewrites the model name a client asked for before the
@@ -4866,6 +4997,37 @@ inline std::string formatUpdateProgress(std::uint64_t downloaded, std::uint64_t 
         return std::format("{} / {} ({:.0f}%)", humanBytes(downloaded), humanBytes(total), pct);
     }
     return humanBytes(downloaded);
+}
+
+// Responsive grid plan for overview available models so long model catalogs
+// form balanced multi-column rows instead of a tall single column.
+struct ModelGridPlan {
+    std::size_t columns = 2;
+    std::size_t visible_count = 0;
+    bool truncated = false;
+};
+
+inline std::size_t availableModelColumns(float window_width, bool side_by_side = false) {
+    const float w = window_width > 1.0F ? window_width : 1024.0F;
+    const float effective = side_by_side ? (w - 340.0F) : w;
+    if (effective >= 1150.0F) {
+        return 3;
+    }
+    if (effective >= 640.0F) {
+        return 2;
+    }
+    return 1;
+}
+
+inline ModelGridPlan planAvailableModelGrid(std::size_t total, float window_width,
+                                            bool expanded, bool side_by_side = false) {
+    const std::size_t cols = availableModelColumns(window_width, side_by_side);
+    // Show up to 3 complete rows when collapsed (6 in 2-col, 9 in 3-col).
+    const std::size_t collapsed_cap = std::max<std::size_t>(cols * 3, 6);
+    if (expanded || total <= collapsed_cap) {
+        return {.columns = cols, .visible_count = total, .truncated = false};
+    }
+    return {.columns = cols, .visible_count = collapsed_cap, .truncated = true};
 }
 
 } // namespace lrdesktop

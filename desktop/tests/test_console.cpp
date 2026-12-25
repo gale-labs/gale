@@ -15,6 +15,7 @@
 
 #include <array>
 #include <cstdio>
+#include <format>
 #include <limits>
 #include <string>
 
@@ -2162,6 +2163,156 @@ int main() {
         switchTargetKind(hop, "group", providers, {}, routes);
         LR_CHECK(hop.provider.empty());
         LR_CHECK(hop.group.empty());
+    }
+
+    LR_GROUP("built-in presets and the onboarding checklist need no gateway to be useful");
+    {
+        const auto &presets = builtinProviderPresets();
+        LR_CHECK_EQ(presets.size(), std::size_t{6});
+        for (const auto &preset : presets) {
+            LR_CHECK_MSG(!preset.key.empty(), "every preset has a key");
+            LR_CHECK_MSG(!preset.id.empty(), preset.key + " has an id");
+            LR_CHECK_MSG(!preset.name.empty(), preset.key + " has a name");
+            LR_CHECK_MSG(!preset.base_url.empty(), preset.key + " has a base url");
+            LR_CHECK_MSG(!preset.protocol.empty(), preset.key + " has a protocol");
+            LR_CHECK_MSG(preset.supports_stream, preset.key + " supports streaming");
+            const Label tag = presetTagLabel(preset.key);
+            LR_CHECK_MSG(tag.en != nullptr && *tag.en != '\0',
+                         preset.key + " has an English tag");
+            LR_CHECK_MSG(tag.zh != nullptr && *tag.zh != '\0',
+                         preset.key + " has a Chinese tag");
+            const Provider fresh = presetProvider(preset, {});
+            LR_CHECK_EQ(fresh.id, preset.id);
+            LR_CHECK_EQ(fresh.enabled, true);
+            LR_CHECK_EQ(fresh.base_url, preset.base_url);
+            LR_CHECK_EQ(fresh.protocol, preset.protocol);
+            LR_CHECK_EQ(fresh.models.size(), preset.models.size());
+            // A taken id is renamed rather than refused on save.
+            std::vector<Provider> existing;
+            existing.push_back(Provider{.id = preset.id});
+            LR_CHECK_EQ(presetProvider(preset, existing).id,
+                        std::format("{}-2", preset.id));
+        }
+
+        const Overview empty;
+        const OnboardingStatus none = computeOnboarding(empty);
+        LR_CHECK_EQ(none.completed, 0);
+        LR_CHECK_EQ(none.total, 3);
+        LR_CHECK(!none.all_done);
+        LR_CHECK(!none.has_relays);
+        LR_CHECK(!none.has_models);
+        LR_CHECK(!none.has_traffic);
+        LR_CHECK_EQ(none.steps.size(), std::size_t{3});
+        if (none.steps.size() == 3) {
+            LR_CHECK_EQ(none.steps[0].id, std::string{"relay"});
+            LR_CHECK_EQ(none.steps[1].id, std::string{"route"});
+            LR_CHECK_EQ(none.steps[2].id, std::string{"request"});
+            LR_CHECK_EQ(none.steps[0].target_page, std::size_t{1});
+            LR_CHECK_EQ(none.steps[1].target_page, std::size_t{2});
+            LR_CHECK_EQ(none.steps[2].target_page, std::size_t{0});
+            LR_CHECK(!none.steps[0].done);
+            LR_CHECK_MSG(none.steps[0].title.en != nullptr && *none.steps[0].title.en != '\0',
+                         "a step has an English title");
+            LR_CHECK_MSG(none.steps[0].title.zh != nullptr && *none.steps[0].title.zh != '\0',
+                         "a step has a Chinese title");
+        }
+
+        Overview partial;
+        partial.relays.push_back(RelayStat{});
+        const OnboardingStatus one = computeOnboarding(partial);
+        LR_CHECK_EQ(one.completed, 1);
+        LR_CHECK(one.has_relays);
+        LR_CHECK(!one.has_models);
+        LR_CHECK(!one.all_done);
+        if (one.steps.size() == 3) {
+            LR_CHECK(one.steps[0].done);
+            LR_CHECK(!one.steps[1].done);
+        }
+
+        partial.models_available.push_back(AvailableModel{.id = "gpt-4o"});
+        const OnboardingStatus two = computeOnboarding(partial);
+        LR_CHECK_EQ(two.completed, 2);
+        LR_CHECK(two.has_models);
+        LR_CHECK(!two.all_done);
+        if (two.steps.size() == 3) {
+            LR_CHECK(two.steps[1].done);
+            LR_CHECK(!two.steps[2].done);
+        }
+
+        Overview active = partial;
+        active.total_requests = 1;
+        const OnboardingStatus three = computeOnboarding(active);
+        LR_CHECK_EQ(three.completed, 3);
+        LR_CHECK_EQ(three.total, 3);
+        LR_CHECK(three.has_traffic);
+        LR_CHECK(three.all_done);
+        if (three.steps.size() == 3) {
+            LR_CHECK(three.steps[2].done);
+        }
+
+        for (const auto origin : {"http://127.0.0.1:8787", "http://127.0.0.1:8787/v1",
+                                  "http://127.0.0.1:8787/v1/"}) {
+            const std::string openai_default =
+                clientConnectSnippet("openai", origin, "");
+            LR_CHECK_MSG(openai_default.find("http://127.0.0.1:8787/v1") !=
+                             std::string::npos,
+                         openai_default);
+            LR_CHECK_MSG(openai_default.find("/v1/v1") == std::string::npos, openai_default);
+            LR_CHECK_MSG(openai_default.find("gpt-4o") != std::string::npos, openai_default);
+            const std::string openai_custom =
+                clientConnectSnippet("openai", origin, "deepseek-chat");
+            LR_CHECK_MSG(openai_custom.find("deepseek-chat") != std::string::npos,
+                         openai_custom);
+            LR_CHECK_MSG(openai_custom.find("/v1/v1") == std::string::npos, openai_custom);
+
+            const std::string claude = clientConnectSnippet("claude", origin, "");
+            LR_CHECK_MSG(claude.find("ANTHROPIC_BASE_URL=http://127.0.0.1:8787") !=
+                             std::string::npos,
+                         claude);
+            LR_CHECK_MSG(claude.find("ANTHROPIC_AUTH_TOKEN=none") != std::string::npos,
+                         claude);
+
+            const std::string curl_default = clientConnectSnippet("curl", origin, "");
+            LR_CHECK_MSG(curl_default.find("curl http://127.0.0.1:8787/v1/chat/completions") !=
+                             std::string::npos,
+                         curl_default);
+            LR_CHECK_MSG(curl_default.find("\"model\":\"gpt-4o\"") != std::string::npos,
+                         curl_default);
+            LR_CHECK_MSG(curl_default.find("/v1/v1") == std::string::npos, curl_default);
+            const std::string curl_custom =
+                clientConnectSnippet("curl", origin, "gemini-2.5-flash");
+            LR_CHECK_MSG(curl_custom.find("\"model\":\"gemini-2.5-flash\"") !=
+                             std::string::npos,
+                         curl_custom);
+            // Any unknown kind falls back to the curl snippet.
+            LR_CHECK_EQ(clientConnectSnippet("unknown", origin, ""), curl_default);
+        }
+
+        // Available model Bento grid columns and default collapse limits.
+        LR_CHECK_EQ(availableModelColumns(0.0F, false), std::size_t{2});
+        LR_CHECK_EQ(availableModelColumns(960.0F, false), std::size_t{2});
+        LR_CHECK_EQ(availableModelColumns(1280.0F, false), std::size_t{3});
+        LR_CHECK_EQ(availableModelColumns(960.0F, true), std::size_t{1});
+        LR_CHECK_EQ(availableModelColumns(1150.0F, true), std::size_t{2});
+
+        const ModelGridPlan half_collapsed = planAvailableModelGrid(13, 960.0F, false, false);
+        LR_CHECK_EQ(half_collapsed.columns, std::size_t{2});
+        LR_CHECK_EQ(half_collapsed.visible_count, std::size_t{6});
+        LR_CHECK(half_collapsed.truncated);
+
+        const ModelGridPlan wide_collapsed = planAvailableModelGrid(13, 1280.0F, false, false);
+        LR_CHECK_EQ(wide_collapsed.columns, std::size_t{3});
+        LR_CHECK_EQ(wide_collapsed.visible_count, std::size_t{9});
+        LR_CHECK(wide_collapsed.truncated);
+
+        const ModelGridPlan expanded_plan = planAvailableModelGrid(13, 960.0F, true, false);
+        LR_CHECK_EQ(expanded_plan.columns, std::size_t{2});
+        LR_CHECK_EQ(expanded_plan.visible_count, std::size_t{13});
+        LR_CHECK(!expanded_plan.truncated);
+
+        const ModelGridPlan small_plan = planAvailableModelGrid(5, 960.0F, false, false);
+        LR_CHECK_EQ(small_plan.visible_count, std::size_t{5});
+        LR_CHECK(!small_plan.truncated);
     }
     return LR_SUMMARY("desktop console logic");
 }
