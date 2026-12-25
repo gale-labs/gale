@@ -4070,6 +4070,27 @@ void group15AdminSurface(StubRelay &relay_a, gale::ProxyServer &proxy) {
     }
     LR_CHECK_EQ(getPath(port, "/v1/models").acao, "*");
 
+    // Even when a client (e.g. libsoup3) advertises Accept-Encoding: gzip, deflate,
+    // loopback gateway responses must stay uncompressed so client transports never
+    // fail UTF-8 validation on gzipped JSON bytes.
+    {
+        httplib::Client raw_client{"127.0.0.1", port};
+        raw_client.set_connection_timeout(2, 0);
+        raw_client.set_read_timeout(5, 0);
+        raw_client.set_decompress(false);
+        const httplib::Headers enc_headers{{"Accept-Encoding", "gzip, deflate"}};
+        const auto enc_res = raw_client.Get("/__gale/status", enc_headers);
+        LR_CHECK_MSG(enc_res && enc_res->status == 200,
+                     "GET /__gale/status with Accept-Encoding: gzip succeeds");
+        if (enc_res) {
+            LR_CHECK_MSG(enc_res->get_header_value("Content-Encoding").empty(),
+                         "GET /__gale/status stays uncompressed: got Content-Encoding=" +
+                             enc_res->get_header_value("Content-Encoding"));
+            LR_CHECK_MSG(!json::parse(enc_res->body, nullptr, false).is_discarded(),
+                         "raw /__gale/status body stays valid JSON without client decompression");
+        }
+    }
+
     // Probing a configured relay by id resolves the secret server-side, on the
     // machine that holds it; the stub advertises one model, so a true answer is
     // a real relay response rather than a fabricated one.

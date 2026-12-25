@@ -4632,6 +4632,10 @@ std::expected<void, std::string> ProxyServer::start(const AppConfig &config) {
     // ACKed immediately. The cost is a handful of extra small packets per
     // answer, which is exactly what the proxy already emits one frame at a time.
     server.set_tcp_nodelay(true);
+    // httplib >=0.64 compresses JSON responses by default when a client advertises
+    // gzip. Keep loopback gateway responses uncompressed so local UI transports
+    // (such as HuxerUI/libsoup3) and SDKs never hit transport compression mismatches.
+    server.set_compress(false);
     // 0 means "no write deadline". A streamed answer can legitimately idle for
     // a long time between tokens, and a write timeout would cut it off.
     server.set_write_timeout(0, 0);
