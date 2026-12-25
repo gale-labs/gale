@@ -186,7 +186,7 @@ std::expected<void, std::string> JsPlugin::load(const std::filesystem::path &roo
     JS_SetMemoryLimit(p.runtime, 64 * 1024 * 1024);
     JS_SetMaxStackSize(p.runtime, 512 * 1024);
     JS_SetCanBlock(p.runtime, false);
-    JS_SetInterruptHandler(p.runtime, [](JSRuntime *, void *ud) -> int {
+    JS_SetInterruptHandler(p.runtime, [](auto *, void *ud) -> int {
         return std::chrono::steady_clock::now() >= static_cast<Impl *>(ud)->deadline;
     }, &p);
     JS_SetModuleLoaderFunc(p.runtime, moduleName, loadModule, &p.root);

@@ -21,18 +21,18 @@ Core/CLI dependencies below are linked statically unless noted.
 
 | Component | Version | License (SPDX) | core | cli | desktop |
 |---|---|---|:---:|:---:|:---:|
-| `compat.httplib` | 0.53.1 | MIT | ✔ | ✔ | ✔ |
+| `compat.httplib` | 0.64.0 | MIT | ✔ | ✔ | ✔ |
 | `nlohmann.json` | 3.12.0 | MIT | ✔ | ✔ | ✔ |
 | `compat.CLI11` | 2.7.2 | BSD-3-Clause | · | ✔ | · |
-| `compat.openssl` | 3.5.1 | Apache-2.0 | ✔ | ✔ | ✔ |
-| `compat.zlib` | 1.3.2 | Zlib | ✔ | ✔ | ✔ |
+| `compat.openssl` | 3.5.10 | Apache-2.0 | ✔ | ✔ | ✔ |
+| `compat.zlib` | 1.4 | Zlib | ✔ | ✔ | ✔ |
 | `compat.libarchive` | 3.8.7 | BSD-2-Clause and other notices in upstream COPYING | ✔ | ✔ | ✔ |
 | `compat.bzip2` | 1.0.8 | bzip2-1.0.6 | ✔ | ✔ | ✔ |
 | `compat.lz4` | 1.10.0 | BSD-2-Clause (library) | ✔ | ✔ | ✔ |
 | `compat.xz` | 5.8.3 | 0BSD (liblzma) | ✔ | ✔ | ✔ |
 | `compat.zstd` | 1.5.7 | BSD-3-Clause (chosen from BSD/GPL alternatives) | ✔ | ✔ | ✔ |
-| `gale-js.quickjs-ng` | 0.17.0 | MIT, Unicode-3.0 | ✔ | ✔ | ✔ |
-| `huxerui` | 0.5.5, rev `f52ce2e05427740d3348ccb21885c50ad290370d` | MIT | · | · | ✔ |
+| `gale-js.quickjs-ng` | 0.18.0 | MIT, Unicode-3.0 | ✔ | ✔ | ✔ |
+| `huxerui.huxerui` | 0.8.0, rev `0c263e509c9ebdf51222174e546b08bf674c5c0b` | MIT, Unicode-3.0 | · | · | ✔ |
 
 The console is native code now: the React, Radix, `lucide-react`, `clsx`,
 `tailwind-merge`, `class-variance-authority`, `sonner` and `shadcn/ui` bundles
@@ -77,11 +77,11 @@ binary with an unresolved dependency.
 | expat | 2.6.2 | MIT |
 | SQLite | 3.53.4 | public domain |
 | pixman | 0.42.2 | MIT |
-| zlib (shared) | 1.3.1 | Zlib; distinct from the static 1.3.2 above |
+| zlib (shared) | 1.3.1 | Zlib; distinct from the static 1.4 above |
 | GNU libc / loader / libm | upstream 2.44, xlings 2.44.3 revision 2 | LGPL-2.1-or-later, with per-file notices |
 | X11 / Xext / Xcursor / Xdamage / Xfixes / Xi / Xinerama / Xrandr / Xrender / Xau / Xdmcp / XCB / xorgproto | see `RUNTIME-LIBRARIES.json` and build records | MIT/X11 and accompanying permissive notices |
 
-HuxerUI copyright: 2026 HuxerUI contributors.
+HuxerUI copyright: 2026 HuxerUI.
 **Portions of this software are copyright © The FreeType Project
 (www.freetype.org). All rights reserved.**
 
@@ -113,7 +113,7 @@ QuickJS-ng                   Copyright (c) 2017-2026 Fabrice Bellard
                              Copyright (c) 2023-2026 Ben Noordhuis
                              Copyright (c) 2023-2026 Saúl Ibarra Corretgé
 nlohmann/json                 Copyright (c) 2013-2025 Niels Lohmann
-huxerui                       Copyright (c) 2026 HuxerUI contributors
+huxerui                       Copyright (c) 2026 HuxerUI
 ```
 
 ```text

@@ -32,7 +32,7 @@ json.workspace = true
 gale-js = { path = "../build-support/js-index" }
 
 [dependencies.gale-js]
-quickjs-ng = "0.17.0"
+quickjs-ng = "0.18.0"
 
 # cpp-httplib is header-only and its implementation is compiled into the two
 # units that include it, so this package's own translation units are where the

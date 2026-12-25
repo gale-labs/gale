@@ -25,21 +25,22 @@ members = ["core", "cli", "desktop"]
 # clang + libc++ is the toolchain mcpp builds the `std` PCM for; clangd consumes
 # that at target/<triple>/<hash>/pcm.cache/std.pcm, so the editor and the build
 # agree on one module graph.
-[toolchain]
+[workspace.toolchain]
 default = "llvm@22.1.8"
 
-[indices]
+[workspace.indices]
 gale-js = { path = "build-support/js-index" }
 
 [workspace.package]
 version = "0.9.1"
 license = "Apache-2.0"
 authors = ["gale contributors"]
+mcpp = ">=2026.10.10.1"
 
 # Declared once here; members opt in with `.workspace = true`, so a security
 # bump to httplib is one edit rather than two.
 [workspace.dependencies.compat]
-httplib = "0.53.1"
+httplib = "0.64.0"
 CLI11   = "2.7.2"
 
 [workspace.dependencies.nlohmann]
