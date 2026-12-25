@@ -5668,6 +5668,67 @@ void group45GeminiThoughtSignatures() {
     upstream_thread.join();
 }
 
+void group46SingleProviderModelRoundRobin(StubRelay &relay) {
+    LR_GROUP("46. round_robin rotates three models on one workbuddy relay");
+    const std::vector<std::string> expected{
+        "deepseek-chat", "deepseek-reasoner", "deepseek-coder",
+        "deepseek-chat", "deepseek-reasoner", "deepseek-coder"};
+    gale::AppConfig config;
+    config.server.host = "127.0.0.1";
+    config.server.port = 0;
+    config.server.pass_through_unknown = false;
+    config.server.persist_telemetry = false;
+    gale::ProviderConfig workbuddy;
+    workbuddy.id = "workbuddy";
+    workbuddy.base_url = relay.baseUrl();
+    workbuddy.models = {"deepseek-chat", "deepseek-reasoner", "deepseek-coder"};
+    config.providers = {workbuddy};
+    gale::RouteConfig route;
+    route.model = "deepseek-flash";
+    route.policy = "round_robin";
+    route.targets = {gale::RouteTarget{.provider = "workbuddy", .model = "deepseek-chat"},
+                     gale::RouteTarget{.provider = "workbuddy", .model = "deepseek-reasoner"},
+                     gale::RouteTarget{.provider = "workbuddy", .model = "deepseek-coder"}};
+    config.routes = {route};
+
+    gale::ProxyServer proxy;
+    const auto started = proxy.start(config);
+    LR_CHECK_MSG(started.has_value(), started ? "" : started.error());
+    if (!started) return;
+    relay.setMode(StubRelay::Mode::Normal);
+    relay.setDelayMs(0);
+    relay.resetCounters();
+    proxy.resetStats();
+
+    const int port = proxy.boundPort();
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        const Hit hit = postJson(port, "/v1/chat/completions", chatRequest("deepseek-flash"));
+        LR_CHECK_MSG(hit.status == 200, std::format("request {} failed: status={} body={}", i, hit.status, hit.body));
+        const json forwarded = json::parse(relay.lastChatBody(), nullptr, false);
+        LR_CHECK_MSG(forwarded.is_object() && forwarded.value("model", "") == expected[i],
+                     std::format("request {} reached the relay with model `{}`, expected `{}`",
+                                 i, forwarded.is_object() ? forwarded.value("model", "") : std::string{}, expected[i]));
+    }
+    LR_CHECK_EQ(relay.chatRequests(), static_cast<int>(expected.size()));
+
+    const auto waitForRequests = [&proxy](std::uint64_t count) {
+        for (int attempt = 0; attempt < 200; ++attempt) {
+            if (proxy.snapshot().total_requests >= count) return true;
+            std::this_thread::sleep_for(10ms);
+        }
+        return false;
+    };
+    LR_CHECK_MSG(waitForRequests(expected.size()), "the round-robin requests were not all logged");
+    std::vector<std::string> logged;
+    for (const auto &entry : proxy.logsSince(0, 200)) {
+        if (entry.kind == "system" || entry.model != "deepseek-flash") continue;
+        LR_CHECK_EQ(entry.provider, "workbuddy");
+        logged.push_back(entry.upstream_model);
+    }
+    LR_CHECK_MSG(logged == expected, "the request log did not record the rotated upstream models");
+    proxy.stop();
+}
+
 int main() {
     // A real server writes its telemetry where GALE_STATE_DIR points; the
     // guard is what keeps a test run out of the developer's own state dir.
@@ -5774,6 +5835,7 @@ int main() {
         group43AdminAndCompletions(relay_a);
         group44FlexibleGroupAndModelMapping(relay_a, relay_b);
         group45GeminiThoughtSignatures();
+        group46SingleProviderModelRoundRobin(relay_a);
         // Before the shared fixture is stopped: this group starts its own
         // servers, but it reads relay_a's answer through a forward proxy.
         group40UpstreamProxy(relay_a);

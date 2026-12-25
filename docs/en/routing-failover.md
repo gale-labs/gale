@@ -94,7 +94,7 @@ When a `route` matches the requested model (either literally or via `*` wildcard
 2. **Physical Model Mapping**: If `model` is specified on a target (e.g. `gpt-4o-2024-08-06` or `claude-*-azure`), the request payload model name (or Gemini URL path) is rewritten before dispatch. If omitted, the client's logical model name (`gpt-4o`) is forwarded.
 3. **Group Selection (`group`)**: Targets a `providers[].groups` pool. Enabled members whose `models` array contains the target physical model are selected; only if *none* of the group's enabled members declare `models` does Gale fall back to all enabled members in the group.
 4. **Route Forwarding (`route`)**: Reuses another enabled route's candidate chain (keeping any outer target `model` override, guarded against cycles and excessive depth).
-5. **Cross-Group Failover Tiers & Policy Overrides (`policy`)**: Each top-level target forms a distinct failover tier. Ordering policies (`priority`, `round_robin`, `fastest`, `cheapest`) reorder candidates **within each tier only**, preserving your declared cross-group/cross-target fallback sequence (`target.policy` overrides `route.policy`, which overrides `server.routing_policy`).
+5. **Cross-Group Failover Tiers & Policy Overrides (`policy`)**: Consecutive direct `provider` targets with the same effective policy share a failover tier; a `group` or `route` target starts a new tier. Ordering policies (`priority`, `round_robin`, `fastest`, `cheapest`) reorder candidates within the current tier and never skip ahead to a later fallback tier (`target.policy` overrides `route.policy`, which overrides `server.routing_policy`).
 
 `providers[].models` is only an advertised directory, never an implicit fallback
 chain. Author two consecutive targets for the same provider with different models
@@ -253,9 +253,11 @@ The chain is ordered by `priority` (then `weight`) by default, which is the answ
 | `cheapest` | input price + output price (unpriced last) | several relays serve the model and their price differs |
 | `round_robin` | smoothly rotate first attempts in proportion to provider `weight` | several relays should share traffic by ratio; weights `3:1` produce roughly a three-to-one split |
 
+With a single relay and multiple explicitly configured targets for different upstream models, `round_robin` rotates the preferred model target. With multiple relays, scheduling remains weighted by relay and preserves each relay's declared model fallback order. Multiple models on one relay do not increase that relay's weight among relays.
+
 Four rules keep it from becoming "random order":
 
-1. **cross-tier failover boundary**: each `targets` entry forms its own tier, with effective policy precedence `target.policy` > `route.policy` > `server.routing_policy`; a policy reorders members within a tier (such as one `group`) and never skips ahead of later fallback tiers;
+1. **cross-tier failover boundary**: consecutive direct `provider` targets with the same effective policy share a tier; `group` and `route` targets start a new tier. Effective policy precedence is `target.policy` > `route.policy` > `server.routing_policy`, and a policy never skips ahead of a later fallback tier;
 2. **ties keep the priority order** (the sort is stable), so a policy only moves a relay when it has a reason to;
 3. **a relay with no measurement sorts after the measured ones** — it has not earned the front, and it is not disqualified either;
 4. **session affinity outranks both**: a relay that has already answered this conversation still moves to the front, because a prompt-cache hit is the more specific and more certain benefit (see above).

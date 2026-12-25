@@ -2647,9 +2647,9 @@ struct ProxyServer::Impl {
 
     // Round-robin is deliberately applied to the ordered candidate list rather
     // than inside the router: the router is a pure decision layer, while the
-    // scheduler state belongs here. Grouping by provider first keeps a
-    // relay's model fallback chain intact; otherwise a renamed primary on one
-    // relay and a fallback on another would be interleaved arbitrarily.
+    // scheduler state belongs here. Grouping by provider keeps each relay's
+    // model fallback chain intact. When every candidate uses one provider,
+    // grouping by provider and model lets explicit model targets rotate evenly.
     void rotateRoundRobin(const std::string &model, const AppConfig &config,
                           std::vector<Candidate> &candidates, bool advance = true) {
         if (candidates.size() < 2) {
@@ -2657,17 +2657,25 @@ struct ProxyServer::Impl {
         }
 
         struct Group {
-            std::string provider;
+            std::string key;
             std::vector<Candidate> candidates;
             std::int64_t weight = 1;
         };
+        const bool single_provider = std::ranges::all_of(candidates, [&](const Candidate &candidate) {
+            return candidate.provider == candidates.front().provider;
+        });
         std::vector<Group> groups;
         for (auto &candidate : candidates) {
-            auto group = std::ranges::find(groups, candidate.provider, &Group::provider);
+            std::string key = candidate.provider;
+            if (single_provider) {
+                key.push_back('\0');
+                key += candidate.model;
+            }
+            auto group = std::ranges::find(groups, key, &Group::key);
             if (group == groups.end()) {
                 const auto *provider = config.provider(candidate.provider);
                 const auto configured_weight = provider == nullptr ? 1 : provider->weight;
-                groups.push_back(Group{.provider = candidate.provider,
+                groups.push_back(Group{.key = std::move(key),
                                        .weight = std::max<std::int64_t>(1, configured_weight)});
                 group = std::prev(groups.end());
             }
@@ -2686,7 +2694,7 @@ struct ProxyServer::Impl {
         providers.reserve(groups.size());
         weights.reserve(groups.size());
         for (const auto &group : groups) {
-            providers.push_back(group.provider);
+            providers.push_back(group.key);
             weights.push_back(group.weight);
         }
 

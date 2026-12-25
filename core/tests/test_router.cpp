@@ -670,6 +670,35 @@ void testGroupSelectionAndModelMapping() {
     }
 }
 
+void testSingleProviderModelRoundRobinRoute() {
+    LR_GROUP("candidatesFor: one relay, several models, round_robin route");
+    AppConfig config;
+    ProviderConfig provider = relay("workbuddy");
+    provider.protocol = "plugin:js-workbuddy-provider";
+    provider.models = {"deepseek-chat", "deepseek-reasoner", "deepseek-coder"};
+    config.providers = {provider};
+    RouteConfig route;
+    route.model = "deepseek-flash";
+    route.policy = "round_robin";
+    route.targets = {RouteTarget{.provider = "workbuddy", .model = "deepseek-chat"},
+                     RouteTarget{.provider = "workbuddy", .model = "deepseek-reasoner"},
+                     RouteTarget{.provider = "workbuddy", .model = "deepseek-coder"}};
+    config.routes = {route};
+
+    Router router;
+    router.setConfig(config);
+    const auto candidates = router.candidatesFor("deepseek-flash");
+    LR_CHECK(idsOf(candidates) ==
+             (std::vector<std::string>{"workbuddy", "workbuddy", "workbuddy"}));
+    LR_CHECK(modelsOf(candidates) ==
+             (std::vector<std::string>{"deepseek-chat", "deepseek-reasoner", "deepseek-coder"}));
+    for (const auto &candidate : candidates) {
+        LR_CHECK_EQ(candidate.policy, "round_robin");
+        LR_CHECK_EQ(candidate.tier, 0);
+        LR_CHECK(!candidate.skipped);
+    }
+}
+
 int main() {
     testBreakerRegressions();
     testRouteOrderIsAuthorOrder();
@@ -679,6 +708,7 @@ int main() {
     testRouteWinsOverPassThrough();
     testSameProviderModelFallbacks();
     testGroupSelectionAndModelMapping();
+    testSingleProviderModelRoundRobinRoute();
     testCircuitBreaker();
     testHealthStates();
     testRetryableStatus();
