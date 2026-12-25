@@ -166,9 +166,11 @@ export function stream(ctx) {
             };
             const auto has_capability = [](const json &entry, std::string_view capability) {
                 const auto capabilities = entry.value("capabilities", json::array());
-                return std::ranges::any_of(capabilities, [&](const auto &item) {
-                    return item == capability;
-                });
+                return capabilities.is_array() &&
+                       std::ranges::any_of(capabilities, [&](const json &item) {
+                           return item.is_string() &&
+                                  item.get_ref<const std::string &>() == capability;
+                       });
             };
             const auto fixture_description = described("fixture");
             const auto incompatible_description = described("incompatible");
