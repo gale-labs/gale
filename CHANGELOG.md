@@ -5,6 +5,24 @@
 
 ---
 
+## [0.9.3] - 2026-12-25
+
+详细说明见 [docs/release-notes/v0.9.3.md](docs/release-notes/v0.9.3.md)。
+
+### Added
+- **桌面控制台 Bento UI/UX 改版与自适应模型网格**：新增 `gale.desktop.kit` 视觉体系与浅色/深色主题，提供「简洁概览 / 运行监控」视图切换、「快速接入」代码片段与引导清单；「可用模型」卡片改用按窗口宽度自适应的多列网格（支持默认折叠前 3 排与一键展开全部），并收缩内联复制图标尺寸。
+- **插件 API v2 与统一账号登录管理**：核心与桌面端新增插件 API v2，支持插件账号列表、可用模型同步、受管页面与统一登录流程。
+
+### Changed
+- **单中转站多模型目标轮询**：支持在同一中转站的多个模型目标之间按 `round_robin` 轮询并执行跨目标故障转移。
+- **依赖升级**：更新 `compat.httplib`（`0.64.0`）、`gale-js.quickjs-ng`（`0.18.0`）与 `HuxerUI`。
+
+### Fixed
+- **回环接口响应压缩导致的 UTF-8 解码错误**：服务端禁用 `httplib::Server` 默认响应压缩（`server.set_compress(false)`），桌面端请求显式声明 `Accept-Encoding: identity`，避免读取较大 `/__gale/status` 载荷时触发 `HuxerUI stream text is not valid UTF-8`。
+- **桌面 UI E2E 像素检测加速**：`desktop/tests/ui_e2e.py` 改用 X11 `XGetImage` 内存采样代替高频 `magick` 子进程。
+
+---
+
 ## [0.9.1] - 2026-12-20
 
 详细说明见 [docs/release-notes/v0.9.1.md](docs/release-notes/v0.9.1.md)。
