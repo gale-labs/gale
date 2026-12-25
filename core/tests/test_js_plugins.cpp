@@ -23,6 +23,10 @@ int main() {
     state.assign(pathToUtf8(temp.dir));
     const auto plugin = temp.dir / "plugins" / "fixture";
     std::filesystem::create_directories(plugin);
+    const auto incompatible_plugin = temp.dir / "plugins" / "incompatible";
+    std::filesystem::create_directories(incompatible_plugin);
+    std::ofstream(incompatible_plugin / "gale.json") << R"({"api_version":3,"enabled":true,"provider":true,"entry":"index.mjs"})";
+    std::ofstream(incompatible_plugin / "index.mjs") << "export function encode() { return {} }";
     std::ofstream(plugin / "helper.mjs") << "export const label = 'loaded';";
     std::ofstream(plugin / "index.mjs") << R"js(
 import { label } from './helper.mjs';
@@ -117,7 +121,7 @@ export function stream(ctx) {
     const auto base = std::format("http://127.0.0.1:{}", port);
     const auto settings_path = plugin / "gale.json";
     std::ofstream(settings_path) << json{
-        {"enabled", true}, {"entry", "index.mjs"}, {"options", {{"alias", "fast"}}},
+        {"api_version", 2}, {"enabled", true}, {"entry", "index.mjs"}, {"options", {{"alias", "fast"}}},
         {"providers", json::array({
             {{"id", "script"}, {"name", "Script relay"}, {"base_url", base}, {"models", {"remote", "remote"}}},
             {{"id", "buffered"}, {"base_url", base}, {"supports_stream", false}},
@@ -154,8 +158,28 @@ export function stream(ctx) {
         const auto list = listing ? json::parse(listing->body, nullptr, false) : json{};
         LR_CHECK_MSG(list.is_object() && list.value("supported", false), "QuickJS is required on all CI platforms: " + list.dump());
         if (list.is_object() && list.value("supported", false)) {
+            LR_CHECK_MSG(list.value("api_version", 0) == 2, list.dump());
+            const auto described = [&](std::string_view id) -> json {
+                for (const auto &entry : list.value("plugins", json::array()))
+                    if (entry.value("id", "") == id) return entry;
+                return json::object();
+            };
+            const auto has_capability = [](const json &entry, std::string_view capability) {
+                const auto capabilities = entry.value("capabilities", json::array());
+                return std::ranges::any_of(capabilities, [&](const auto &item) {
+                    return item == capability;
+                });
+            };
+            const auto fixture_description = described("fixture");
+            const auto incompatible_description = described("incompatible");
+            LR_CHECK_MSG(fixture_description.value("api_version", 0) == 2 &&
+                         has_capability(fixture_description, "provider") && has_capability(fixture_description, "models"),
+                         fixture_description.dump());
+            LR_CHECK_MSG(incompatible_description.contains("api_version") && incompatible_description["api_version"].is_null() &&
+                         !incompatible_description.value("error", "").empty() &&
+                         incompatible_description.value("capabilities", json::array()).empty(), incompatible_description.dump());
             LR_GROUP("request hooks, strategy order, private state and SSE");
-            LR_CHECK_MSG(list["plugins"].size() == 1 && list["plugins"][0].value("error", "-").empty(), list.dump());
+            LR_CHECK_MSG(fixture_description.value("error", "-").empty(), list.dump());
             const auto denied = chat({{"model", "deny"}});
             LR_CHECK_MSG(denied && denied->status == 403 && calls == 0, desc(denied));
             const auto unauth = client.Post("/v1/chat/completions", R"({"model":"fast"})", "application/json");
@@ -179,6 +203,13 @@ export function stream(ctx) {
             LR_CHECK_MSG(updated && updated->status == 200 && updated->body.contains("\"model\":\"new\""), desc(updated));
             const auto disabled = post("/__gale/plugins", {{"id", "fixture"}, {"enabled", false}});
             LR_CHECK_MSG(disabled && disabled->status == 200, desc(disabled));
+            const auto disabled_list = json::parse(desc(disabled), nullptr, false);
+            bool disabled_caps_empty = false;
+            if (disabled_list.is_object() && disabled_list.contains("plugins")) {
+                for (const auto &entry : disabled_list["plugins"])
+                    if (entry.value("id", "") == "fixture") disabled_caps_empty = entry.value("capabilities", json::array()).empty();
+            }
+            LR_CHECK_MSG(disabled_caps_empty, desc(disabled));
             const auto disabled_config = get("/__gale/config");
             LR_CHECK_MSG(disabled_config && json::parse(disabled_config->body, nullptr, false).value("plugin_providers", json{}) == json::array(), desc(disabled_config));
             const auto raw = chat({{"model", "new"}});
@@ -262,12 +293,20 @@ export function stream(ctx) {
             invalid["files"][2] = {{"path", "extra.js"}, {"source", std::string(512 * 1024 + 1, 'x')}};
             const auto big = post(install_path, invalid);
             LR_CHECK_MSG(big && big->status == 422 && !std::filesystem::exists(uploaded_dir), desc(big));
+            auto bad_version = upload;
+            bad_version["files"][0]["source"] = R"({"api_version":3,"entry":"index.mjs"})";
+            const auto unsupported_version = post(install_path, bad_version);
+            LR_CHECK_MSG(unsupported_version && unsupported_version->status == 422, desc(unsupported_version));
+            bad_version["files"][0]["source"] = R"({"api_version":"2","entry":"index.mjs"})";
+            const auto wrong_version_type = post(install_path, bad_version);
+            LR_CHECK_MSG(wrong_version_type && wrong_version_type->status == 422, desc(wrong_version_type));
             const auto installed = post(install_path, upload);
             const auto installed_json = json::parse(desc(installed), nullptr, false);
             LR_CHECK_MSG(installed && installed->status == 201 && installed_json.is_object() &&
                          installed_json.value("installed", "") == "upload-demo" &&
                          std::ranges::any_of(installed_json["plugins"], [](const auto &p) {
-                             return p.value("id", "") == "upload-demo" && !p.value("enabled", true) && p.value("provider", false);
+                             return p.value("id", "") == "upload-demo" && !p.value("enabled", true) &&
+                                    p.value("provider", false) && p.value("api_version", 0) == 1;
                          }), desc(installed));
             std::ifstream input(uploaded_dir / "gale.json");
             const auto manifest = json::parse(input, nullptr, false);
@@ -419,7 +458,8 @@ export function stream(ctx) {
                 return body.is_object() ? body.value("status", "") : std::string{};
             };
             const auto disabled_login = post(login + "start", {{"provider", "codex"}});
-            LR_CHECK_MSG(disabled_login && disabled_login->status == 409, desc(disabled_login));
+            LR_CHECK_MSG(disabled_login && disabled_login->status == 409 &&
+                         desc(disabled_login).contains(R"("reason":"plugin_disabled")"), desc(disabled_login));
             {
                 const bool distributed = std::ranges::any_of(market_entries, [](const auto &entry) {
                     return entry.value("id", "") == "codex-subscription";
@@ -430,7 +470,12 @@ export function stream(ctx) {
                         {{"path", "index.mjs"}, {"source", "export function codexRequest(body) { return body }"}},
                     })}});
                 LR_CHECK_MSG(codex && codex->status == 201 && !codex->body.contains("\"login\":"), desc(codex));
+                const json by_id{{"provider", "codex-subscription"}};
+                const auto disabled_login = post(login + "start", by_id);
+                LR_CHECK_MSG(disabled_login && disabled_login->status == 409, desc(disabled_login));
                 const auto enabled = post("/__gale/plugins", {{"id", "codex-subscription"}, {"enabled", true}});
+                LR_CHECK_MSG(desc(enabled).contains(R"("login_mode":"callback")") &&
+                             desc(enabled).contains(R"("login_provider":"codex-subscription")"), desc(enabled));
                 LR_CHECK_MSG(enabled && enabled->status == 200 && enabled->body.contains("\"login\":\"codex\""), desc(enabled));
                 const json login_start{{"provider", "codex"}};
                 const auto unauth_login = client.Post(login + "start", login_start.dump(), "application/json");
@@ -438,19 +483,38 @@ export function stream(ctx) {
                 LR_CHECK_MSG(unauth_login && unauth_login->status == 401 && foreign_login && foreign_login->status == 403,
                              desc(foreign_login));
                 const auto unknown_provider = post(login + "start", {{"provider", "https://example.invalid"}});
-                LR_CHECK_MSG(unknown_provider && unknown_provider->status == 400, desc(unknown_provider));
-                const auto started_login = post(login + "start", login_start);
+                LR_CHECK_MSG(unknown_provider && unknown_provider->status == 400 &&
+                             desc(unknown_provider).contains(R"("reason":"unknown_provider")"), desc(unknown_provider));
+                const json bad_codex_account{{"provider", "codex"}, {"account", "other"}};
+                const auto rejected_codex_account = post(login + "start", bad_codex_account);
+                LR_CHECK_MSG(rejected_codex_account && rejected_codex_account->status == 400 &&
+                             desc(rejected_codex_account).contains(R"("reason":"invalid_request")"),
+                             bad_codex_account.dump() + " " + desc(rejected_codex_account));
+                const json bad_extra_field{{"provider", "codex-subscription"}, {"typo", true}};
+                const auto rejected_extra_field = post(login + "start", bad_extra_field);
+                LR_CHECK_MSG(rejected_extra_field && rejected_extra_field->status == 400 &&
+                             desc(rejected_extra_field).contains(R"("reason":"invalid_request")"),
+                             bad_extra_field.dump() + " " + desc(rejected_extra_field));
+                const auto started_login = post(login + "start", by_id);
                 const auto session_body = json::parse(desc(started_login), nullptr, false);
                 const auto session_id = session_body.is_object() ? session_body.value("id", "") : std::string{};
                 LR_CHECK_MSG(started_login && started_login->status == 200 && statusOf(started_login) == "pending" &&
                              session_id.size() == 43 && desc(started_login).contains("code_challenge_method=S256"), desc(started_login));
+                LR_CHECK_MSG(session_body.is_object() && session_body.value("mode", "") == "callback", "missing callback mode");
+                const auto malformed_cancel = post(login + "cancel", {{"id", session_id}, {"account", ""}});
+                LR_CHECK_MSG(malformed_cancel && malformed_cancel->status == 400, desc(malformed_cancel));
                 const auto wrong_state = post(login + "complete", {{"id", session_id},
                     {"callback", "http://localhost:1455/auth/callback?state=wrong&code=fake"}});
-                LR_CHECK_MSG(wrong_state && wrong_state->status == 400, desc(wrong_state));
+                LR_CHECK_MSG(wrong_state && wrong_state->status == 400 &&
+                             desc(wrong_state).contains(R"("reason":"invalid_callback")"), desc(wrong_state));
                 const auto concurrent = post(login + "start", login_start);
-                LR_CHECK_MSG(concurrent && concurrent->status == 409, desc(concurrent));
+                LR_CHECK_MSG(concurrent && concurrent->status == 409 &&
+                             desc(concurrent).contains(R"("reason":"login_in_progress")"), desc(concurrent));
                 const auto cancelled = post(login + "cancel", {{"id", session_id}});
                 LR_CHECK_MSG(statusOf(cancelled) == "cancelled", desc(cancelled));
+                const auto missing_session = post(login + "cancel", {{"id", session_id}});
+                LR_CHECK_MSG(missing_session && missing_session->status == 404 &&
+                             desc(missing_session).contains(R"("reason":"session_not_found")"), desc(missing_session));
                 const auto probe = post("/__gale/probe", {{"id", "codex"}, {"base_url", "https://chatgpt.com/backend-api/codex"},
                                                                {"protocol", "plugin:js-codex-subscription"}});
                 LR_CHECK_MSG(probe && probe->status == 200 && desc(probe).contains("Sign in to the Codex subscription first"), desc(probe));

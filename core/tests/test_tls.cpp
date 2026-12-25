@@ -746,6 +746,8 @@ void testOAuthPlugin() {
             {"label", "Read balance"}, {"method", "GET"}, {"path", "/balance"}, {"results", json::array({
                 {{"key", "credits"}, {"label", "Credits"}}, {{"key", "active"}, {"label", "Active"}},
                 {{"key", "access_token"}, {"label", "Not a display metric"}}})}}})}}}};
+    manifest["ui"]["actions"].push_back({{"key", "missing"}, {"label", "Missing endpoint"},
+        {"method", "GET"}, {"path", "/missing"}, {"results", json::array()}});
     AppConfig cfg;
     cfg.server.port = 0;
     cfg.server.persist_telemetry = false;
@@ -781,10 +783,20 @@ void testOAuthPlugin() {
     LR_CHECK_MSG(enabled && enabled->status == 200 && text(enabled).contains("oauth2_pkce"), text(enabled));
     const json command{{"id", id}, {"action", "balance"}};
     const auto unsigned_action = post(plugins + "/action", command);
-    LR_CHECK_MSG(unsigned_action && unsigned_action->status == 409 && actions == 0, text(unsigned_action));
+    LR_CHECK_MSG(unsigned_action && unsigned_action->status == 409 && actions == 0 &&
+                 text(unsigned_action).contains(R"("reason":"credentials_unavailable")"), text(unsigned_action));
+    const auto invalid_action = post(plugins + "/action", {{"id", id}});
+    LR_CHECK_MSG(invalid_action && invalid_action->status == 400 &&
+                 text(invalid_action).contains(R"("reason":"invalid_request")"), text(invalid_action));
+    const auto unknown_action = post(plugins + "/action", {{"id", id}, {"action", "unknown"}});
+    LR_CHECK_MSG(unknown_action && unknown_action->status == 404 &&
+                 text(unknown_action).contains(R"("reason":"unknown_action")"), text(unknown_action));
     const auto foreign_action = local.Post(plugins + "/action", httplib::Headers{{"Authorization", "Bearer fixture-admin"},
         {"Origin", "https://elsewhere.test"}}, command.dump(), "application/json");
     LR_CHECK_MSG(foreign_action && foreign_action->status == 403 && !foreign_action->has_header("Access-Control-Allow-Origin"), text(foreign_action));
+    const auto unknown_login_provider = post(plugins + "/login/start", {{"provider", "missing-plugin"}});
+    LR_CHECK_MSG(unknown_login_provider && unknown_login_provider->status == 400 &&
+                 text(unknown_login_provider).contains(R"("reason":"unknown_provider")"), text(unknown_login_provider));
     const auto login = post(plugins + "/login/start", {{"provider", id}});
     LR_CHECK_MSG(login && login->status == 200, text(login));
     if (!login || login->status != 200) return;
@@ -793,6 +805,10 @@ void testOAuthPlugin() {
     const auto state = url.find("state=");
     LR_CHECK_MSG(state != std::string::npos, url);
     if (state == std::string::npos) return;
+    const auto invalid_callback = post(plugins + "/login/complete", {{"id", session["id"]},
+        {"callback", "http://127.0.0.1:4890/callback?state=wrong&code=fixture-code"}});
+    LR_CHECK_MSG(invalid_callback && invalid_callback->status == 400 &&
+                 text(invalid_callback).contains(R"("reason":"invalid_callback")"), text(invalid_callback));
     const auto done = post(plugins + "/login/complete", {{"id", session["id"]},
         {"callback", callback + '?' + url.substr(state, url.find('&', state) - state) + "&code=fixture-code"}});
     LR_CHECK_MSG(done && done->status == 200 && text(done) == R"({"status":"connected"})", text(done));
@@ -801,6 +817,9 @@ void testOAuthPlugin() {
     const auto balance = post(plugins + "/action", command);
     LR_CHECK_MSG(balance && balance->status == 200 && text(balance) == R"({"values":{"active":true,"credits":12}})" &&
                  actions == 1 && tokens == 2, text(balance));
+    const auto upstream_failed = post(plugins + "/action", {{"id", id}, {"action", "missing"}});
+    LR_CHECK_MSG(upstream_failed && upstream_failed->status == 502 &&
+                 text(upstream_failed).contains(R"("reason":"upstream_failed")"), text(upstream_failed));
     const std::string relay_id = "fixture-relay";
     cfg.providers.push_back({.id = relay_id, .base_url = base, .models = {"fixture-model"}, .protocol = "plugin:js-" + id});
     const auto saved = local.Put("/__gale/config", auth, toJsonString(cfg), "application/json");
@@ -834,7 +853,7 @@ void testOAuthPlugin() {
         {{"path", "index.mjs"}, {"source", "export function encode(c){return c} export function decode(c){return c}"}}})}});
     LR_CHECK_MSG(wb_install && wb_install->status == 201, text(wb_install));
     const auto wb_on = post(plugins, {{"id", wb}, {"enabled", true}});
-    LR_CHECK_MSG(wb_on && wb_on->status == 200, text(wb_on));
+    LR_CHECK_MSG(wb_on && wb_on->status == 200 && text(wb_on).contains(R"("login_mode":"poll")"), text(wb_on));
     const auto begin = [&] {
         const auto r = post(plugins + "/login/start", {{"provider", wb}});
         LR_CHECK_MSG(r && r->status == 200, text(r));

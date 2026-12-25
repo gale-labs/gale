@@ -4958,13 +4958,6 @@ View LoginCard(State<LoginFlow> flow, State<std::string> key, std::function<void
         return [job] { job.Cancel(); };
     }, flow->poll, flow->id, flow->open);
 
-    View status = Text(flow->status.empty() ? std::string{tr({"Waiting for the browser", "等待浏览器授权"})}
-                                            : flow->status,
-                       TextRole::Label);
-    if (!flow->error.empty()) {
-        status = ErrorText(flow->error);
-    }
-
     return DialogCard(Column {
         SectionTitle(std::format("{} · {}", tr({"Plugin login", "插件登录"}),
                                  flow->managed && !flow->account.empty() ? flow->account : flow->provider),
@@ -4973,8 +4966,9 @@ View LoginCard(State<LoginFlow> flow, State<std::string> key, std::function<void
                                 : tr({"Open the address below, approve access, then paste the callback URL "
                          "the browser was sent to. Nothing is read from the gateway until then.",
                          "打开下面的地址并授权，然后粘贴浏览器跳转到的回调地址。在此之前不会向网关读取任何内容。"})),
-        SelectionArea {
-            Text(flow->url.empty() ? std::string{"—"} : flow->url, TextRole::Label),
+        flow->url.empty() && !flow->error.empty() ? ErrorText(flow->error) : SelectionArea {
+            Text(flow->url.empty() ? std::string{tr({"Requesting login address...", "正在获取登录地址…"})}
+                                   : flow->url, TextRole::Label),
         }.With(Padding(10.0F), Background(UseTheme().colors.surface_container),
                CornerRadius(UseTheme().shapes.small)),
         Row {
@@ -5004,6 +4998,7 @@ View LoginCard(State<LoginFlow> flow, State<std::string> key, std::function<void
                       }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center));
                   }),
               }.With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Stretch)),
+        !flow->url.empty() && !flow->error.empty() ? ErrorText(flow->error) : View{},
         flow->poll ? View{} : TextField(callback).Label(tr({"Callback URL", "回调地址"})).OnChanged(
             [callback](const TextEditingValue &value) { callback = value; }).Key("login-callback"),
         Row {
@@ -5239,31 +5234,11 @@ View PluginRow(const Plugin &plugin, State<std::string> key, State<LoginFlow> fl
                         if (busy || !can_login) {
                             return;
                         }
-                        busy = true;
-                        // Start the flow with a placeholder id so the keyed card is
-                        // already remounted for this plugin; a stale callback URL
-                        // from the previous login must not survive into it.
+                        // LoginCard owns the single start request for every entry point.
                         flow = LoginFlow{.open = true,
-                                         .provider = plugin.id,
+                                         .provider = pluginLoginProvider(plugin),
                                          .id = "starting-" + plugin.id,
                                          .endpoints = plugin.login_endpoints};
-                        tasks.Launch([=]() -> Task<void> {
-                            Reply reply = co_await send(*http, credential, HttpMethod::Post,
-                                                        "/plugins/login/start",
-                                                        loginStartRequest(plugin.id));
-                            busy = false;
-                            const LoginReply parsed = parseLoginReply(reply.status, reply.body);
-                            flow.Update([&](LoginFlow &state) {
-                                state.poll = parsed.poll;
-                                state.id = parsed.id;
-                                state.url = parsed.url;
-                                state.status = parsed.status;
-                                state.error = parsed.error;
-                                if (!parsed.error.empty()) {
-                                    state.open = true;
-                                }
-                            });
-                        });
                     }),
                 true),
             plugin.update_available

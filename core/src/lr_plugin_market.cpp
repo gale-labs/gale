@@ -398,6 +398,7 @@ std::expected<void, std::string> JsPlugins::updatePlugin(std::string_view id, bo
     const auto previous = readPluginManifest(dir);
     auto merged = fresh.empty() ? previous : fresh;
     if (!merged.is_object()) return std::unexpected("Cannot read plugin settings");
+    if (const auto api = pluginApiVersion(merged); !api) return std::unexpected(api.error());
     for (const auto *key : {"enabled", "options", "login", "ui", "providers"}) {
         if (previous.contains(key)) merged[key] = previous[key];
     }

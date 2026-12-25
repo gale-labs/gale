@@ -423,7 +423,8 @@ std::expected<json, std::string> PluginLogins::begin(std::string_view plugin, co
     }
     session_ = Session{id, std::move(state), std::move(verifier), now + 5min, std::string{plugin},
                        std::string{account}, oauth};
-    return json{{"status", "pending"}, {"id", std::move(id)}, {"url", oauth.authorize_url + '?' + form(params)}, {"redirect_uri", oauth.redirect_uri}};
+    return json{{"status", "pending"}, {"mode", "callback"}, {"id", std::move(id)},
+                {"url", oauth.authorize_url + '?' + form(params)}, {"redirect_uri", oauth.redirect_uri}};
 }
 
 // A poll login asks the provider for a sign-in page, then waits for the browser

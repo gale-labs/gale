@@ -802,7 +802,8 @@ int main() {
 
     LR_GROUP("management pages only accept their own accounts");
     {
-        auto page = parsePage(4, 200, R"({"plugins":[{"id":"wb","ui":{"page":true,"management":true},
+        auto page = parsePage(4, 200, R"({"plugins":[{"id":"wb","login_provider":"wb",
+            "ui":{"page":true,"management":true},
             "providers":[{"id":"first","models":["model"]}]},{"id":"ordinary","ui":{"page":true}}]})");
         LR_CHECK_MSG(page.plugins.size() == 2, "plugin metadata missing");
         if (page.plugins.size() == 2) {
@@ -824,7 +825,39 @@ int main() {
     // ── 15. plugin login ───────────────────────────────────────────────────
     LR_GROUP("login start, complete and cancel carry only what the gateway needs");
     {
-        LR_CHECK_EQ(loginStartRequest("claude-code"), std::string{R"({"provider":"claude-code"})"});
+        Plugin plugin;
+        plugin.id = "codex-subscription";
+        plugin.login = "codex";
+        plugin.login_provider = "codex-subscription";
+        LR_CHECK_EQ(loginStartRequest(pluginLoginProvider(plugin)),
+                    std::string{R"({"provider":"codex-subscription"})"});
+        plugin.login_provider.clear();
+        LR_CHECK_EQ(loginStartRequest(pluginLoginProvider(plugin)),
+                    std::string{R"({"provider":"codex"})"});
+        plugin.id = "claude-code";
+        plugin.login = "oauth2_pkce";
+        plugin.login_provider = "claude-code";
+        LR_CHECK_EQ(loginStartRequest(pluginLoginProvider(plugin)), std::string{R"({"provider":"claude-code"})"});
+        plugin.login_provider.clear();
+        LR_CHECK_EQ(loginStartRequest(pluginLoginProvider(plugin)), std::string{R"({"provider":"claude-code"})"});
+        plugin.id = "generic-plugin";
+        plugin.login = "oauth2_pkce";
+        plugin.login_provider = "generic-login";
+        LR_CHECK_EQ(loginStartRequest(pluginLoginProvider(plugin)), std::string{R"({"provider":"generic-login"})"});
+
+        const auto listed = parsePage(4, 200, R"({"plugins":[
+            {"id":"codex-subscription","login":"codex","login_provider":"codex-subscription"},
+            {"id":"legacy-codex","login":"codex"},
+            {"id":"claude-code","login":"oauth2_pkce","login_provider":"claude-code"}]})");
+        LR_CHECK_EQ(listed.plugins.size(), std::size_t{3});
+        if (listed.plugins.size() == 3) {
+            LR_CHECK_EQ(listed.plugins[0].login_provider, std::string{"codex-subscription"});
+            LR_CHECK_EQ(pluginLoginProvider(listed.plugins[0]), std::string{"codex-subscription"});
+            LR_CHECK_EQ(listed.plugins[1].login_provider, std::string{});
+            LR_CHECK_EQ(pluginLoginProvider(listed.plugins[1]), std::string{"codex"});
+            LR_CHECK_EQ(listed.plugins[2].login_provider, std::string{"claude-code"});
+            LR_CHECK_EQ(pluginLoginProvider(listed.plugins[2]), std::string{"claude-code"});
+        }
         LR_CHECK_EQ(loginCompleteRequest("s1", "http://127.0.0.1:1/cb?code=x"),
                     std::string{R"({"callback":"http://127.0.0.1:1/cb?code=x","id":"s1"})"});
         LR_CHECK_EQ(loginCancelRequest("s1"), std::string{R"({"id":"s1"})"});
@@ -839,6 +872,8 @@ int main() {
         const auto poll = parseLoginReply(200, R"({"id":"p","mode":"poll","status":"pending"})");
         LR_CHECK_MSG(poll.poll && !started.poll, "poll and callback modes must remain distinct");
 
+        LR_CHECK_EQ(parseLoginReply(400, R"({"error":{"message":"Unknown login provider"}})").error,
+                    std::string{"Unknown login provider"});
         const auto refused = parseLoginReply(409, R"({"error":"conflict","message":"A plugin login is already in progress"})");
         LR_CHECK_EQ(refused.error, std::string{"A plugin login is already in progress"});
         LR_CHECK_MSG(refused.id.empty(), "a refused login has no session");

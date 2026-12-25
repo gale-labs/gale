@@ -679,6 +679,14 @@ void sendError(h::Response &res, int status, std::string message,
                     "application/json");
 }
 
+void sendPluginBusinessError(h::Response &res, int status, std::string message,
+                             std::string type, std::string code, std::string reason) {
+    json body = errorBody(std::move(message), std::move(type), std::move(code));
+    body["error"]["reason"] = std::move(reason);
+    res.status = status;
+    res.set_content(dumpJson(body), "application/json");
+}
+
 // ── streaming bridge ─────────────────────────────────────────────────────────
 
 // Handoff between the upstream reader thread and the server's response thread.
@@ -5112,14 +5120,23 @@ std::expected<void, std::string> ProxyServer::start(const AppConfig &config) {
             // A poll login has no callback to paste, so `complete` accepts an
             // empty string for it. `start` may name the relay it signs in for,
             // which is how one plugin holds a token per account.
-            if (!body.is_object() || body.size() > (action == "complete" ? 2u : 2u) ||
-                !body.contains(key) || !body[key].is_string() ||
-                (body.contains("account") && !body["account"].is_string()) ||
+            const bool has_account = action == "start" && body.contains("account");
+            const auto fields = action == "complete" || has_account ? 2u : 1u;
+            if (!body.is_object() || body.size() != fields ||
+                !body.contains(key) || !body[key].is_string() || body[key] == "" ||
+                (has_account && !body["account"].is_string()) ||
                 (action == "complete" && (!body.contains("callback") || !body["callback"].is_string()))) {
-                sendError(res, 400, "Expected a JSON login request", "invalid_request", "plugin_login_failed");
+                sendPluginBusinessError(res, 400, "Expected a JSON login request", "invalid_request",
+                                        "plugin_login_failed", "invalid_request");
                 return;
             }
             const auto &value = body[key].get_ref<const std::string &>();
+            if (has_account && !body["account"].get_ref<const std::string &>().empty() &&
+                (value == "codex" || value == detail::kCodexPlugin)) {
+                sendPluginBusinessError(res, 400, "Expected a JSON login request", "invalid_request",
+                                        "plugin_login_failed", "invalid_request");
+                return;
+            }
             const auto result = [&]() -> std::expected<json, std::string> {
                 if (action == "cancel") return impl_->plugin_logins.cancel(value);
                 if (action == "complete") {
@@ -5128,9 +5145,11 @@ std::expected<void, std::string> ProxyServer::start(const AppConfig &config) {
                             return impl_->connectWorkBuddy(oauth, transport);
                         });
                 }
-                if (value == "codex") {
+                // The desktop historically sent the short name. Both names share
+                // the same plugin-wide session and enabled-plugin check.
+                if (value == "codex" || value == detail::kCodexPlugin) {
                     if (!impl_->js_plugins.supportsCodexLogin()) return std::unexpected("Enable the Codex subscription plugin first");
-                    return impl_->plugin_logins.start(value);
+                    return impl_->plugin_logins.start("codex");
                 }
                 // A relay id signs in for that one relay, so the same plugin can
                 // hold a token per account. A bare plugin id keeps the older
@@ -5154,11 +5173,17 @@ std::expected<void, std::string> ProxyServer::start(const AppConfig &config) {
             }();
             if (!result) {
                 const auto &error = result.error();
-                const int status = error == "Unknown login provider" || error == detail::kInvalidPluginCallback ? 400 :
-                    error == "Unknown plugin login session" ? 404 :
-                    error == "A plugin login is already in progress" || error == "Plugin login is busy" ||
-                    error == "Enable the Codex subscription plugin first" ? 409 : 502;
-                sendError(res, status, error, "invalid_request", "plugin_login_failed");
+                const auto failure = [&]() -> std::pair<int, std::string_view> {
+                    if (error == "Unknown login provider") return {400, "unknown_provider"};
+                    if (error == detail::kInvalidPluginCallback) return {400, "invalid_callback"};
+                    if (error == "Unknown plugin login session") return {404, "session_not_found"};
+                    if (error == "A plugin login is already in progress") return {409, "login_in_progress"};
+                    if (error == "Plugin login is busy") return {409, "login_busy"};
+                    if (error == "Enable the Codex subscription plugin first") return {409, "plugin_disabled"};
+                    return {502, "upstream_failed"};
+                }();
+                sendPluginBusinessError(res, failure.first, error, "invalid_request", "plugin_login_failed",
+                                        std::string{failure.second});
                 return;
             }
             if (!result->value("persisted", true))
@@ -5171,26 +5196,37 @@ std::expected<void, std::string> ProxyServer::start(const AppConfig &config) {
         const auto body = req.body.size() <= 1024 ? json::parse(req.body, nullptr, false) : json{};
         if (!body.is_object() || body.size() != 2 || !body.contains("id") || !body["id"].is_string() ||
             !body.contains("action") || !body["action"].is_string()) {
-            sendError(res, 400, "Invalid plugin action request");
+            sendPluginBusinessError(res, 400, "Invalid plugin action request", "invalid_request_error",
+                                    "invalid_request", "invalid_request");
             return;
         }
         const auto plugin = impl_->js_plugins.provider(std::string{detail::kJsProtocolPrefix} + body["id"].get<std::string>());
         if (!plugin || !plugin->oauth || !plugin->ui.contains("actions")) {
-            sendError(res, 404, "Unknown plugin action");
+            sendPluginBusinessError(res, 404, "Unknown plugin action", "invalid_request_error",
+                                    "invalid_request", "unknown_action");
             return;
         }
         const auto &actions = plugin->ui["actions"];
         const auto action = std::ranges::find_if(actions, [&](const auto &entry) { return entry["key"] == body["action"]; });
         if (action == actions.end()) {
-            sendError(res, 404, "Unknown plugin action");
+            sendPluginBusinessError(res, 404, "Unknown plugin action", "invalid_request_error",
+                                    "invalid_request", "unknown_action");
             return;
         }
         ProviderConfig provider{.base_url = plugin->oauth->base_url, .timeout_sec = 10, .connect_timeout_sec = 4};
         const auto transport = impl_->plugin_logins.transport(provider, plugin->id, *plugin->oauth);
-        if (!transport) { sendError(res, 409, transport.error()); return; }
+        if (!transport) {
+            sendPluginBusinessError(res, 409, transport.error(), "invalid_request_error",
+                                    "invalid_request", "credentials_unavailable");
+            return;
+        }
         const auto result = detail::requestPluginAction(*transport, (*action)["path"].get_ref<const std::string &>(),
             (*action)["method"] == "POST", action->value("results", json::array()));
-        if (!result) { sendError(res, 502, result.error()); return; }
+        if (!result) {
+            sendPluginBusinessError(res, 502, result.error(), "invalid_request_error",
+                                    "invalid_request", "upstream_failed");
+            return;
+        }
         res.set_content(dumpJson(json{{"values", *result}}), "application/json");
     });
     server.Post(admin + "/plugins", [this](const h::Request &req, h::Response &res) {

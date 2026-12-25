@@ -134,6 +134,17 @@ void clearException(JSContext *ctx) {
 }
 } // namespace
 
+std::expected<int, std::string> pluginApiVersion(const json &manifest) {
+    const auto node = manifest.find("api_version");
+    if (node == manifest.end()) return 1;
+    if (!node->is_number_integer()) {
+        return std::unexpected("Invalid plugin api_version; expected integer 1 or 2");
+    }
+    if (*node == 1) return 1;
+    if (*node == kPluginApiVersion) return kPluginApiVersion;
+    return std::unexpected("Unsupported plugin api_version; expected 1 or 2");
+}
+
 struct JsPlugin::Impl {
     mutable std::atomic<std::uint64_t> failures{0};
     std::set<std::string, std::less<>> hooks;
@@ -362,11 +373,20 @@ void JsPlugins::reloadLocked() {
         if (!settings.is_object()) continue;
         const auto opt = settings.find("options");
         auto p = std::make_shared<JsPlugin>(id, opt != settings.end() && opt->is_object() ? *opt : json::object());
-        if (auto ui = pluginUi(settings, id)) p->ui = std::move(*ui);
-        else p->error = ui.error();
-        if (auto oauth = pluginOAuth(settings, id)) p->oauth = std::move(*oauth);
-        else p->error = oauth.error();
-        if (p->error.empty() && p->ui.contains("actions") && !p->oauth) p->error = "Plugin actions require OAuth";
+        bool api_supported = true;
+        if (auto api = pluginApiVersion(settings)) p->api_version = *api;
+        else {
+            p->error = api.error();
+            p->api_version = 0;
+            api_supported = false;
+        }
+        if (api_supported) {
+            if (auto ui = pluginUi(settings, id)) p->ui = std::move(*ui);
+            else if (p->error.empty()) p->error = ui.error();
+            if (auto oauth = pluginOAuth(settings, id)) p->oauth = std::move(*oauth);
+            else if (p->error.empty()) p->error = oauth.error();
+            if (p->error.empty() && p->ui.contains("actions") && !p->oauth) p->error = "Plugin actions require OAuth";
+        }
         p->enabled = settings.contains("enabled") && settings["enabled"] == true;
         p->declares_provider = (settings.contains("provider") && settings["provider"] == true) || settings.contains("providers");
         p->codex_login = id == kCodexPlugin && settings.contains("login") && settings["login"] == "codex";
@@ -427,9 +447,22 @@ std::map<std::string, PluginOAuth, std::less<>> JsPlugins::activeOAuth() const {
 json JsPlugins::describe(PluginLogins *logins) const {
     auto out = json::array();
     for (const auto &p : snapshot()) {
+        const bool active = p->enabled && p->error.empty();
+        auto capabilities = json::array();
+        if (active && p->provider) capabilities.push_back("provider");
+        if (active && p->streaming) capabilities.push_back("stream");
+        if (active && p->provider && (p->has("models") || !p->models_path.empty()))
+            capabilities.push_back("models");
+        if (active && p->provider && (p->codex_login || p->oauth)) capabilities.push_back("login");
+        if (active && p->ui.contains("actions") && p->oauth) capabilities.push_back("actions");
+        const auto strategies = p->strategies();
+        if (active && !strategies.empty()) capabilities.push_back("strategies");
+        if (active && !p->ui.is_null()) capabilities.push_back("ui");
         out.push_back({{"id", p->id}, {"enabled", p->enabled}, {"provider", p->declares_provider},
+                       {"api_version", p->api_version == 0 ? json(nullptr) : json(p->api_version)},
+                       {"capabilities", std::move(capabilities)},
                        {"error", p->error}, {"failures", p->failures()}, {"options", p->options},
-                       {"strategies", p->strategies()}, {"providers", p->presets}});
+                       {"strategies", strategies}, {"providers", p->presets}});
         // Provenance lives in .gale-meta.json, written by the marketplace.
         // A locally installed plugin has none, and says so with empty strings
         // rather than pretending to be official.
@@ -449,10 +482,14 @@ json JsPlugins::describe(PluginLogins *logins) const {
             out.back()["login_endpoints"] = {{"authorize", p->oauth->mode == "poll" ? p->oauth->state_url : p->oauth->authorize_url}, {"token", p->oauth->token_url},
                                              {"upstream", p->oauth->base_url}};
         }
-        if (logins && out.back().contains("login")) out.back()["login_status"] = logins->status(p->codex_login ? "" : p->id);
+        if (out.back().contains("login")) {
+            out.back()["login_provider"] = p->id;
+            out.back()["login_mode"] = p->oauth && p->oauth->mode == "poll" ? "poll" : "callback";
+            if (logins) out.back()["login_status"] = logins->status(p->codex_login ? "" : p->id);
+        }
         if (!p->ui.is_null()) out.back()["ui"] = p->ui;
     }
-    return {{"supported", true}, {"plugins", std::move(out)}};
+    return {{"supported", true}, {"api_version", kPluginApiVersion}, {"plugins", std::move(out)}};
 }
 
 std::expected<void, std::string> JsPlugins::edit(std::string_view id, const json &change) {

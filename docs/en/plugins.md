@@ -124,6 +124,21 @@ In **Plugins → Installed**, select the trash icon and confirm to delete the in
 
 Plugins live in `plugins/<id>/` next to the configuration file. The desktop console can reload, toggle, and edit installed plugins. New requests see changes; in-flight requests keep their plugin snapshot. Package entry points come from `entry` in `gale.json` or `magpie.middleware` / `magpie.gateway` in `package.json`. Relative ES module imports inside the package are supported. CommonJS, Node/Bun APIs and bare package imports are not. Not every Magpie/OpenCode plugin is compatible.
 
+## Manifest versions and capabilities
+
+`api_version` in `gale.json` is optional and defaults to integer `1`; only integer `1` or `2` is accepted. A non-integer, another number, or another type rejects plugin installation, update, and load. The plugin-list API version is separate: the top-level `api_version` of `GET /__gale/plugins` is fixed at `2`, while each entry's `api_version` is the effective version of that plugin's manifest.
+
+The plugin list adds `capabilities` and an optional `login_provider`. The array lists only currently enabled and valid capabilities: `provider`, `stream`, `models` (when a `models` hook or valid `models_path` is present), `login`, `actions`, `strategies`, and `ui`. A manually installed plugin with an unsupported API version reports `api_version: null`, a non-empty `error`, and an empty `capabilities` array. `login_provider` is the plugin ID that can be passed directly to `POST /__gale/plugins/login/start`. Existing fields remain available. A minimal v2 manifest can look like this:
+
+```json
+{
+  "api_version": 2,
+  "entry": "index.mjs",
+  "providers": [{ "id": "demo", "base_url": "https://api.example.test" }],
+  "models_path": "/v1/models"
+}
+```
+
 ### Configuration forms and page panels
 
 Plugins can declare a `ui` object in `gale.json`. For example:
@@ -179,6 +194,6 @@ Provider hooks receive `request_id`, `kind`, `ingress_protocol`, `model`, `strea
 | `encode(ctx, env)` | Receives the request, with `ctx.body` already set to the upstream model. Return `{path: "/generate", body: {...}, headers?: {...}}`; the path must stay on the configured upstream. `headers` can add per-request values (a session id, `Accept`), but never a credential or a transport framing header (`Authorization`, `X-Api-Key`, `Cookie`, `Host`, `Content-Length` are refused): names and values must be single-line printable ASCII, at most 32 headers. `env` supplies `options`, `state`, `random_id`, `ids` (8 fresh 32-character hex strings) and `now` (Unix seconds) — a module scope gets no entropy and no clock from QuickJS, so a protocol needing per-request values reads them here. |
 | `decode(ctx)` | Receives the successful upstream response's `status` and JSON `body`. Return an OpenAI Chat completion object, which the proxy converts back to the client's protocol. For a buffered client receiving `text/event-stream` from the upstream, `ctx.body` is null and `ctx.sse` holds the complete SSE text. The decoder must assemble the completion and reject truncated streams. |
 | `stream(ctx)` | Optional; required for streaming. Receives the SSE `event` and `data` string, previous `state` if set, and `eof`. Return `null` or an object with optional `chunk` (an OpenAI Chat chunk) and `state` (a JSON value to pass to the next event). The proxy emits the stream terminator after successful completion. A conversion failure aborts a committed stream without trying another provider. |
-| `models(provider, ctx)` | Optional. Return an array of model IDs for the admin probe. `provider.provider` is the configured relay ID and `provider.model_ids` lists the configured models. Alternatively, set `models_path` in the manifest to probe an OpenAI-style model list. |
+| `models(provider, ctx)` | Optional. Return an array of model IDs for the admin probe. `provider.provider` is the configured relay ID and `provider.model_ids` lists the configured models. Alternatively, set `models_path` in the manifest to probe an OpenAI-style model list. The plugin-list `models` capability appears when a `models` hook or valid `models_path` is present. |
 
 Plugin protocols support chat, including requests translated from Responses, Anthropic, or Gemini. They do not handle embeddings, legacy `/v1/completions`, image, or audio requests. Gale sends HTTP requests and retains ownership of circuit breakers and stream commitment. CLI direct probes, `bench`, and `replay` do not run plugins. The Codex subscription plugin uses a dedicated `codexRequest` hook to shape Responses requests; generic OAuth plugins use the manifest above. Neither exposes credentials to JavaScript.

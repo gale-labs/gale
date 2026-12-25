@@ -19,6 +19,10 @@ inline bool isPluginProtocolName(std::string_view name) {
 }
 
 inline constexpr std::string_view kJsProtocolPrefix = "plugin:js-";
+// `gale.json` api_version: optional integer, 1 when omitted. Version 2 keeps
+// the same manifest shape and advertises the plugin capabilities.
+inline constexpr int kPluginApiVersion = 2;
+std::expected<int, std::string> pluginApiVersion(const nlohmann::json &manifest);
 inline constexpr std::size_t kMaxPluginUpload = 26 * 1024 * 1024; // JSON escaping can grow source by 6x.
 bool isPluginPath(std::string_view path);
 // Headers an `encode` result may add. Credential-bearing names are refused: the
@@ -81,6 +85,7 @@ public:
     bool streaming = false;
     bool declares_provider = false;
     bool codex_login = false;
+    int api_version = 1;
     std::optional<PluginOAuth> oauth;
     std::string models_path;
     // Presets are copied into normal provider configs only by the operator.

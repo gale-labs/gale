@@ -262,6 +262,8 @@ std::expected<Installed, std::string> installPackage(const fs::path &directory, 
     if (local != files.end()) {
         doc = json::parse(local->second, nullptr, false);
         if (!doc.is_object()) return std::unexpected("Invalid plugin settings");
+        const auto api = detail::pluginApiVersion(doc);
+        if (!api) return std::unexpected(api.error());
         if (auto value = doc.find("entry"); value != doc.end() && value->is_string()) entry = value->get<std::string>();
     } else if (const auto pkg = files.find("package.json"); pkg != files.end()) {
         const auto manifest = json::parse(pkg->second, nullptr, false);
@@ -463,6 +465,7 @@ std::expected<std::string, std::string> detail::JsPlugins::install(const json &u
     const auto &settings = installed->settings;
     const auto options = settings.find("options");
     auto plugin = std::make_shared<JsPlugin>(installed->id, options != settings.end() && options->is_object() ? *options : json::object());
+    if (auto api = pluginApiVersion(settings)) plugin->api_version = *api;
     if (auto ui = pluginUi(settings, installed->id)) plugin->ui = std::move(*ui);
     plugin->declares_provider = (settings.contains("provider") && settings["provider"] == true) || settings.contains("providers");
     {

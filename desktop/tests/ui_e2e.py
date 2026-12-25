@@ -100,7 +100,8 @@ LOGS = {"seq": 3, "entries": [
      "status": "502", "level": "error", "message": "upstream refused", "failover": True},
     {"time": "10:00:03", "kind": "system", "level": "warn", "message": "config reloaded"}]}
 PLUGINS = {"supported": True, "plugins": [
-    {"id": "claude-code", "enabled": True, "login": "oauth2_pkce", "login_status": "connected",
+    {"id": "claude-code", "enabled": True, "login": "oauth2_pkce", "login_provider": "claude-code",
+     "login_status": "connected",
      "version": "0.5.1", "source": "gale", "official": True, "auto_update": "",
      "auto_update_effective": True, "pinned": False, "latest_version": "0.5.1",
      "update_available": False}]}
@@ -758,6 +759,8 @@ def verify_plugin_login(x11, display, mock, shots):
     # cancel calls carry the session id the start answered with.
     assert json.loads(started["body"])["provider"] == "claude-code", started["body"]
     settle(display)
+    assert len([r for r in mock.requests if r["path"].endswith("/plugins/login/start")]) == 1, \
+        "one click must start exactly one login"
     if shots:
         screenshot(display, os.path.join(shots, "13-login-dialog.png"))
 
@@ -824,6 +827,7 @@ def main():
         title = {"en": "WorkBuddy", "zh": "WorkBuddy"}
         CONFIG["plugin_pages"] = [{"id": "workbuddy-provider", "title": title, "management": True}]
         PLUGINS["plugins"] = [{"id": "workbuddy-provider", "enabled": True, "login": "oauth2_pkce",
+                              "login_provider": "workbuddy-provider",
                               "providers": [{"id": "workbuddy-ai"}],
                               "ui": {"page": True, "management": True, "title": title}}]
     mock = Mock()

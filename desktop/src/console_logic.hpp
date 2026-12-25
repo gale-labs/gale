@@ -513,6 +513,9 @@ struct Plugin {
     std::string id;
     std::string login_status;
     std::string login; // "codex" | "oauth2_pkce" | ""
+    // Provider name the gateway expects on `/plugins/login/start`. Empty on
+    // older gateways, where `pluginLoginProvider()` keeps the legacy fallback.
+    std::string login_provider;
     std::string error;
     bool enabled = false;
     // The gateway refuses to disable a plugin a relay still uses; saying so up
@@ -1464,6 +1467,7 @@ inline PageData parsePage(std::size_t page, int status, std::string_view body) {
             plugin.id = detail::text(entry, "id");
             plugin.login_status = detail::text(entry, "login_status");
             plugin.login = detail::text(entry, "login");
+            plugin.login_provider = detail::text(entry, "login_provider");
             plugin.error = detail::text(entry, "error");
             plugin.enabled = detail::flag(entry, "enabled", true);
             plugin.failures = detail::integer(entry, "failures", 0);
@@ -4522,6 +4526,15 @@ inline std::string validatePluginOptions(const std::vector<PluginField> &fields,
 
 // ── plugin login ────────────────────────────────────────────────────────────
 
+inline std::string pluginLoginProvider(const Plugin &plugin) {
+    if (!plugin.login_provider.empty()) {
+        return plugin.login_provider;
+    }
+    // Older gateways do not report login_provider. Keep their conventions:
+    // Codex used the short alias, while other plugins took their own id.
+    return plugin.login == "codex" ? "codex" : plugin.id;
+}
+
 inline std::string loginStartRequest(std::string_view provider, std::string_view account = {}) {
     Json body{{"provider", provider}};
     // A relay id signs in for that one relay, so one plugin can hold a token
@@ -4559,6 +4572,9 @@ inline LoginReply parseLoginReply(int status, std::string_view body) {
     reply.status = detail::text(root, "status");
     if (status != 200) {
         reply.error = detail::text(root, "message");
+        if (reply.error.empty() && root.contains("error") && root["error"].is_object()) {
+            reply.error = detail::text(root["error"], "message");
+        }
         if (reply.error.empty()) {
             reply.error = std::format("HTTP {}", status);
         }

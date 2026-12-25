@@ -126,6 +126,21 @@ gale plugin remove alias
 
 插件位于配置文件同级的 `plugins/<id>/`。在「已安装」点参数按钮可编辑插件的 `options`，也可使用 `gale plugin options <id> '<JSON 对象>'`。加载变更对新请求生效；执行中的请求保留原插件版本。包入口来自 `gale.json` 的 `entry`，或 Magpie 包 `package.json` 的 `magpie.middleware` / `magpie.gateway`；支持包内相对 ES 模块导入，不支持 CommonJS、Node/Bun API 或通过包名导入依赖。并非所有 Magpie/OpenCode 插件都兼容。
 
+## 清单版本与能力
+
+`gale.json` 的 `api_version` 可省略，缺省为整数 `1`；目前只接受整数 `1` 或 `2`。非整数、其他数值或其他类型会拒绝插件的安装、更新和加载。插件列表 API 的顶层版本与清单版本分开：`GET /__gale/plugins` 的顶层 `api_version` 固定为 `2`，每项的 `api_version` 是该插件清单的有效版本。
+
+插件列表新增 `capabilities` 数组和可选的 `login_provider`。能力数组只列出当前启用且有效的 `provider`、`stream`、`models`（存在 `models` hook 或有效的 `models_path`）、`login`、`actions`、`strategies`、`ui`；`login_provider` 是可直接用于 `POST /__gale/plugins/login/start` 的插件 ID。手工放入不兼容 API 版本的插件会报告 `api_version: null`、非空 `error` 和空 `capabilities`。旧字段继续保留。一个最小的 v2 清单可以这样写：
+
+```json
+{
+  "api_version": 2,
+  "entry": "index.mjs",
+  "providers": [{ "id": "demo", "base_url": "https://api.example.test" }],
+  "models_path": "/v1/models"
+}
+```
+
 ### 配置表单与页面面板
 
 插件可在 `gale.json` 中声明 `ui`。下面用映射插件举例：
@@ -181,6 +196,6 @@ Provider 钩子的第一个参数包含 `request_id`、`kind`、`ingress_protoco
 | `encode(ctx, env)` | 必须实现。`ctx` 是请求，`ctx.body` 已设为上游模型的 OpenAI Chat 正文；返回 `{path: "/generate", body: {...}, headers?: {...}}`。路径必须指向已配置的上游。`headers` 可为每次请求补上会话 ID、`Accept` 等头，但不能是凭据或传输分帧头（`Authorization`、`X-Api-Key`、`Cookie`、`Host`、`Content-Length` 等一律拒绝），名字与值都必须是单行可打印 ASCII，最多 32 个。`env` 提供 `options`、`state`、`random_id`、`ids`（8 个新 32 位十六进制串）和 `now`（Unix 秒）：模块作用域里 QuickJS 既不提供随机数也不提供时钟，需要每请求新值的协议从这里取。 |
 | `decode(ctx)` | 必须实现。接收上游成功响应的 `status` 和 JSON `body`，返回 OpenAI Chat completion 对象；代理再转成客户端所用协议。客户端请求非流式、上游返回 `text/event-stream` 时，`ctx.body` 为空值，`ctx.sse` 是完整的 SSE 文本。解码器负责合并增量并拒绝截断的响应。 |
 | `stream(ctx)` | 支持流式转发时必须实现。接收 SSE 的 `event`、`data` 字符串、上次保存的 `state`（若有）和 `eof`。返回 `null`，或包含可选 `chunk`（OpenAI Chat chunk）与 `state`（传给下一事件的 JSON 值）的对象。正常结束时代理发送终止标记；转换失败会中断已提交的流，不切换上游。 |
-| `models(provider, ctx)` | 可选。返回模型 ID 数组供管理探测，`provider.provider` 是中转站 ID，`provider.model_ids` 是已配置的模型。也可以在清单里声明 `models_path`，用于探测 OpenAI 形态的模型列表。 |
+| `models(provider, ctx)` | 可选。返回模型 ID 数组供管理探测，`provider.provider` 是中转站 ID，`provider.model_ids` 是已配置的模型。也可以在清单里声明 `models_path`，用于探测 OpenAI 形态的模型列表。存在 `models` hook 或有效的 `models_path` 时，插件列表会报告 `models` 能力。 |
 
 插件协议适用于聊天请求，包括从 Responses、Anthropic、Gemini 转换的聊天请求，不适用于 Embeddings、旧版 `/v1/completions`、音频或图片。HTTP 请求仍由 gale 发出，沿用熔断和流式闸门。CLI 直连探测、`bench` 和 `replay` 不执行插件。Codex 订阅插件通过专用 `codexRequest` 钩子调整 Responses 请求；通用 OAuth 插件使用上述声明。两者都不向 JavaScript 提供令牌。

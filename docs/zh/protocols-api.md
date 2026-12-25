@@ -480,7 +480,21 @@ curl http://127.0.0.1:8787/v1/images/generations \
 支持登录的插件可返回 `login_status`：`signed_out`、`pending`、`connected`、`refresh_due`、`reauthorize` 或 `busy`。它只描述本地授权状态；读取不会刷新令牌，也不验证上游是否接受该凭据。
 
 - `GET /__gale/config` 的 `relay_login_statuses` 是按中转站 ID 索引的运行时状态，不写入配置。读取它不会刷新或暴露凭据；`connected` 只表示已在本机登录，不代表上游推理已通过验证。
-- `GET /__gale/plugins`：返回 `{ "supported": true, "plugins": [...] }`，每项包含 `id`、`enabled`、`provider`、`error`、`failures`、`options`、`strategies` 和已加载的 `providers` 预设，可选 `ui` 声明。`GET /__gale/config` 的 `plugin_panels` 返回启用插件的 `{ "id": "…", "slot": "routes", "title": "…" }` 面板元数据，不写入配置。
+- `GET /__gale/plugins`：返回 `{ "supported": true, "api_version": 2, "plugins": [...] }`。顶层 `api_version` 是插件列表 API 版本，当前固定为 `2`；每项新增 `api_version`（`gale.json` 的清单版本，缺省为 `1`）、`capabilities` 和按需提供的 `login_provider`，其余旧字段保持不变。`capabilities` 只列出当前启用且通过校验的能力：`provider`、`stream`、`models`（存在 `models` hook 或有效的 `models_path` 时）、`login`、`actions`、`strategies`、`ui`。手工放入不兼容 API 版本的插件会报告 `api_version: null`、非空 `error` 和空 `capabilities`。`login_provider` 是可直接传给登录接口的插件 ID。
+- `GET /__gale/config` 的 `plugin_panels` 返回启用插件声明的面板元数据，每项含 `id`（插件 ID）、`slot`（`routes`、`providers` 或 `settings`）和 `title`（面板标题）；这些运行时信息不写入配置。
+  ```json
+  {
+    "supported": true,
+    "api_version": 2,
+    "plugins": [{
+      "id": "workbuddy-provider",
+      "enabled": true,
+      "api_version": 1,
+      "capabilities": ["provider", "stream", "models", "login", "actions", "ui"],
+      "login_provider": "workbuddy-provider"
+    }]
+  }
+  ```
 - `POST /__gale/plugins`：按 `id` 更新已安装插件的 `enabled` 或 `options`。已声明的界面字段类型不匹配时返回 422；禁用仍被启用中转站引用的协议插件时返回 409。参数是管理界面可见的普通配置，请勿放置密钥。
 - `POST /__gale/plugins/install`：上传 JSON `{ "id": "可选", "folder": "可选目录名", "files": [{ "path": "index.mjs", "source": "…" }] }`。文件名为包内相对路径。成功返回 201、插件列表及 `installed` ID，插件默认禁用。同名返回 409。不带 API 密钥时仅允许回环监听和本地 Host。也可改传 `{"source":"@scope/name@版本","id":"可选"}`，来源只接受公开 npm 包名或 HTTPS GitHub 仓库地址，不能同时传 `files` 或 `folder`。网关不会读取调用方指定的本地路径；本地 ZIP 由客户端解包后上传插件文件。
 - `POST /__gale/plugins/reload`：重新读取本机插件目录。详见 [插件文档](plugins.md)。
@@ -495,9 +509,11 @@ curl http://127.0.0.1:8787/v1/images/generations \
 - `GET /__gale/plugins/{id}/accounts` 只列出协议为 `plugin:js-{id}` 的中转站（含停用项）。返回 `plugin`、`accounts[]` 和 `total`。每行含 `id`、`name`、`enabled`、`models`、`available_models`、`login_status` 和 `usage`。行与合计按尝试统计 `requests`、`successes`、`failures`、`aborted`、`tokens_prompt`、`tokens_completion`、`latency_ms_total` 和 `cost_usd`。沿用 `server.persist_telemetry`，按端口和中转站 ID 保留，旧文件缺失的累计耗时从升级后开始计。只汇总当前配置的账号。
 - WorkBuddy 新账号向 `POST /__gale/plugins/login/start` 发送 `{"provider":"workbuddy-provider"}`，重新登录时增加 `account`（已有中转站 ID）。轮询 `complete` 时传空回调。授权完成后返回本地中转站 ID `account` 与系统密钥环保存结果 `persisted`，不会返回上游用户 ID 或令牌。Gale 自动创建中转站，并使用该账号拉取模型目录。首次拉取失败时保留账号，等待重试。
 - `POST /__gale/plugins/workbuddy-provider/accounts` 接受 `{"action":"add_model","id":"中转站 ID","model":"global:模型 ID"}` 或 `remove_model`。模型只能从本次拉取的 `available_models` 添加。`refresh` 和 `unlink` 只传 `action` 和 `id`，分别用于刷新目录与解除账号关联。新账号的 `models` 为空，刷新只更新 `available_models`，不会修改 `models`。普通配置回写必须保留托管中转站。
-- `POST /__gale/plugins/login/start`：以 `{ "provider": "插件 ID" }` 为启用的 OAuth 插件发起授权；Codex 专用插件沿用 `"codex"`。返回 `status: "pending"`、本地会话 `id`、授权 `url` 和预期的 `redirect_uri`。插件列表中的 `login` 和 `login_endpoints` 描述可用的授权方式和端点，不含凭据。
+- `POST /__gale/plugins/login/start` 接受 `{"provider":"插件 ID"}`。可直接传启用插件的 `id`，包括 `codex-subscription`。旧别名 `codex` 仍可用。Codex 登录由整个插件共用，不接受非空的 `account`。
+- 插件列表用 `login` 标明授权方式，用 `login_mode` 标明交互模式，按需提供 `login_endpoints`。启动成功返回 `status: "pending"`、会话 `id`、授权 `url` 和 `mode`。模式为 `callback` 时还返回 `redirect_uri`。旧网关未返回 `mode` 时按 `callback` 处理。
+- 登录业务错误保留原有 `error.code`、`error.message` 和 `error.type`，并增加 `error.reason`。登录原因包括：`invalid_request`、`unknown_provider`、`invalid_callback`、`session_not_found`、`login_in_progress`、`login_busy`、`plugin_disabled`、`upstream_failed`。此字段只适用于登录业务错误；不要假定认证或鉴权失败响应也包含 `reason`。
 - 若登录启动响应含 `"mode":"poll"`，每次向下述完成端点提交会话 ID 和 `"callback":""` 即检查一次。`pending` 表示继续等待，桌面端间隔三秒重试。
 - `POST /__gale/plugins/login/complete`：接受 `{ "id": "…", "callback": "完整回调 URL" }`，`status` 为 `connected`、`failed` 或 `expired`。`POST /__gale/plugins/login/cancel` 接受 `{ "id": "…" }`。同一时刻只允许一个授权会话，回调授权有效五分钟，轮询授权有效十五分钟。登录接口沿用本地上传的鉴权与回环限制，不返回订阅凭据或账户标识。
-- `POST /__gale/plugins/action`：以 `{ "id": "插件 ID", "action": "操作 ID" }` 调用启用的 OAuth 插件所声明的管理操作。成功返回 `{ "values": {…} }`，只含声明的数值或布尔值。未知操作返回 404，无法取得凭据返回 409，上游失败返回 502。与登录相同的鉴权及回环限制；不接受目标地址、HTTP 方法或正文覆盖。
+- `POST /__gale/plugins/action`：以 `{ "id": "插件 ID", "action": "操作 ID" }` 调用启用的 OAuth 插件所声明的管理操作。成功返回 `{ "values": {…} }`，只含声明的数值或布尔值。未知操作返回 404，无法取得凭据返回 409，上游失败返回 502。与登录相同的鉴权及回环限制；不接受目标地址、HTTP 方法或正文覆盖。操作业务错误保留原有 `error.code`、`error.message` 和 `error.type`，并增加 `error.reason`；原因包括 `invalid_request`、`unknown_action`、`credentials_unavailable`、`upstream_failed`。
 
 ---
