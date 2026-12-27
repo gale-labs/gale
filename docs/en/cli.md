@@ -366,16 +366,17 @@ one that was logged — worse than not replaying it at all.
 | `--json` | Machine-readable output (global flag) |
 
 
-## Launch a coding harness
+## Configure coding harnesses
 
-Start Gale, then launch an installed client with a concrete model ID exposed by Gale.
+Run a command once to add a Gale model to the client configuration. Then start the client as usual.
 
 ```bash
 gale harness pi --model deepseek-flash
 gale harness codex --model gpt-5.2
 gale harness claude --model claude-sonnet-4-6
 gale harness opencode --model deepseek-flash
-gale harness pi --model deepseek-flash -- --no-session
 ```
 
-These commands configure the launched session and preserve existing client configuration files. If the gateway requires authentication, set `GALE_API_KEY` in the current shell. The key stays out of files and command-line arguments. Pi registers a text model with a 32,000-token context and a 4,096-token output limit through a temporary extension. OpenCode uses its v2 configuration and starts a standalone session.
+Pi preserves existing models in `models.json` and adds `gale/<model-id>`. OpenCode adds the same entry to its model picker. Codex selects Gale as its active provider and sets the requested model. Claude Code updates its gateway URL and default model and enables gateway model discovery. Use `--file` to select a different configuration or `--dry-run` to check before writing. OpenCode JSONC is supported. Existing v1 `provider` files retain that format. Pass `--legacy` to create a v1 file.
+
+Existing files are backed up before replacement. Writing may reformat the file and remove comments. The backup retains the original text. When gateway authentication is enabled, set `GALE_API_KEY` in the client environment. Claude Code uses `ANTHROPIC_AUTH_TOKEN`. Set it to the Gale key and clear conflicting Anthropic credentials. The command never writes the actual key.

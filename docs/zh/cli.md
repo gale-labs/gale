@@ -356,16 +356,17 @@ gale replay --file request.json --provider openai-official --show
 | `--json` | 以 JSON 输出（全局标志） |
 
 
-## 一键启动编程客户端
+## 配置编程客户端
 
-先启动 Gale，再用 Gale 提供的具体模型 ID 启动已安装的客户端。
+运行一次命令，把 Gale 模型加入客户端持久配置。之后按原来的方式启动客户端即可。
 
 ```bash
 gale harness pi --model deepseek-flash
 gale harness codex --model gpt-5.2
 gale harness claude --model claude-sonnet-4-6
 gale harness opencode --model deepseek-flash
-gale harness pi --model deepseek-flash -- --no-session
 ```
 
-这些命令只为本次会话注入配置，保留客户端原有的配置文件。网关配置了访问密钥时，请先在当前 shell 设置 `GALE_API_KEY`。密钥不会写入文件或命令行参数。Pi 使用临时扩展注册模型，按文本模型使用 32,000 token 上下文和 4,096 token 输出上限。OpenCode 使用 v2 配置并启动独立会话。
+Pi 在 `models.json` 中保留已有模型并加入 `gale/<模型 ID>`，OpenCode 在模型选择器中加入同名目标。Codex 把 Gale 设为当前中转站并选择指定模型。Claude Code 更新网关地址和默认模型，并启用网关模型发现。用 `--file` 指定其他配置文件，或用 `--dry-run` 先检查。支持 OpenCode 的 JSONC 文件，已含 v1 `provider` 的配置会沿用 v1，创建 v1 文件可传 `--legacy`。
+
+现有文件会先备份。写回可能整理格式或去掉注释，原文保存在备份中。启用网关鉴权时，在客户端环境中设置 `GALE_API_KEY`。Claude Code 使用 `ANTHROPIC_AUTH_TOKEN`，请确保它是 Gale 的密钥，且没有同时设置其他 Anthropic 凭据。命令不会写入真实密钥。

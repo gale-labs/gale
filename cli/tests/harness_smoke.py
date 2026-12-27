@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify Gale's harness launchers with fake clients on POSIX."""
+"""Verify persistent harness merging against isolated user configuration."""
 import json
 import os
 from pathlib import Path
@@ -13,59 +13,95 @@ def main():
     gale = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch)
-        config = root / "config.json"
+        config = root / "gale.json"
         config.write_text(json.dumps({"server": {"host": "127.0.0.1", "port": 8765,
-                                                 "api_key": "${GALE_API_KEY}"}}))
+                                                "api_key": "${GALE_API_KEY}"}}))
         before = config.read_bytes()
-        fixture = """import json, os, pathlib, sys
-args = sys.argv[1:]
-name = pathlib.Path(sys.argv[0]).name
-result = {"args": args, "has_token": os.environ["GALE_HARNESS_TOKEN"] == "test-key"}
-if name == "pi":
-    result["extension"] = pathlib.Path(args[1]).read_text()
-elif name == "claude":
-    result["url"] = os.environ["ANTHROPIC_BASE_URL"]
-    result["auth"] = os.environ["ANTHROPIC_AUTH_TOKEN"] == "test-key"
-    result["legacy_key_removed"] = "ANTHROPIC_API_KEY" not in os.environ
-elif name == "opencode":
-    result["config"] = json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])
-print(json.dumps(result))
-sys.exit(17)
-"""
-        env = dict(os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}",
-                   GALE_API_KEY="test-key", ANTHROPIC_API_KEY="unrelated-test-key")
-        for name in ("pi", "codex", "claude", "opencode"):
-            stub = root / name
-            stub.write_text(f"#!{sys.executable}\n{fixture}")
-            stub.chmod(0o700)
-            launch = [str(gale), "--config", str(config), "harness", name,
-                      "--model", "deepseek-flash", "--", "--client-option", "two words"]
-            result = subprocess.run(launch, env=env, capture_output=True, text=True, check=False)
-            assert result.returncode == 17, result.stderr
-            reply = json.loads(result.stdout)
-            args = reply["args"]
-            assert args[-2:] == ["--client-option", "two words"], args
-            assert reply["has_token"] and "test-key" not in result.stdout + result.stderr
-            if name == "pi":
-                assert '"baseUrl":"http://127.0.0.1:8765/v1"' in reply["extension"]
-                assert '"apiKey":"$GALE_HARNESS_TOKEN"' in reply["extension"]
-                assert not Path(args[1]).exists(), "temporary Pi extension leaked"
-            elif name == "codex":
-                provider = tomllib.loads(args[3])["model_providers"]["gale"]
-                assert provider["base_url"] == "http://127.0.0.1:8765/v1"
-                assert provider["wire_api"] == "responses"
-            elif name == "claude":
-                assert reply["url"] == "http://127.0.0.1:8765"
-                assert reply["auth"] and reply["legacy_key_removed"]
+        env = dict(os.environ, GALE_API_KEY="must-not-be-written",
+                   HOME=str(root), USERPROFILE=str(root),
+                   XDG_CONFIG_HOME=str(root / "xdg"), PI_CODING_AGENT_DIR=str(root / "pi"),
+                   CODEX_HOME=str(root / "codex"), CLAUDE_CONFIG_DIR=str(root / "claude"))
+        env.pop("OPENCODE_CONFIG", None)
+
+        def run(client, model="deepseek-flash", extra=(), expected=0):
+            result = subprocess.run([str(gale), "--config", str(config), "--json", "harness", client,
+                                     "--model", model, *extra], env=env, capture_output=True,
+                                    text=True, check=False)
+            assert result.returncode == expected, (result.stdout, result.stderr)
+            assert "must-not-be-written" not in result.stdout + result.stderr
+            return json.loads(result.stdout) if expected == 0 else result
+
+        fixtures = {
+            "pi": (root / "pi" / "models.json",
+                   '{"providers":{"existing":{"baseUrl":"https://example.test"},'
+                   '"gale":{"models":[{"id":"earlier","name":"Earlier"}]}}}'),
+            "codex": (root / "codex" / "config.toml",
+                      '# Keep this in the backup\nmodel = "old"\n'
+                      '[model_providers.other]\nbase_url = "https://example.test"\n'
+                      '[projects."/tmp/p"]\ntrust_level = "trusted"\n'),
+            "claude": (root / "claude" / "settings.json",
+                       '{"env":{"EXISTING":"keep"},"permissions":{"deny":["Bash"]}}'),
+            "opencode": (root / "xdg" / "opencode" / "opencode.jsonc",
+                         '{// original comment\n"model":"other/original","providers":'
+                         '{"other":{"name":"Other"}},}'),
+        }
+        for client, (path, existing) in fixtures.items():
+            path.parent.mkdir(parents=True)
+            path.write_text(existing, encoding="utf-8")
+            dry = run(client, extra=("--dry-run",))
+            assert dry["would_change"] and not dry["changed"] and path.read_text() == existing
+            result = run(client)
+            assert Path(result["file"]) == path and result["changed"]
+            assert Path(result["backup"]).read_text() == existing
+            contents = path.read_text()
+            assert "must-not-be-written" not in contents
+            if client == "pi":
+                doc = json.loads(contents)
+                assert "existing" in doc["providers"]
+                provider = doc["providers"]["gale"]
+                assert provider["baseUrl"] == "http://127.0.0.1:8765/v1"
+                assert provider["apiKey"] == "$GALE_API_KEY"
+                assert [item["id"] for item in provider["models"]] == ["earlier", "deepseek-flash"]
+                run(client, model="second-model")
+                models = json.loads(path.read_text())["providers"]["gale"]["models"]
+                assert [entry["id"] for entry in models] == ["earlier", "deepseek-flash", "second-model"]
+            elif client == "codex":
+                doc = tomllib.loads(contents)
+                assert doc["model"] == "deepseek-flash" and doc["model_provider"] == "gale"
+                assert doc["projects"]["/tmp/p"]["trust_level"] == "trusted"
+                assert "other" in doc["model_providers"]
+                provider = doc["model_providers"]["gale"]
+                assert provider["wire_api"] == "responses" and provider["env_key"] == "GALE_API_KEY"
+            elif client == "claude":
+                doc = json.loads(contents)
+                assert doc["permissions"]["deny"] == ["Bash"] and doc["env"]["EXISTING"] == "keep"
+                assert doc["env"]["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8765"
+                assert doc["env"]["ANTHROPIC_MODEL"] == "deepseek-flash"
+                assert "ANTHROPIC_AUTH_TOKEN" not in doc["env"]
             else:
-                assert args[0] == "--standalone"
-                assert reply["config"]["model"] == "gale/deepseek-flash"
-                assert reply["config"]["providers"]["gale"]["settings"]["baseURL"] == "http://127.0.0.1:8765/v1"
-            assert config.read_bytes() == before
-        env.pop("GALE_API_KEY")
-        result = subprocess.run(launch, env=env, capture_output=True, text=True, check=False)
-        assert result.returncode == 3 and not result.stdout and "GALE_API_KEY" in result.stderr
-    print("PASS: Pi, Codex, Claude Code and OpenCode harness launch")
+                doc = json.loads(contents)
+                assert doc["model"] == "other/original" and "other" in doc["providers"]
+                provider = doc["providers"]["gale"]
+                assert provider["env"] == ["GALE_API_KEY"]
+                assert provider["settings"]["baseURL"] == "http://127.0.0.1:8765/v1"
+                assert "deepseek-flash" in provider["models"]
+            again = run(client)
+            assert not again["changed"] and not again["backup"], again
+
+        legacy = root / "legacy.json"
+        run("opencode", extra=("--file", str(legacy), "--legacy"))
+        assert json.loads(legacy.read_text())["provider"]["gale"]["options"]["apiKey"] == "{env:GALE_API_KEY}"
+        invalid = root / "invalid.json"
+        invalid.write_text('{"providers":[]}')
+        run("pi", extra=("--file", str(invalid)), expected=3)
+        assert invalid.read_text() == '{"providers":[]}'
+        malformed_jsonc = root / "malformed.jsonc"
+        malformed_jsonc.write_text('{"providers":{},"bad":[,]}')
+        run("opencode", extra=("--file", str(malformed_jsonc)), expected=3)
+        assert malformed_jsonc.read_text() == '{"providers":{},"bad":[,]}'
+        run("pi", extra=("--file", str(config)), expected=3)
+        assert config.read_bytes() == before
+    print("PASS: persistent Pi, Codex, Claude Code and OpenCode configuration merge")
 
 
 if __name__ == "__main__":

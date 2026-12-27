@@ -23,6 +23,7 @@ Core/CLI dependencies below are linked statically unless noted.
 |---|---|---|:---:|:---:|:---:|
 | `compat.httplib` | 0.64.0 | MIT | ✔ | ✔ | ✔ |
 | `nlohmann.json` | 3.12.0 | MIT | ✔ | ✔ | ✔ |
+| `marzer.tomlplusplus` | 3.4.0 | MIT | · | ✔ | · |
 | `compat.CLI11` | 2.7.2 | BSD-3-Clause | · | ✔ | · |
 | `compat.openssl` | 3.5.10 | Apache-2.0 | ✔ | ✔ | ✔ |
 | `compat.zlib` | 1.4 | Zlib | ✔ | ✔ | ✔ |
@@ -113,6 +114,7 @@ QuickJS-ng                   Copyright (c) 2017-2026 Fabrice Bellard
                              Copyright (c) 2023-2026 Ben Noordhuis
                              Copyright (c) 2023-2026 Saúl Ibarra Corretgé
 nlohmann/json                 Copyright (c) 2013-2025 Niels Lohmann
+toml++                        Copyright (c) Mark Gillard
 huxerui                       Copyright (c) 2026 HuxerUI
 ```
 
