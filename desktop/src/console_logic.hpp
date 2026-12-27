@@ -187,6 +187,22 @@ inline DesktopArgs parseDesktopArgs(const std::vector<std::string> &argv) {
 
 // Every URL the window builds goes through here, so a kernel-assigned port is
 // used by construction rather than remembered at each call site.
+inline std::string routePreviewPath(std::string_view model) {
+    constexpr std::string_view hex = "0123456789ABCDEF";
+    std::string path = "/explain?model=";
+    for (unsigned char byte : model) {
+        if ((byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') ||
+            (byte >= '0' && byte <= '9') || byte == '-' || byte == '_' || byte == '.' || byte == '~') {
+            path += static_cast<char>(byte);
+        } else {
+            path += '%';
+            path += hex[byte >> 4];
+            path += hex[byte & 15];
+        }
+    }
+    return path;
+}
+
 inline std::string consoleUrl(bool https, int port, std::string_view path = {}) {
     return std::format("{}://127.0.0.1:{}{}", https ? "https" : "http", port, path);
 }
@@ -4656,6 +4672,42 @@ inline std::string validatePluginOptions(const std::vector<PluginField> &fields,
 }
 
 // ── plugin login ────────────────────────────────────────────────────────────
+
+struct RoutePreviewCandidate {
+    bool operator==(const RoutePreviewCandidate &) const = default;
+    std::string provider;
+    std::string model;
+    std::string reason;
+    bool selected = false;
+    bool skipped = false;
+};
+
+inline std::optional<std::vector<RoutePreviewCandidate>> parseRoutePreview(std::string_view body) {
+    const auto root = Json::parse(body, nullptr, false);
+    if (!root.is_object() || !root.contains("candidates") || !root["candidates"].is_array())
+        return std::nullopt;
+
+    std::vector<RoutePreviewCandidate> candidates;
+    for (const auto &entry : root["candidates"]) {
+        if (!entry.is_object()) return std::nullopt;
+        auto provider = detail::text(entry, "provider");
+        auto model = detail::text(entry, "model");
+        if (provider.empty() || model.empty()) return std::nullopt;
+        candidates.push_back({std::move(provider), std::move(model), detail::text(entry, "reason"),
+                              detail::flag(entry, "selected", false),
+                              detail::flag(entry, "skipped", false)});
+    }
+    return candidates;
+}
+
+inline Label routePreviewReason(std::string_view reason) {
+    if (reason == "circuit_open") return {"Circuit open", "熔断已开启"};
+    if (reason == "weighted_round_robin") return {"Round robin", "轮询"};
+    if (reason == "measured_latency") return {"Measured latency", "实测延迟"};
+    if (reason == "configured_price") return {"Configured price", "配置价格"};
+    if (reason == "configured_order") return {"Configured order", "配置顺序"};
+    return {"Reason unavailable", "原因未知"};
+}
 
 inline std::string pluginLoginProvider(const Plugin &plugin) {
     if (!plugin.login_provider.empty()) {

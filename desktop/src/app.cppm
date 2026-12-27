@@ -3304,6 +3304,34 @@ View RouteCard(const Route &route, std::size_t index, PageData data, State<std::
     const std::string credential = key;
     const std::string model = route.model;
 
+    const bool wildcard = model.contains('*');
+    auto preview_input = UseState(TextEditingValue::FromText(""));
+    auto preview_open = UseState(false);
+    auto preview_busy = UseState(false);
+    auto preview_error = UseState(std::string{});
+    auto preview_rows = UseState(std::optional<std::vector<RoutePreviewCandidate>>{});
+    auto preview_model = UseState(std::string{});
+    const auto preview = [=] {
+        const std::string requested = wildcard ? gale::trim(preview_input->text) : model;
+        if (preview_busy || requested.empty() || requested.contains('*')) return;
+        preview_busy = true;
+        preview_rows = std::nullopt;
+        preview_error = std::string{};
+        preview_model = requested;
+        tasks.Launch([=]() -> Task<void> {
+            const auto reply = co_await send(*http, credential, HttpMethod::Get, routePreviewPath(requested));
+            preview_busy = false;
+            if (!reply.ok()) {
+                preview_error = reply.reachable() ? formatSaveReply(reply.status, reply.body)
+                                                  : reply.transport_error;
+                co_return;
+            }
+            const auto parsed = parseRoutePreview(reply.body);
+            if (parsed) preview_rows = parsed;
+            else preview_error = std::string{tr({"Invalid route preview response", "路由预览响应无效"})};
+        });
+    };
+
     // One writer for the switch and for nothing else: the card's other actions
     // open dialogs, and a failure there belongs to the dialog, not here.
     const auto toggle = [=](bool wanted) {
@@ -3359,6 +3387,20 @@ View RouteCard(const Route &route, std::size_t index, PageData data, State<std::
                  .With(Semantics{.label = tr({"Enabled", "启用"})})
                  .OnChanged(toggle));
 
+    Views preview_candidates;
+    const auto rows = preview_rows.Get();
+    if (rows) {
+        std::size_t rank = 0;
+        for (const auto &candidate : *rows) {
+            preview_candidates.Add(Column {
+                Text(std::format("{}. {} · {}", ++rank, candidate.provider, candidate.model), TextRole::Label),
+                Caption(std::format("{} · {}",
+                    candidate.skipped ? tr({"Skipped", "已跳过"})
+                        : candidate.selected ? tr({"First choice", "首选"}) : tr({"Fallback", "候补"}),
+                    tr(routePreviewReason(candidate.reason)))),
+            }.With(Spacing(3.0F)));
+        }
+    }
     return Card(Column {
         Row { std::move(head) }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
         Row {
@@ -3424,6 +3466,11 @@ View RouteCard(const Route &route, std::size_t index, PageData data, State<std::
                     });
                 }),
                 true),
+            OutlinedBtn(Button(tr({"Preview", "预览"})).OnClick([=] {
+                const bool opening = !preview_open.Get();
+                preview_open = opening;
+                if (opening && !wildcard) preview();
+            })),
             Spacer().With(Grow()),
             DangerBtn(
                 Button(tr({"Remove", "删除"})).With(Enabled(!busy)).OnClick([=] {
@@ -3431,6 +3478,21 @@ View RouteCard(const Route &route, std::size_t index, PageData data, State<std::
                 }),
                 false),
         }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)),
+        preview_open.Get() ? View{Column {
+            Caption(tr({"Preview excludes session affinity and plugin ordering.",
+                        "预览不考虑会话亲和或插件排序。"})),
+            wildcard ? View{TextField(preview_input).Label(tr({"Concrete model ID", "具体模型 ID"}))
+                .OnChanged([=](const TextEditingValue &value) { preview_input = value; })} : View{},
+            OutlinedBtn(Button(preview_busy ? tr({"Loading…", "加载中…"}) : tr({"Refresh preview", "刷新预览"}))
+                .With(Enabled(!preview_busy.Get() && (!wildcard ||
+                    (!gale::trim(preview_input->text).empty() && !preview_input->text.contains('*')))))
+                .OnClick(preview)),
+            preview_model->empty() ? View{} : Caption(preview_model.Get()),
+            preview_error->empty() ? View{} : ErrorText(preview_error.Get()),
+            rows && rows->empty()
+                ? Caption(tr({"No candidates for this model.", "该模型没有候选目标。"})) : View{},
+            Column { std::move(preview_candidates) }.With(Spacing(6.0F)),
+        }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch))} : View{},
         report->empty() ? View{} : Caption(report.Get()),
     }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)));
 }

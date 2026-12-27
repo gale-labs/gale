@@ -823,6 +823,20 @@ int main() {
         }
     }
 
+    LR_GROUP("route preview encodes model IDs and keeps skipped targets");
+    {
+        LR_CHECK_EQ(routePreviewPath("provider/model +&?"), std::string{"/explain?model=provider%2Fmodel%20%2B%26%3F"});
+        const auto preview = parseRoutePreview(R"({"candidates":[
+            {"provider":"workbuddy","model":"first","selected":true,"reason":"weighted_round_robin"},
+            {"provider":"workbuddy","model":"second","skipped":true,"reason":"circuit_open"}]})");
+        LR_CHECK_MSG(preview && preview->size() == 2 && (*preview)[0].selected &&
+                     (*preview)[1].skipped && (*preview)[1].reason == "circuit_open",
+                     "expected a selected target followed by a skipped target");
+        LR_CHECK_MSG(!parseRoutePreview(R"({"candidates":[null]})"), "invalid candidates must be rejected");
+        const auto empty = parseRoutePreview(R"({"candidates":[]})");
+        LR_CHECK_MSG(empty && empty->empty(), "empty candidates are a valid response");
+    }
+
     // ── 15. plugin login ───────────────────────────────────────────────────
     LR_GROUP("login start, complete and cancel carry only what the gateway needs");
     {

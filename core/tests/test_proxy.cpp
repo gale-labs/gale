@@ -3056,6 +3056,12 @@ void group28RoutingPolicy(StubRelay &relay_a, StubRelay &relay_b) {
         LR_CHECK_MSG(failed.status == 429,
                      std::format("{} did not observe the failure: status={}", policy, failed.status));
         const int failed_attempts = relay_a.chatRequests();
+        const auto explanation = getPath(port, "/__gale/explain?model=route-model");
+        const auto preview = json::parse(explanation.body, nullptr, false);
+        const auto candidates = preview.is_object() ? preview.value("candidates", json::array()) : json::array();
+        LR_CHECK_MSG(explanation.status == 200 && candidates.size() == 2 &&
+                     candidates[0].value("selected", false) && candidates[1].value("skipped", false) &&
+                     candidates[1].value("reason", "") == "circuit_open", explanation.body);
         const Hit recovered = postJson(port, "/v1/chat/completions", chatRequest(kRouteModel));
         LR_CHECK_MSG(recovered.status == 200 && relay_a.chatRequests() == failed_attempts &&
                          relay_b.chatRequests() == 1,

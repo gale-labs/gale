@@ -137,6 +137,13 @@ class Mock:
         auth = handler.headers.get("Authorization", "")
         if handler.path.startswith("/__gale/") and auth != f"Bearer {self.key}":
             return self.reply(handler, 401, {"error": "unauthorized"})
+        if handler.path == "/__gale/explain?model=deepseek-flash":
+            return self.reply(handler, 200, {"candidates": [
+                {"provider": "primary", "model": "gpt-4o", "selected": True,
+                 "reason": "weighted_round_robin"},
+                {"provider": "backup", "model": "gpt-4o", "skipped": True,
+                 "reason": "circuit_open"},
+            ]})
         if handler.command == "PUT" and handler.path == "/__gale/config":
             saved = json.loads(body)
             with self.lock:
@@ -915,6 +922,7 @@ def main():
     parser.add_argument("--plugin-login-only", action="store_true")
     parser.add_argument("--plugin-sources-only", action="store_true")
     parser.add_argument("--relay-status-only", action="store_true")
+    parser.add_argument("--route-preview-only", action="store_true")
     args = parser.parse_args()
     shots = args.shots
     if shots:
@@ -927,6 +935,10 @@ def main():
                               "login_provider": "workbuddy-provider",
                               "providers": [{"id": "workbuddy-ai"}],
                               "ui": {"page": True, "management": True, "title": title}}]
+    if args.route_preview_only:
+        CONFIG["config"]["routes"] = [{"model": "deepseek-flash", "policy": "round_robin",
+                                       "targets": [{"provider": "primary", "model": "gpt-4o"},
+                                                   {"provider": "backup", "model": "gpt-4o"}]}]
     mock = Mock()
     server = HTTPServer(("127.0.0.1", 0), type("H", (BaseHTTPRequestHandler,), {
         "do_GET": lambda self: mock.handle(self),
@@ -998,6 +1010,24 @@ def main():
                 assert json.loads(changed["body"]) == expected, changed
                 settle(display)
             print("PASS: login-first provisioning, model removal, addition and refresh")
+            return
+        if args.route_preview_only:
+            navigate(x11, display, mock, 294, "/__gale/config")
+            settle(display)
+            if shots:
+                screenshot(display, os.path.join(shots, "route-preview-before.png"))
+            mark = len(mock.requests)
+            request = press(x11, display, mock, 417, 605,
+                            lambda r: r["path"] == "/__gale/explain?model=deepseek-flash",
+                            "route preview")
+            assert request["method"] == "GET" and request["auth"] == f"Bearer {mock.key}"
+            assert all(r["method"] == "GET" for r in mock.requests[mark:])
+            x11.mouse_wheel(720, 650, 6)
+            settle(display)
+            assert_no_fallback_paint(display, "route preview")
+            if shots:
+                screenshot(display, os.path.join(shots, "route-preview.png"))
+            print("PASS: authenticated read-only route preview")
             return
         if args.relay_status_only:
             verify_relay_login_status(x11, display, mock, shots)
@@ -1315,9 +1345,8 @@ def main():
         # proves the write path end to end: the document that reaches the
         # gateway keeps the secrets it was read with and only the flag moved.
         switch_index = len(mock.requests)
-        x11.click(848, 593)          # the "reload on config change" switch
-        toggled = mock.wait_for(lambda r: r["method"] == "PUT", what="settings save",
-                                after=switch_index)
+        toggled = press(x11, display, mock, 850, 599,
+                        lambda r: r["method"] == "PUT", "settings save")
         document = json.loads(toggled["body"])["config"]
         assert document["server"]["reload_on_change"] is True, \
             document["server"]["reload_on_change"]

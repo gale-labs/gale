@@ -2834,8 +2834,17 @@ struct ProxyServer::Impl {
 
     json routeExplanation(const std::string &model) {
         const AppConfig config = snapshotConfig();
-        std::vector<Candidate> candidates = order(router.candidatesFor(model));
+        auto raw = router.candidatesFor(model);
+        auto candidates = order(raw);
         applyRoutingPolicy(model, config, candidates, false);
+        // Keep the attempt order intact and report filtered circuits afterward.
+        for (auto &candidate : raw) {
+            if (candidate.skipped && std::ranges::none_of(candidates, [&](const Candidate &entry) {
+                    return entry.provider == candidate.provider && entry.model == candidate.model;
+                })) {
+                candidates.push_back(std::move(candidate));
+            }
+        }
         const RouteConfig *matched_route = config.matchRoute(model);
         const std::string route_policy =
             (matched_route != nullptr && !matched_route->policy.empty())

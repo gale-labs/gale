@@ -395,6 +395,7 @@ Neither the admin API nor the desktop console sends CORS headers; only the clien
 - **Request**: `GET /__gale/explain?model=<logical-model-name>`
 - **Response**: The matched rule (`matched_route`, literal or wildcard), the candidate chain after active per-route/per-tier policies, source group (`group`), forwarding source (`via_route`), upstream model names, weights, breaker state and ordering reasons.
 - **Notes**: Uses the running instance's config and health state. It sends no upstream request and does not advance weighted round-robin state. The preview does not include session affinity or plugin ordering. When a plugin strategy is loaded, `plugin_order_applied` is `false`.
+- Candidates filtered by an open circuit appear after the attempt order with `skipped: true` and `reason: "circuit_open"`. The desktop Routes page has a **Preview** button. For wildcard routes, enter a concrete model ID before requesting the preview.
 
 ### 3. Hot Reload Configuration
 
