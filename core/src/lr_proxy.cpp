@@ -28,6 +28,7 @@ import nlohmann.json;
 #include "lr_js_plugins.h"
 #include "lr_plugin_login.h"
 #include "lr_thought_sig.h"
+#include "lr_tool_names.h"
 
 namespace gale {
 
@@ -3358,14 +3359,16 @@ struct ProxyServer::Impl {
                 (*adapted)["store"] = false;
                 adapted->erase("previous_response_id");
                 path = "/responses";
-                payload = dumpJson(*adapted);
+                payload = detail::sanitizeRequestToolNames(dumpJson(*adapted), WireShape::Responses);
             } else if (plugin) {
                 plugin_context = ctx.pluginMetadata();
                 plugin_context["provider"] = provider->id;
                 plugin_context["upstream_model"] = upstream_model;
                 plugin_context["chat_path"] = path;
                 json args = plugin_context;
-                args["body"] = json::parse(canonical_request, nullptr, false);
+                args["body"] = json::parse(
+                    detail::sanitizeRequestToolNames(canonical_request, WireShape::OpenAi),
+                    nullptr, false);
                 if (!args["body"].is_object()) continue;
                 args["body"]["model"] = upstream_model;
                 json hook_state = json::object();
@@ -3414,6 +3417,7 @@ struct ProxyServer::Impl {
                     } else {
                         payload = attempt_body;
                     }
+                    payload = detail::sanitizeRequestToolNames(payload, wireShapeOf(egress_protocol));
                 } else if (wireShapeOf(egress_protocol) == WireShape::Gemini) {
                     payload = adaptChatRequest(*provider, upstream_model,
                                                detail::enrichChatThoughtSignatures(canonical_request),

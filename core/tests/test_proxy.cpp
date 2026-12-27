@@ -5748,6 +5748,189 @@ void group46SingleProviderModelRoundRobin(StubRelay &relay) {
     proxy.stop();
 }
 
+void group47InvalidToolNames(StubRelay &relay) {
+    LR_GROUP("47. invalid tool names are sanitized across passthrough and state-stripped relays");
+    gale::AppConfig config;
+    config.server.host = "127.0.0.1";
+    config.server.port = 0;
+    config.server.persist_telemetry = false;
+
+    gale::ProviderConfig responses_plain;
+    responses_plain.id = "resp-plain";
+    responses_plain.base_url = relay.baseUrl();
+    responses_plain.protocol = "openai_responses";
+    responses_plain.models = {"resp-plain-model"};
+
+    gale::ProviderConfig responses_strip = responses_plain;
+    responses_strip.id = "resp-strip";
+    responses_strip.strip_responses_state = true;
+    responses_strip.models = {"resp-strip-model"};
+
+    gale::ProviderConfig chat_plain;
+    chat_plain.id = "chat-plain";
+    chat_plain.base_url = relay.baseUrl();
+    chat_plain.protocol = "openai";
+    chat_plain.models = {"chat-plain-model"};
+
+    gale::ProviderConfig chat_for_responses = chat_plain;
+    chat_for_responses.id = "chat-to-resp";
+    chat_for_responses.models = {"resp-via-chat"};
+
+    config.providers = {responses_plain, responses_strip, chat_plain, chat_for_responses};
+
+    gale::ProxyServer proxy;
+    const auto started = proxy.start(config);
+    LR_CHECK_MSG(started.has_value(), started ? "" : started.error());
+    if (!started) return;
+
+    const auto isResponsesSafe = [](std::string_view name) {
+        if (name.empty() || name.size() > 64) return false;
+        for (unsigned char c : name) {
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.')) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // 1. Valid same_protocol Responses request remains byte-for-byte identical.
+    relay.setMode(StubRelay::Mode::Normal);
+    relay.resetCounters();
+    const std::string clean_resp =
+        R"({"model":"resp-plain-model","previous_response_id":"resp_keep","input":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"mcp.read_file","arguments":"{}"}],"tools":[{"type":"function","name":"mcp.read_file"}]})";
+    const Hit clean_hit = postJson(proxy.boundPort(), "/v1/responses", clean_resp);
+    LR_CHECK_EQ(clean_hit.status, 200);
+    LR_CHECK_MSG(relay.lastChatBody() == clean_resp,
+                 "valid Responses request was rewritten: " + relay.lastChatBody());
+
+    // 2. Malformed historical function_call, custom_tool_call, tool_search_output,
+    //    additional_tools, tools, and tool_choice are sanitized on same_protocol
+    //    even when strip_responses_state is false.
+    const std::string bad_name =
+        R"(grep -n -E "subscribe|hub|approval|broadcast" plugin/index.mjs | head -50</arg_value:6124c78e>)";
+    const json dirty_resp = {
+        {"model", "resp-plain-model"},
+        {"previous_response_id", "resp_keep"},
+        {"input", json::array({
+            {{"type", "function_call"}, {"id", "fc_bad"}, {"call_id", "call_bad"}, {"name", bad_name}, {"arguments", "{}"}},
+            {{"type", "custom_tool_call"}, {"call_id", "call_custom"}, {"name", "bad custom!"}, {"input", "x"}},
+            {{"type", "tool_search_output"}, {"call_id", "ts_1"}, {"execution", "client"}, {"status", "completed"},
+             {"tools", json::array({
+                 {{"type", "function"}, {"name", bad_name}, {"parameters", {{"type", "object"}}}},
+                 {{"type", "namespace"}, {"name", "ns bad"}, {"description", "d"},
+                  {"tools", json::array({{{"type", "function"}, {"name", "inner bad"}}})}}
+             })}},
+            {{"type", "additional_tools"}, {"role", "developer"},
+             {"tools", json::array({{{"type", "custom"}, {"name", "add bad"}}})}}
+        })},
+        {"tools", json::array({{{"type", "function"}, {"name", "valid_tool"}}})},
+        {"tool_choice", {{"type", "function"}, {"name", bad_name}}}
+    };
+    relay.resetCounters();
+    const Hit fixed_hit = postJson(proxy.boundPort(), "/v1/responses", dirty_resp.dump());
+    LR_CHECK_EQ(fixed_hit.status, 200);
+    const json fwd_plain = json::parse(relay.lastChatBody(), nullptr, false);
+    LR_CHECK_MSG(fwd_plain.is_object(), relay.lastChatBody());
+    if (fwd_plain.is_object()) {
+        LR_CHECK_MSG(fwd_plain.value("previous_response_id", "") == "resp_keep", fwd_plain.dump());
+        LR_CHECK_MSG(isResponsesSafe(fwd_plain["input"][0]["name"].get<std::string>()) &&
+                         fwd_plain["input"][0]["name"] != bad_name, fwd_plain.dump());
+        LR_CHECK_MSG(isResponsesSafe(fwd_plain["input"][1]["name"].get<std::string>()), fwd_plain.dump());
+        LR_CHECK_MSG(isResponsesSafe(fwd_plain["input"][2]["tools"][0]["name"].get<std::string>()), fwd_plain.dump());
+        LR_CHECK_MSG(isResponsesSafe(fwd_plain["input"][2]["tools"][1]["name"].get<std::string>()), fwd_plain.dump());
+        LR_CHECK_MSG(isResponsesSafe(fwd_plain["input"][2]["tools"][1]["tools"][0]["name"].get<std::string>()), fwd_plain.dump());
+        LR_CHECK_MSG(isResponsesSafe(fwd_plain["input"][3]["tools"][0]["name"].get<std::string>()), fwd_plain.dump());
+        LR_CHECK_MSG(fwd_plain["tools"][0]["name"] == "valid_tool", fwd_plain.dump());
+        LR_CHECK_MSG(isResponsesSafe(fwd_plain["tool_choice"]["name"].get<std::string>()), fwd_plain.dump());
+    }
+
+    // 3. When strip_responses_state is true, state stripping and tool-name
+    //    sanitization both apply, and the log still counts only state fields.
+    json dirty_strip = dirty_resp;
+    dirty_strip["model"] = "resp-strip-model";
+    relay.resetCounters();
+    proxy.resetStats();
+    const Hit strip_hit = postJson(proxy.boundPort(), "/v1/responses", dirty_strip.dump());
+    LR_CHECK_EQ(strip_hit.status, 200);
+    const json fwd_strip = json::parse(relay.lastChatBody(), nullptr, false);
+    LR_CHECK_MSG(fwd_strip.is_object() && !fwd_strip.contains("previous_response_id") &&
+                     !fwd_strip["input"][0].contains("id") &&
+                     isResponsesSafe(fwd_strip["input"][0]["name"].get<std::string>()),
+                 relay.lastChatBody());
+    bool saw_exact_strip_note = false;
+    for (int attempt = 0; attempt < 200 && !saw_exact_strip_note; ++attempt) {
+        for (const auto &entry : proxy.logsSince(0, 50)) {
+            if (entry.model == "resp-strip-model" &&
+                entry.message.find("stripped 2 Responses state fields") != std::string::npos) {
+                saw_exact_strip_note = true;
+            }
+        }
+        if (!saw_exact_strip_note) std::this_thread::sleep_for(10ms);
+    }
+    LR_CHECK_MSG(saw_exact_strip_note, "strip_responses_state field count drifted");
+
+    // 4. same_protocol Chat Completions leaves valid payloads untouched byte-for-byte
+    //    and sanitizes malformed tool_calls[].function.name in history.
+    const std::string clean_chat =
+        R"({"model":"chat-plain-model","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"bash","arguments":"{}"}}]}]})";
+    relay.resetCounters();
+    LR_CHECK_EQ(postJson(proxy.boundPort(), "/v1/chat/completions", clean_chat).status, 200);
+    LR_CHECK_EQ(relay.lastChatBody(), clean_chat);
+
+    const json dirty_chat = {
+        {"model", "chat-plain-model"},
+        {"messages", json::array({
+            {{"role", "assistant"}, {"content", nullptr},
+             {"tool_calls", json::array({{{"id", "c1"}, {"type", "function"}, {"function", {{"name", bad_name}, {"arguments", "{}"}}}}})}},
+            {{"role", "tool"}, {"tool_call_id", "c1"}, {"name", bad_name}, {"content", "err"}}
+        })}
+    };
+    relay.resetCounters();
+    LR_CHECK_EQ(postJson(proxy.boundPort(), "/v1/chat/completions", dirty_chat.dump()).status, 200);
+    const json fwd_chat = json::parse(relay.lastChatBody(), nullptr, false);
+    LR_CHECK_MSG(fwd_chat.is_object() &&
+                     isResponsesSafe(fwd_chat["messages"][0]["tool_calls"][0]["function"]["name"].get<std::string>()) &&
+                     fwd_chat["messages"][0]["tool_calls"][0]["function"]["name"] == fwd_chat["messages"][1]["name"],
+                 relay.lastChatBody());
+
+    // 5. Streaming Chat relay -> Responses client sanitizes malformed tool names in SSE.
+    httplib::Server bad_stream_relay;
+    bad_stream_relay.Post("/chat/completions", [&](const httplib::Request &, httplib::Response &res) {
+        const json tool_delta = {
+            {"index", 0},
+            {"id", "call_stream_bad"},
+            {"type", "function"},
+            {"function", {{"name", bad_name}, {"arguments", "{}"}}}};
+        const json frame = {
+            {"choices", json::array({
+                {{"delta", {{"tool_calls", json::array({tool_delta})}}},
+                 {"finish_reason", "tool_calls"}}
+            })}};
+        const std::string sse = "data: " + frame.dump() + "\n\ndata: [DONE]\n\n";
+        res.set_content(sse, "text/event-stream");
+    });
+    const int bad_port = bad_stream_relay.bind_to_any_port("127.0.0.1");
+    std::thread bad_thread([&] { bad_stream_relay.listen_after_bind(); });
+    bad_stream_relay.wait_until_ready();
+
+    gale::AppConfig stream_cfg = config;
+    stream_cfg.providers[3].base_url = std::format("http://127.0.0.1:{}", bad_port);
+    proxy.updateConfig(stream_cfg);
+    const Hit stream_hit = postJson(
+        proxy.boundPort(), "/v1/responses",
+        R"({"model":"resp-via-chat","stream":true,"input":[{"role":"user","content":"hi"}]})");
+    LR_CHECK_EQ(stream_hit.status, 200);
+    LR_CHECK_MSG(stream_hit.body.find("</arg_value:") == std::string::npos &&
+                     stream_hit.body.find("response.output_item.added") != std::string::npos &&
+                     stream_hit.body.find("response.output_item.done") != std::string::npos,
+                 stream_hit.body);
+
+    bad_stream_relay.stop();
+    if (bad_thread.joinable()) bad_thread.join();
+    proxy.stop();
+}
+
 int main() {
     // A real server writes its telemetry where GALE_STATE_DIR points; the
     // guard is what keeps a test run out of the developer's own state dir.
@@ -5855,6 +6038,7 @@ int main() {
         group44FlexibleGroupAndModelMapping(relay_a, relay_b);
         group45GeminiThoughtSignatures();
         group46SingleProviderModelRoundRobin(relay_a);
+        group47InvalidToolNames(relay_a);
         // Before the shared fixture is stopped: this group starts its own
         // servers, but it reads relay_a's answer through a forward proxy.
         group40UpstreamProxy(relay_a);

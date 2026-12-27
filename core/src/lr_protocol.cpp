@@ -13,6 +13,7 @@ import nlohmann.json;
 
 #include "lr_dump.h"
 #include "lr_thought_sig.h"
+#include "lr_tool_names.h"
 
 namespace gale {
 
@@ -260,6 +261,299 @@ ThoughtSignatureStore &thoughtSignatureStore() {
     return store;
 }
 
+bool isBaseToolChar(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '-';
+}
+
+bool isAlphaOrUnderscore(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+bool isAllowedToolChar(unsigned char c, WireShape shape, bool is_first) {
+    if (shape == WireShape::Gemini && is_first) {
+        return isAlphaOrUnderscore(c);
+    }
+    if (isBaseToolChar(c)) {
+        return true;
+    }
+    if (c == '.' && (shape == WireShape::Responses || shape == WireShape::OpenAi ||
+                     shape == WireShape::Ollama || shape == WireShape::Gemini)) {
+        return true;
+    }
+    return c == ':' && shape == WireShape::Gemini;
+}
+
+bool isValidToolNameForShape(std::string_view name, WireShape shape) {
+    if (name.empty()) {
+        return false;
+    }
+    const std::size_t limit = shape == WireShape::Anthropic
+                                  ? 128
+                                  : ((shape == WireShape::Gemini || shape == WireShape::Bedrock) ? 64 : 0);
+    if (limit > 0 && name.size() > limit) {
+        return false;
+    }
+    for (std::size_t i = 0; i < name.size(); ++i) {
+        if (!isAllowedToolChar(static_cast<unsigned char>(name[i]), shape, i == 0)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Rewrites a malformed or incompatible tool name into a deterministic
+// identifier matching `^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$`, which is accepted by
+// OpenAI Responses, OpenAI Chat, Anthropic, Gemini, and Bedrock.
+std::string sanitizeToolName(std::string_view raw) {
+    std::string clean;
+    clean.reserve(std::min<std::size_t>(raw.size(), 64));
+    for (unsigned char c : raw) {
+        if (isBaseToolChar(c)) {
+            clean.push_back(static_cast<char>(c));
+        } else if (!clean.empty() && clean.back() != '_') {
+            clean.push_back('_');
+        }
+    }
+    while (!clean.empty() && clean.back() == '_') {
+        clean.pop_back();
+    }
+    if (clean.empty()) {
+        clean = "tool";
+    }
+    if (!isAlphaOrUnderscore(static_cast<unsigned char>(clean.front()))) {
+        clean.insert(0, "t_");
+    }
+    std::uint32_t hash = 2166136261u;
+    for (unsigned char c : raw) {
+        hash ^= c;
+        hash *= 16777619u;
+    }
+    constexpr std::size_t kMaxLen = 64;
+    constexpr std::size_t kSuffixLen = 9; // "_" + 8 lowercase hex digits
+    if (clean.size() > kMaxLen - kSuffixLen) {
+        clean.resize(kMaxLen - kSuffixLen);
+        while (!clean.empty() && clean.back() == '_') {
+            clean.pop_back();
+        }
+        if (clean.empty()) {
+            clean = "tool";
+        }
+    }
+    return std::format("{}_{:08x}", clean, hash);
+}
+
+std::string sanitizeToolNameForShape(std::string_view name, WireShape shape) {
+    if (isValidToolNameForShape(name, shape)) {
+        return std::string{name};
+    }
+    return sanitizeToolName(name);
+}
+
+std::string sanitizeToolNameFragment(std::string_view piece, WireShape shape) {
+    std::string out;
+    out.reserve(piece.size());
+    for (unsigned char c : piece) {
+        out.push_back(isAllowedToolChar(c, shape, false) ? static_cast<char>(c) : '_');
+    }
+    return out;
+}
+
+void sanitizeToolNameField(json &obj, std::string_view key, WireShape shape, bool &changed) {
+    const auto it = obj.find(key);
+    if (it != obj.end() && it->is_string()) {
+        const std::string &current = it->get_ref<const std::string &>();
+        if (!isValidToolNameForShape(current, shape)) {
+            *it = sanitizeToolName(current);
+            changed = true;
+        }
+    }
+}
+
+void sanitizeResponsesToolList(json &tools, WireShape shape, bool &changed) {
+    if (!tools.is_array()) {
+        return;
+    }
+    for (auto &tool : tools) {
+        if (!tool.is_object()) {
+            continue;
+        }
+        const std::string type = tool.value("type", "");
+        if (type == "function" || type == "custom" || type == "namespace") {
+            sanitizeToolNameField(tool, "name", shape, changed);
+            if (type == "namespace" && tool.contains("tools")) {
+                sanitizeResponsesToolList(tool["tools"], shape, changed);
+            }
+        }
+    }
+}
+
+bool sanitizeRequestJsonToolNames(json &root, WireShape shape) {
+    if (!root.is_object()) {
+        return false;
+    }
+    bool changed = false;
+    switch (shape) {
+    case WireShape::Responses: {
+        if (root.contains("tools")) {
+            sanitizeResponsesToolList(root["tools"], shape, changed);
+        }
+        if (root.contains("tool_choice") && root["tool_choice"].is_object()) {
+            auto &choice = root["tool_choice"];
+            const std::string type = choice.value("type", "");
+            if (type == "function" || type == "custom") {
+                sanitizeToolNameField(choice, "name", shape, changed);
+            }
+        }
+        if (root.contains("input") && root["input"].is_array()) {
+            for (auto &item : root["input"]) {
+                if (!item.is_object()) {
+                    continue;
+                }
+                const std::string type = item.value("type", "");
+                if (type == "function_call" || type == "custom_tool_call" ||
+                    type == "function_call_output" || type == "custom_tool_call_output") {
+                    sanitizeToolNameField(item, "name", shape, changed);
+                } else if (type == "tool_search_output" || type == "additional_tools") {
+                    if (item.contains("tools")) {
+                        sanitizeResponsesToolList(item["tools"], shape, changed);
+                    }
+                }
+            }
+        }
+        break;
+    }
+    case WireShape::OpenAi:
+    case WireShape::Ollama: {
+        if (root.contains("messages") && root["messages"].is_array()) {
+            for (auto &msg : root["messages"]) {
+                if (!msg.is_object()) {
+                    continue;
+                }
+                const std::string role = msg.value("role", "");
+                if (role == "tool" || role == "function") {
+                    sanitizeToolNameField(msg, "name", shape, changed);
+                }
+                if (msg.contains("tool_calls") && msg["tool_calls"].is_array()) {
+                    for (auto &tc : msg["tool_calls"]) {
+                        if (tc.is_object() && tc.contains("function") && tc["function"].is_object()) {
+                            sanitizeToolNameField(tc["function"], "name", shape, changed);
+                        }
+                    }
+                }
+            }
+        }
+        if (root.contains("tools") && root["tools"].is_array()) {
+            for (auto &tool : root["tools"]) {
+                if (tool.is_object() && tool.value("type", "") == "function" &&
+                    tool.contains("function") && tool["function"].is_object()) {
+                    sanitizeToolNameField(tool["function"], "name", shape, changed);
+                }
+            }
+        }
+        if (root.contains("tool_choice") && root["tool_choice"].is_object()) {
+            auto &choice = root["tool_choice"];
+            if (choice.value("type", "") == "function" &&
+                choice.contains("function") && choice["function"].is_object()) {
+                sanitizeToolNameField(choice["function"], "name", shape, changed);
+            }
+        }
+        break;
+    }
+    case WireShape::Anthropic: {
+        if (root.contains("messages") && root["messages"].is_array()) {
+            for (auto &msg : root["messages"]) {
+                if (!msg.is_object() || !msg.contains("content") || !msg["content"].is_array()) {
+                    continue;
+                }
+                for (auto &block : msg["content"]) {
+                    if (block.is_object() && block.value("type", "") == "tool_use") {
+                        sanitizeToolNameField(block, "name", shape, changed);
+                    }
+                }
+            }
+        }
+        if (root.contains("tools") && root["tools"].is_array()) {
+            for (auto &tool : root["tools"]) {
+                if (!tool.is_object()) {
+                    continue;
+                }
+                const std::string type = tool.value("type", "");
+                if (type.empty() || type == "custom") {
+                    sanitizeToolNameField(tool, "name", shape, changed);
+                }
+            }
+        }
+        if (root.contains("tool_choice") && root["tool_choice"].is_object()) {
+            auto &choice = root["tool_choice"];
+            if (choice.value("type", "") == "tool") {
+                sanitizeToolNameField(choice, "name", shape, changed);
+            }
+        }
+        break;
+    }
+    case WireShape::Gemini: {
+        if (root.contains("contents") && root["contents"].is_array()) {
+            for (auto &content : root["contents"]) {
+                if (!content.is_object() || !content.contains("parts") ||
+                    !content["parts"].is_array()) {
+                    continue;
+                }
+                for (auto &part : content["parts"]) {
+                    if (!part.is_object()) {
+                        continue;
+                    }
+                    for (const char *key : {"functionCall", "functionResponse"}) {
+                        if (part.contains(key) && part[key].is_object()) {
+                            sanitizeToolNameField(part[key], "name", shape, changed);
+                        }
+                    }
+                }
+            }
+        }
+        if (root.contains("tools") && root["tools"].is_array()) {
+            for (auto &tool : root["tools"]) {
+                if (tool.is_object() && tool.contains("functionDeclarations") &&
+                    tool["functionDeclarations"].is_array()) {
+                    for (auto &decl : tool["functionDeclarations"]) {
+                        if (decl.is_object()) {
+                            sanitizeToolNameField(decl, "name", shape, changed);
+                        }
+                    }
+                }
+            }
+        }
+        break;
+    }
+    case WireShape::Bedrock: {
+        if (root.contains("messages") && root["messages"].is_array()) {
+            for (auto &msg : root["messages"]) {
+                if (!msg.is_object() || !msg.contains("content") || !msg["content"].is_array()) {
+                    continue;
+                }
+                for (auto &block : msg["content"]) {
+                    if (block.is_object() && block.contains("toolUse") &&
+                        block["toolUse"].is_object()) {
+                        sanitizeToolNameField(block["toolUse"], "name", shape, changed);
+                    }
+                }
+            }
+        }
+        if (root.contains("toolConfig") && root["toolConfig"].is_object() &&
+            root["toolConfig"].contains("tools") && root["toolConfig"]["tools"].is_array()) {
+            for (auto &tool : root["toolConfig"]["tools"]) {
+                if (tool.is_object() && tool.contains("toolSpec") &&
+                    tool["toolSpec"].is_object()) {
+                    sanitizeToolNameField(tool["toolSpec"], "name", shape, changed);
+                }
+            }
+        }
+        break;
+    }
+    }
+    return changed;
+}
+
 json responseFunctionToChat(const json &item) {
     std::string call_id = readNonEmptyString(item, "call_id");
     if (call_id.empty()) {
@@ -280,7 +574,7 @@ json responseFunctionToChat(const json &item) {
     }
     json out = {{"id", std::move(call_id)},
                 {"type", "function"},
-                {"function", {{"name", readNonEmptyString(item, "name")},
+                {"function", {{"name", sanitizeToolNameForShape(readNonEmptyString(item, "name"), WireShape::OpenAi)},
                               {"arguments", std::move(args)}}}};
     const std::string sig = extractChatThoughtSignature(item);
     if (!sig.empty()) {
@@ -400,7 +694,8 @@ json chatRequestToResponse(const json &req, std::string_view model, bool stream)
                     if (!call.is_object() || !call.contains("function") || !call["function"].is_object()) continue;
                     const auto &fn = call["function"];
                     input.push_back({{"type", "function_call"}, {"call_id", call.value("id", "")},
-                                     {"name", fn.value("name", "")}, {"arguments", fn.value("arguments", "")}});
+                                     {"name", sanitizeToolNameForShape(fn.value("name", ""), WireShape::Responses)},
+                                     {"arguments", fn.value("arguments", "")}});
                 }
             }
         }
@@ -417,6 +712,10 @@ json chatRequestToResponse(const json &req, std::string_view model, bool stream)
                 !tool.contains("function") || !tool["function"].is_object()) continue;
             json converted = tool["function"];
             converted["type"] = "function";
+            if (converted.contains("name") && converted["name"].is_string()) {
+                converted["name"] = sanitizeToolNameForShape(
+                    converted["name"].get_ref<const std::string &>(), WireShape::Responses);
+            }
             tools.push_back(std::move(converted));
         }
         out["tools"] = std::move(tools);
@@ -425,7 +724,9 @@ json chatRequestToResponse(const json &req, std::string_view model, bool stream)
         const auto &choice = req["tool_choice"];
         if (choice.is_object() && choice.value("type", "") == "function" &&
             choice.contains("function") && choice["function"].is_object()) {
-            out["tool_choice"] = {{"type", "function"}, {"name", choice["function"].value("name", "")}};
+            out["tool_choice"] = {{"type", "function"},
+                                  {"name", sanitizeToolNameForShape(choice["function"].value("name", ""),
+                                                                    WireShape::Responses)}};
         } else if (choice.is_string()) out["tool_choice"] = choice;
     }
     if (req.contains("response_format") && req["response_format"].is_object()) {
@@ -651,7 +952,8 @@ std::string adaptChatRequest(const ProviderConfig &provider,
                             tool_use["type"] = "tool_use";
                             tool_use["id"] = tc.value("id", "call_" + hexId(8));
                             if (tc.contains("function") && tc["function"].is_object()) {
-                                tool_use["name"] = tc["function"].value("name", "");
+                                tool_use["name"] = sanitizeToolNameForShape(
+                                    tc["function"].value("name", ""), WireShape::Anthropic);
                                 std::string args_str = tc["function"].value("arguments", "{}");
                                 json parsed_args = json::parse(args_str, nullptr, false);
                                 tool_use["input"] = parsed_args.is_discarded() ? json::object() : parsed_args;
@@ -749,7 +1051,7 @@ std::string adaptChatRequest(const ProviderConfig &provider,
                 if (t.value("type", "") == "function" && t.contains("function")) {
                     const auto &fn = t["function"];
                     tools.push_back({
-                        {"name", fn.value("name", "")},
+                        {"name", sanitizeToolNameForShape(fn.value("name", ""), WireShape::Anthropic)},
                         {"description", fn.value("description", "")},
                         {"input_schema", fn.value("parameters", json::object())}
                     });
@@ -812,6 +1114,7 @@ std::string adaptChatRequest(const ProviderConfig &provider,
                     if (fn_name.empty()) {
                         fn_name = call_id;
                     }
+                    fn_name = sanitizeToolNameForShape(fn_name, WireShape::Gemini);
                     json response_body = json::object();
                     response_body["result"] = result;
                     json function_response = json::object();
@@ -855,7 +1158,8 @@ std::string adaptChatRequest(const ProviderConfig &provider,
                                 continue;
                             }
                             const auto &fn = tc["function"];
-                            const std::string fn_name = fn.value("name", "");
+                            const std::string fn_name = sanitizeToolNameForShape(
+                                fn.value("name", ""), WireShape::Gemini);
                             if (tc.contains("id") && tc["id"].is_string() && !fn_name.empty()) {
                                 tool_call_names[tc["id"].get<std::string>()] = fn_name;
                             }
@@ -910,7 +1214,7 @@ std::string adaptChatRequest(const ProviderConfig &provider,
             for (const auto &t : req["tools"]) {
                 if (!t.is_object() || !t.contains("function") || !t["function"].is_object()) continue;
                 const auto &fn = t["function"];
-                json decl = {{"name", fn.value("name", "")}};
+                json decl = {{"name", sanitizeToolNameForShape(fn.value("name", ""), WireShape::Gemini)}};
                 if (fn.contains("description") && fn["description"].is_string()) {
                     decl["description"] = fn["description"];
                 }
@@ -988,6 +1292,7 @@ std::string adaptChatRequest(const ProviderConfig &provider,
         // Ollama's tool schema is already OpenAI's, so this is a pass-through
         // rather than a translation.
         if (req.contains("tools")) out["tools"] = req["tools"];
+        sanitizeRequestJsonToolNames(out, WireShape::Ollama);
         return dumpJson(out);
     }
 
@@ -1028,7 +1333,8 @@ std::string adaptChatRequest(const ProviderConfig &provider,
                         json use = json::object();
                         use["toolUseId"] = tc.value("id", "call_" + hexId(8));
                         if (tc.contains("function") && tc["function"].is_object()) {
-                            use["name"] = tc["function"].value("name", "");
+                            use["name"] = sanitizeToolNameForShape(
+                                tc["function"].value("name", ""), WireShape::Bedrock);
                             const json parsed = json::parse(
                                 tc["function"].value("arguments", "{}"), nullptr, false);
                             use["input"] = parsed.is_discarded() ? json::object() : parsed;
@@ -1088,7 +1394,7 @@ std::string adaptChatRequest(const ProviderConfig &provider,
                 }
                 const auto &fn = t["function"];
                 tools.push_back({{"toolSpec",
-                                  {{"name", fn.value("name", "")},
+                                  {{"name", sanitizeToolNameForShape(fn.value("name", ""), WireShape::Bedrock)},
                                    {"description", fn.value("description", "")},
                                    {"inputSchema",
                                     {{"json", fn.value("parameters", json::object())}}}}}});
@@ -1099,11 +1405,12 @@ std::string adaptChatRequest(const ProviderConfig &provider,
     }
 
     // Default OpenAI format
-    if (req.value("model", "") == upstream_model &&
+    json out = req;
+    const bool tool_changed = sanitizeRequestJsonToolNames(out, WireShape::OpenAi);
+    if (!tool_changed && req.value("model", "") == upstream_model &&
         ((!req.contains("stream") && !stream) || (req.contains("stream") && req["stream"].get<bool>() == stream))) {
         return std::string{openai_request_json};
     }
-    json out = req;
     out["model"] = std::string{upstream_model};
     if (stream || req.contains("stream")) {
         out["stream"] = stream;
@@ -1149,7 +1456,8 @@ std::string adaptChatResponse(const ProviderConfig &provider,
                     call["id"] = "call_" + hexId(8);
                     call["type"] = "function";
                     call["function"] = json::object();
-                    call["function"]["name"] = fn.value("name", "");
+                    call["function"]["name"] = sanitizeToolNameForShape(
+                        fn.value("name", ""), WireShape::OpenAi);
                     call["function"]["arguments"] =
                         fn.contains("arguments") && fn["arguments"].is_string()
                             ? fn["arguments"].get<std::string>()
@@ -1212,7 +1520,8 @@ std::string adaptChatResponse(const ProviderConfig &provider,
                         call["id"] = use.value("toolUseId", "call_" + hexId(8));
                         call["type"] = "function";
                         call["function"] = json::object();
-                        call["function"]["name"] = use.value("name", "");
+                        call["function"]["name"] = sanitizeToolNameForShape(
+                            use.value("name", ""), WireShape::OpenAi);
                         call["function"]["arguments"] =
                             use.contains("input") ? dumpJson(use["input"]) : std::string{"{}"};
                         tool_calls.push_back(std::move(call));
@@ -1277,7 +1586,8 @@ std::string adaptChatResponse(const ProviderConfig &provider,
                     tc["id"] = block.value("id", "call_" + hexId(8));
                     tc["type"] = "function";
                     json fn = json::object();
-                    fn["name"] = block.value("name", "");
+                    fn["name"] = sanitizeToolNameForShape(
+                        block.value("name", ""), WireShape::OpenAi);
                     fn["arguments"] = block.contains("input") ? dumpJson(block["input"]) : "{}";
                     tc["function"] = fn;
                     tool_calls.push_back(tc);
@@ -1340,7 +1650,8 @@ std::string adaptChatResponse(const ProviderConfig &provider,
                         json call = json::object();
                         call["id"] = readFunctionCallId(fc);
                         call["type"] = "function";
-                        call["function"] = {{"name", readNonEmptyString(fc, "name")},
+                        call["function"] = {{"name", sanitizeToolNameForShape(
+                                                readNonEmptyString(fc, "name"), WireShape::OpenAi)},
                                            {"arguments", fc.contains("args") ? dumpJson(fc["args"]) : "{}"}};
                         const std::string sig = extractGeminiThoughtSignature(p, fc);
                         if (!sig.empty()) {
@@ -1500,7 +1811,10 @@ std::string adaptResponsesToChat(std::string_view responses_request_json) {
                             fn_name = found->second;
                         }
                     }
-                    if (!fn_name.empty()) tool_msg["name"] = std::move(fn_name);
+                    if (!fn_name.empty()) {
+                        fn_name = sanitizeToolNameForShape(fn_name, WireShape::OpenAi);
+                        tool_msg["name"] = std::move(fn_name);
+                    }
                     messages.push_back(std::move(tool_msg));
                 } else if (type == "message" && item.contains("content")) {
                     const std::string role = item.value("role", "user");
@@ -1537,6 +1851,10 @@ std::string adaptResponsesToChat(std::string_view responses_request_json) {
             if (!tool.is_object() || tool.value("type", "") != "function") continue;
             json fn = tool;
             fn.erase("type");
+            if (fn.contains("name") && fn["name"].is_string()) {
+                fn["name"] = sanitizeToolNameForShape(
+                    fn["name"].get_ref<const std::string &>(), WireShape::OpenAi);
+            }
             tools.push_back({{"type", "function"}, {"function", std::move(fn)}});
         }
         chat["tools"] = std::move(tools);
@@ -1544,7 +1862,9 @@ std::string adaptResponsesToChat(std::string_view responses_request_json) {
     if (req.contains("tool_choice")) {
         const auto &choice = req["tool_choice"];
         if (choice.is_object() && choice.value("type", "") == "function") {
-            chat["tool_choice"] = {{"type", "function"}, {"function", {{"name", choice.value("name", "")}}}};
+            chat["tool_choice"] = {
+                {"type", "function"},
+                {"function", {{"name", sanitizeToolNameForShape(choice.value("name", ""), WireShape::OpenAi)}}}};
         } else if (choice.is_string()) chat["tool_choice"] = choice;
     }
     if (req.contains("text") && req["text"].is_object() && req["text"].contains("format") &&
@@ -1714,7 +2034,8 @@ std::string adaptChatToResponses(std::string_view chat_completion_response_json,
                     const auto &fn = call["function"];
                     output.push_back({{"id", "fc_" + hexId(12)}, {"type", "function_call"}, {"status", "completed"},
                                       {"call_id", call.value("id", "call_" + hexId(8))},
-                                      {"name", fn.value("name", "")}, {"arguments", fn.value("arguments", "")}});
+                                      {"name", sanitizeToolNameForShape(fn.value("name", ""), WireShape::Responses)},
+                                      {"arguments", fn.value("arguments", "")}});
                 }
             }
         }
@@ -1792,7 +2113,8 @@ std::string adaptAnthropicToChat(std::string_view anthropic_request_json) {
                                 tc["id"] = block.value("id", "call_" + hexId(8));
                                 tc["type"] = "function";
                                 json fn = json::object();
-                                fn["name"] = block.value("name", "");
+                                fn["name"] = sanitizeToolNameForShape(
+                        block.value("name", ""), WireShape::OpenAi);
                                 fn["arguments"] =
                                     block.contains("input")
                                         ? (block["input"].is_string()
@@ -2024,7 +2346,8 @@ std::string adaptChatToAnthropic(std::string_view chat_completion_response_json,
                     tu["type"] = "tool_use";
                     tu["id"] = tc.value("id", "call_" + hexId(8));
                     if (tc.contains("function") && tc["function"].is_object()) {
-                        tu["name"] = tc["function"].value("name", "");
+                        tu["name"] = sanitizeToolNameForShape(
+                            tc["function"].value("name", ""), WireShape::Anthropic);
                         std::string args_str = tc["function"].value("arguments", "{}");
                         json parsed = json::parse(args_str, nullptr, false);
                         tu["input"] = parsed.is_discarded() ? json::object() : parsed;
@@ -2096,7 +2419,8 @@ std::string adaptChatToGemini(std::string_view chat_completion_response_json,
                     if (!tc.is_object()) continue;
                     json fc = json::object();
                     if (tc.contains("function") && tc["function"].is_object()) {
-                        fc["name"] = tc["function"].value("name", "");
+                        fc["name"] = sanitizeToolNameForShape(
+                            tc["function"].value("name", ""), WireShape::Gemini);
                         std::string args_str = tc["function"].value("arguments", "{}");
                         json parsed = json::parse(args_str, nullptr, false);
                         fc["args"] = parsed.is_discarded() ? json::object() : parsed;
@@ -2244,7 +2568,8 @@ public:
                                 call["id"] = "call_" + hexId(8);
                                 call["type"] = "function";
                                 call["function"] = json::object();
-                                call["function"]["name"] = fn.value("name", "");
+                                call["function"]["name"] = sanitizeToolNameForShape(
+                                    fn.value("name", ""), wireShapeOf(to_proto_));
                                 call["function"]["arguments"] =
                                     fn.contains("arguments") && fn["arguments"].is_string()
                                         ? fn["arguments"].get<std::string>()
@@ -2272,7 +2597,8 @@ public:
                             data["start"].contains("toolUse")) {
                             const auto &use = data["start"]["toolUse"];
                             tool_id_ = use.value("toolUseId", "call_" + hexId(8));
-                            tool_name_ = use.value("name", "");
+                            tool_name_ = sanitizeToolNameForShape(
+                                use.value("name", ""), wireShapeOf(to_proto_));
                             json call = json::object();
                             call["index"] = tool_index_;
                             call["id"] = tool_id_;
@@ -2462,7 +2788,8 @@ public:
                                     const std::string call_id = readFunctionCallId(fc);
                                     call["id"] = call_id;
                                     call["type"] = "function";
-                                    call["function"] = {{"name", readNonEmptyString(fc, "name")},
+                                    call["function"] = {{"name", sanitizeToolNameForShape(
+                                                            readNonEmptyString(fc, "name"), wireShapeOf(to_proto_))},
                                                        {"arguments", fc.contains("args") ? dumpJson(fc["args"]) : "{}"}};
                                     const std::string sig = extractGeminiThoughtSignature(p, fc);
                                     if (!sig.empty()) {
@@ -2730,7 +3057,8 @@ public:
                                     ? json::parse(fn["arguments"].get<std::string>(), nullptr, false)
                                     : json::object();
                     json call_part = json::object();
-                    call_part["name"] = fn.value("name", "");
+                    call_part["name"] = sanitizeToolNameForShape(
+                        fn.value("name", ""), WireShape::Gemini);
                     call_part["args"] = args.is_object() ? args : json::object();
                     json part = {{"functionCall", std::move(call_part)}};
                     const std::string sig = extractChatThoughtSignature(call);
@@ -2818,7 +3146,8 @@ private:
         if (call.index < 0) {
             call.index = tool_index_++;
             call.id = item.value("call_id", item.value("id", "call_" + hexId(8)));
-            call.name = item.value("name", "");
+            call.name = sanitizeToolNameForShape(
+                item.value("name", ""), wireShapeOf(to_proto_));
             delta["id"] = call.id;
             delta["type"] = "function";
             fn["name"] = call.name;
@@ -2907,17 +3236,47 @@ private:
         if (found == responses_tool_indices_.end()) {
             const int output_index = static_cast<int>(responses_output_.size());
             found = responses_tool_indices_.emplace(chat_index, output_index).first;
+            std::string name = fn.contains("name") && fn["name"].is_string()
+                                   ? fn["name"].get<std::string>()
+                                   : std::string{};
+            bool sanitized = false;
+            if (!name.empty() && !isValidToolNameForShape(name, WireShape::Responses)) {
+                name = sanitizeToolName(name);
+                sanitized = true;
+            }
+            responses_tool_sanitized_[chat_index] = sanitized;
             json item = {{"id", "fc_" + request_id_ + "_" + std::to_string(chat_index)},
                          {"type", "function_call"}, {"status", "in_progress"},
                          {"call_id", call.contains("id") && call["id"].is_string() ? call["id"].get<std::string>() : "call_" + hexId(8)},
-                         {"name", fn.contains("name") && fn["name"].is_string() ? fn["name"].get<std::string>() : std::string{}},
+                         {"name", std::move(name)},
                          {"arguments", ""}};
             responses_output_.push_back(item);
             emitResponseEvent(out, "response.output_item.added", {{"output_index", output_index}, {"item", item}});
         } else {
             auto &item = responses_output_[found->second];
             if (call.contains("id") && call["id"].is_string()) item["call_id"] = call["id"];
-            if (fn.contains("name") && fn["name"].is_string()) item["name"] = item["name"].get<std::string>() + fn["name"].get<std::string>();
+            if (fn.contains("name") && fn["name"].is_string() && !responses_tool_sanitized_[chat_index]) {
+                const std::string &piece = fn["name"].get_ref<const std::string &>();
+                if (!piece.empty()) {
+                    std::string current = item["name"].get<std::string>();
+                    if (current.empty()) {
+                        if (!isValidToolNameForShape(piece, WireShape::Responses)) {
+                            current = sanitizeToolName(piece);
+                            responses_tool_sanitized_[chat_index] = true;
+                        } else {
+                            current = piece;
+                        }
+                    } else if (!isValidToolNameForShape(piece, WireShape::Responses)) {
+                        current += sanitizeToolNameFragment(piece, WireShape::Responses);
+                        if (current.size() > 64) {
+                            current.resize(64);
+                        }
+                    } else {
+                        current += piece;
+                    }
+                    item["name"] = std::move(current);
+                }
+            }
         }
         auto &item = responses_output_[found->second];
         const std::string fragment = fn.contains("arguments") && fn["arguments"].is_string()
@@ -2958,6 +3317,9 @@ private:
                                       {{"item_id", item["id"]}, {"output_index", index}, {"summary_index", summary_index}, {"part", part}});
                 }
             } else if (type == "function_call") {
+                if (item["name"].get<std::string>().empty()) {
+                    item["name"] = sanitizeToolName("");
+                }
                 emitResponseEvent(out, "response.function_call_arguments.done",
                                   {{"item_id", item["id"]}, {"output_index", index}, {"name", item["name"]}, {"arguments", item["arguments"]}});
                 item["status"] = incomplete || status == "failed" ? "incomplete" : "completed";
@@ -3098,6 +3460,7 @@ private:
     json response_usage_ = json::object();
     json response_error_ = nullptr;
     std::map<int, int> responses_tool_indices_;
+    std::map<int, bool> responses_tool_sanitized_;
     std::map<int, IncomingResponseCall> incoming_response_calls_;
     // Anthropic content-block bookkeeping: which index is open, whether it is
     // the thinking block, and whether any block was opened at all (an answer
@@ -3692,6 +4055,20 @@ std::string enrichChatThoughtSignatures(std::string_view canonical_chat_request_
         }
     }
     return changed ? dumpJson(req) : std::string{canonical_chat_request_json};
+}
+
+std::string sanitizeRequestToolNames(std::string_view request_json, WireShape shape) {
+    if (request_json.find("\"name\"") == std::string_view::npos) {
+        return std::string{request_json};
+    }
+    json root = json::parse(request_json, nullptr, false);
+    if (root.is_discarded() || !root.is_object()) {
+        return std::string{request_json};
+    }
+    if (!sanitizeRequestJsonToolNames(root, shape)) {
+        return std::string{request_json};
+    }
+    return dumpJson(root);
 }
 
 } // namespace detail

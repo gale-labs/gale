@@ -2075,6 +2075,139 @@ void testOllamaBedrockStreaming() {
     }
 }
 
+bool matchesStrictToolIdent(std::string_view name, std::size_t max_len = 64) {
+    if (name.empty() || name.size() > max_len) return false;
+    const unsigned char first = static_cast<unsigned char>(name.front());
+    if (!((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_')) {
+        return false;
+    }
+    for (unsigned char c : name) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+void testToolNameSanitization() {
+    LR_GROUP("malformed tool names are sanitized across protocol adapters and streams");
+
+    const std::string bad_name =
+        R"(grep -n -E "subscribe|hub|approval|broadcast" plugin/index.mjs | head -50</arg_value:6124c78e>)";
+
+    // Responses request carrying a hallucinated tool call in history -> Chat -> all wire shapes.
+    const json resp_req = {
+        {"model", "m"},
+        {"input", json::array({
+            {{"type", "message"}, {"role", "user"}, {"content", json::array({{{"type", "input_text"}, {"text", "go"}}})}},
+            {{"type", "function_call"}, {"call_id", "chatcmpl-tool-1|fc_1"}, {"name", bad_name}, {"arguments", "{}"}},
+            {{"type", "function_call_output"}, {"call_id", "chatcmpl-tool-1|fc_1"}, {"output", "Error: unknown tool"}}
+        })},
+        {"tools", json::array({
+            {{"type", "function"}, {"name", "mcp.read_file"}, {"parameters", {{"type", "object"}}}},
+            {{"type", "function"}, {"name", bad_name}, {"parameters", {{"type", "object"}}}}
+        })},
+        {"tool_choice", {{"type", "function"}, {"name", bad_name}}}
+    };
+    const json chat = json::parse(adaptResponsesToChat(resp_req.dump()));
+    const std::string chat_call_name = chat["messages"][1]["tool_calls"][0]["function"]["name"].get<std::string>();
+    LR_CHECK_MSG(matchesStrictToolIdent(chat_call_name), chat.dump());
+    LR_CHECK_MSG(chat["messages"][2]["name"] == chat_call_name, chat.dump());
+    LR_CHECK_MSG(chat["tools"][0]["function"]["name"] == "mcp.read_file", chat.dump());
+    LR_CHECK_MSG(chat["tools"][1]["function"]["name"] == chat_call_name, chat.dump());
+    LR_CHECK_MSG(chat["tool_choice"]["function"]["name"] == chat_call_name, chat.dump());
+
+    // Distinct invalid names never collide on the same sanitized identifier.
+    const json chat_other = json::parse(adaptResponsesToChat(json{
+        {"model", "m"},
+        {"input", json::array({{{"type", "function_call"}, {"call_id", "c2"},
+                                {"name", "grep -n -E \"other\"</arg_value:1>"}, {"arguments", "{}"}}})}
+    }.dump()));
+    const std::string other_name = chat_other["messages"][0]["tool_calls"][0]["function"]["name"].get<std::string>();
+    LR_CHECK_MSG(matchesStrictToolIdent(other_name) && other_name != chat_call_name, chat_other.dump());
+
+    // Numeric / punctuation-only names normalize to Gemini-safe identifiers.
+    const json bad_edge = json::parse(adaptResponsesToChat(json{
+        {"model", "m"},
+        {"input", json::array({
+            {{"type", "function_call"}, {"call_id", "c3"}, {"name", "123 bad"}, {"arguments", "{}"}},
+            {{"type", "function_call"}, {"call_id", "c4"}, {"name", "???"}, {"arguments", "{}"}},
+            {{"type", "function_call_output"}, {"call_id", "pipe|id"}, {"output", "ok"}}
+        })}
+    }.dump()));
+    const std::string num_name = bad_edge["messages"][0]["tool_calls"][0]["function"]["name"].get<std::string>();
+    const std::string sym_name = bad_edge["messages"][0]["tool_calls"][1]["function"]["name"].get<std::string>();
+    LR_CHECK_MSG(matchesStrictToolIdent(num_name), num_name);
+    LR_CHECK_MSG(matchesStrictToolIdent(sym_name), sym_name);
+
+    // Downstream target adapters sanitize dots when forbidden (Anthropic/Bedrock)
+    // and malformed call_id fallbacks for Gemini.
+    ProviderConfig anthropic_p{.protocol = "anthropic"};
+    const json ant = json::parse(adaptChatRequest(anthropic_p, "claude", chat.dump(), false));
+    LR_CHECK_MSG(matchesStrictToolIdent(ant["tools"][0]["name"].get<std::string>()), ant.dump());
+    LR_CHECK_MSG(ant["messages"][1]["content"][0]["name"] == chat_call_name, ant.dump());
+
+    ProviderConfig gemini_p{.protocol = "gemini"};
+    const json gem = json::parse(adaptChatRequest(gemini_p, "gemini", bad_edge.dump(), false));
+    LR_CHECK_MSG(gem["contents"].is_array() && gem["contents"].size() == 2 &&
+                     gem["contents"][0]["parts"].size() == 2 &&
+                     gem["contents"][1]["parts"].size() == 1,
+                 gem.dump());
+    if (gem["contents"].size() == 2 && gem["contents"][0]["parts"].size() == 2 &&
+        gem["contents"][1]["parts"].size() == 1) {
+        LR_CHECK_MSG(matchesStrictToolIdent(gem["contents"][0]["parts"][0]["functionCall"]["name"].get<std::string>()), gem.dump());
+        LR_CHECK_MSG(matchesStrictToolIdent(gem["contents"][1]["parts"][0]["functionResponse"]["name"].get<std::string>()), gem.dump());
+    }
+
+    // Non-streaming response adaptation sanitizes malformed model tool names.
+    const json bad_chat_resp = {
+        {"id", "c1"}, {"object", "chat.completion"}, {"model", "m"},
+        {"choices", json::array({
+            {{"index", 0}, {"finish_reason", "tool_calls"},
+             {"message", {{"role", "assistant"}, {"content", nullptr},
+                          {"tool_calls", json::array({
+                              {{"id", "call_1"}, {"type", "function"},
+                               {"function", {{"name", bad_name}, {"arguments", "{}"}}}}
+                          })}}}}
+        })}
+    };
+    const json resp_out = json::parse(adaptChatToResponses(bad_chat_resp.dump(), "m"));
+    LR_CHECK_MSG(matchesStrictToolIdent(resp_out["output"][0]["name"].get<std::string>()), resp_out.dump());
+
+    // Streaming Chat -> Responses sanitizes malformed tool names consistently
+    // between response.output_item.added and response.output_item.done.
+    StreamProtocolAdapter stream("openai", "openai_responses", "m", "stream_bad_tool");
+    std::string sse;
+    sse += stream.feed(json{
+        {"choices", json::array({
+            {{"delta", {{"tool_calls", json::array({
+                {{"index", 0}, {"id", "call_bad"}, {"type", "function"},
+                 {"function", {{"name", bad_name}, {"arguments", "{\"a\":"}}}}
+            })}}}}
+        })}
+    }.dump().insert(0, "data: ") + "\n\n");
+    sse += stream.feed(R"(data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]},"finish_reason":"tool_calls"}]})" "\n\n");
+    sse += stream.feed("data: [DONE]\n\n");
+    sse += stream.finish();
+
+    const json events = protocolSseDocuments(sse);
+    std::string added_name;
+    std::string done_name;
+    std::string completed_name;
+    for (const auto &ev : events) {
+        const std::string t = ev.value("type", "");
+        if (t == "response.output_item.added" && ev["item"].value("type", "") == "function_call") {
+            added_name = ev["item"].value("name", "");
+        } else if (t == "response.output_item.done" && ev["item"].value("type", "") == "function_call") {
+            done_name = ev["item"].value("name", "");
+        } else if (t == "response.completed") {
+            completed_name = ev["response"]["output"][0].value("name", "");
+        }
+    }
+    LR_CHECK_MSG(matchesStrictToolIdent(added_name), sse);
+    LR_CHECK_MSG(added_name == done_name && added_name == completed_name, sse);
+}
+
 } // namespace
 
 int main() {
@@ -2099,5 +2232,6 @@ int main() {
     testOllamaAdaptation();
     testBedrockAdaptation();
     testOllamaBedrockStreaming();
+    testToolNameSanitization();
     return LR_SUMMARY("test_protocol");
 }
