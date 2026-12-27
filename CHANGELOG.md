@@ -5,6 +5,15 @@
 
 ---
 
+## [0.9.4] - 2026-12-27
+
+详细说明见 [docs/release-notes/v0.9.4.md](docs/release-notes/v0.9.4.md)。
+
+### Fixed
+- **跨协议与直通请求/流式响应非法工具名清洗**：为所有出站协议（`openai_responses`、`openai`、`anthropic`、`gemini`、`bedrock`、`ollama` 及 Codex/JS 插件路径）补充按协议规则的工具名校验与确定性清洗，自动修复对话历史中残留的畸形 `function_call` / `custom_tool_call` / `tool_search_output` / `additional_tools` / `tools` / `tool_choice` 工具名（如模型幻觉混入空格或 XML 标签导致上游校验报错 `[ToolSearchOutputFunctionToolNameParam] [invalid_string]`），同时对已合法的请求保持逐字节透传；响应适配与 `StreamProtocolAdapter`（含 Chat → Responses SSE）同步清洗上游返回或流式增量中的非法工具名，避免再次污染客户端会话历史。
+
+---
+
 ## [0.9.3] - 2026-12-25
 
 详细说明见 [docs/release-notes/v0.9.3.md](docs/release-notes/v0.9.3.md)。
