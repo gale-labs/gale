@@ -364,3 +364,18 @@ one that was logged — worse than not replaying it at all.
 | `--timeout` | Per-request timeout (default: the relay's own) |
 | `--show` | Print the answer body (converted back to chat shape if the relay speaks another protocol) |
 | `--json` | Machine-readable output (global flag) |
+
+
+## Launch a coding harness
+
+Start Gale, then launch an installed client with a concrete model ID exposed by Gale.
+
+```bash
+gale harness pi --model deepseek-flash
+gale harness codex --model gpt-5.2
+gale harness claude --model claude-sonnet-4-6
+gale harness opencode --model deepseek-flash
+gale harness pi --model deepseek-flash -- --no-session
+```
+
+These commands configure the launched session and preserve existing client configuration files. If the gateway requires authentication, set `GALE_API_KEY` in the current shell. The key stays out of files and command-line arguments. Pi registers a text model with a 32,000-token context and a 4,096-token output limit through a temporary extension. OpenCode uses its v2 configuration and starts a standalone session.

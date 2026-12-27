@@ -19,6 +19,15 @@ namespace gale::i18n {
 namespace {
 
 const std::unordered_map<std::string_view, const char*> kZhTranslations = {
+    {"Launch a coding harness through Gale", "通过 Gale 启动编程客户端"},
+    {"Configure and launch for this session", "配置并启动本次会话"},
+    {"Model ID exposed by Gale", "Gale 提供的模型 ID"},
+    {"Choose a concrete Gale model ID", "请选择具体的 Gale 模型 ID"},
+    {"Could not find the Gale endpoint. Start Gale first.", "找不到 Gale 端点，请先启动 Gale。"},
+    {"Set GALE_API_KEY to the Gale gateway key before starting a harness", "启动客户端前，请将 Gale 网关密钥设为 GALE_API_KEY"},
+    {"Could not prepare the harness environment", "无法准备客户端环境"},
+    {"Could not create the temporary Pi provider", "无法创建临时 Pi 中转配置"},
+    {"Could not launch the harness. Check that it is installed and on PATH.", "无法启动客户端，请确认已安装且位于 PATH 中。"},
     {"Could not load WorkBuddy models", "无法拉取 WorkBuddy 模型"},
     {"Manage WorkBuddy accounts on the WorkBuddy page", "请在 WorkBuddy 页面管理账号"},
     {"Could not save plugin account", "无法保存插件账号"},

@@ -354,3 +354,18 @@ gale replay --file request.json --provider openai-official --show
 | `--timeout` | 单次超时（秒，默认用中转站自己的配置） |
 | `--show` | 打印回答正文（若上游是别的协议，会先转回 Chat 形状） |
 | `--json` | 以 JSON 输出（全局标志） |
+
+
+## 一键启动编程客户端
+
+先启动 Gale，再用 Gale 提供的具体模型 ID 启动已安装的客户端。
+
+```bash
+gale harness pi --model deepseek-flash
+gale harness codex --model gpt-5.2
+gale harness claude --model claude-sonnet-4-6
+gale harness opencode --model deepseek-flash
+gale harness pi --model deepseek-flash -- --no-session
+```
+
+这些命令只为本次会话注入配置，保留客户端原有的配置文件。网关配置了访问密钥时，请先在当前 shell 设置 `GALE_API_KEY`。密钥不会写入文件或命令行参数。Pi 使用临时扩展注册模型，按文本模型使用 32,000 token 上下文和 4,096 token 输出上限。OpenCode 使用 v2 配置并启动独立会话。
