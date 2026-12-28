@@ -3,6 +3,7 @@
 #include "lr_dump.h"
 #include "lr_js_plugins.h"
 #include "lr_plugin_login.h"
+#include "lr_proxy_client_internal.h"
 
 namespace gale {
 
@@ -39,7 +40,6 @@ inline constexpr std::size_t kPersistedLogEntries = 500;
 
 #include "lr_media.h"
 
-std::string errorText(h::Error error);
 bool ciEqual(std::string_view a, std::string_view b);
 bool safeAdminWrite(const h::Request &req);
 bool headerExists(const std::vector<std::pair<std::string, std::string>> &headers,
@@ -184,17 +184,11 @@ double retryAfterSeconds(const Headers &headers) {
 // This process's id, for the pid file. There is no portable spelling of it, and
 
 bool isLoopbackRoot(std::string_view root);
-void applyAdminTransport(h::Client &client, std::string_view root);
 std::string existingInstance(const ServerConfig &server,
                              const std::filesystem::path &pid_path);
 bool configTargetWritable(const std::string &path);
 bool writePidFile(const std::filesystem::path &path, const ServerConfig &server,
                   const std::string &config_path);
-
-ProviderStat providerStatFromJson(const json &item);
-ModelStat modelStatFromJson(const json &item);
-TrafficBucket trafficBucketFromJson(const json &item);
-LogEntry logEntryFromJson(const json &item);
 
 struct LogRing {
     std::deque<LogEntry> entries;

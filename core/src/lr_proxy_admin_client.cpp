@@ -11,7 +11,7 @@ import nlohmann.json;
 
 #include "lr_tls.h"
 #include "lr_http_tls.h"
-#include "lr_proxy_internal.h"
+#include "lr_proxy_client_internal.h"
 
 namespace gale {
 using namespace proxy_detail;
