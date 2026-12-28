@@ -31,6 +31,7 @@ struct StreamBridge {
 
     bool headers_ready = false;
     bool capture_error_only = false;
+    bool error_truncated = false;
     bool finished = false;
     bool aborted = false;
 
@@ -102,6 +103,7 @@ int ProxyServer::Impl::relayStream(const RequestContext &ctx, h::Response &res, 
             std::scoped_lock lock{bridge->mutex};
             bridge->headers_ready = false;
             bridge->capture_error_only = false;
+            bridge->error_truncated = false;
             bridge->finished = false;
             bridge->aborted = false;
             bridge->error.clear();
@@ -201,6 +203,11 @@ int ProxyServer::Impl::relayStream(const RequestContext &ctx, h::Response &res, 
                         std::min(length, kMaxErrorBody - bridge->queued_bytes);
                     bridge->queue.emplace_back(data, take);
                     bridge->queued_bytes += take;
+                    if (take < length) {
+                        bridge->error_truncated = true;
+                    }
+                } else if (length > 0) {
+                    bridge->error_truncated = true;
                 }
                 const bool full = bridge->queued_bytes >= kMaxErrorBody;
                 bridge->cv.notify_all();
@@ -338,6 +345,7 @@ int ProxyServer::Impl::relayStream(const RequestContext &ctx, h::Response &res, 
     std::string error_detail;
     std::vector<std::pair<std::string, std::string>> error_headers;
     UpstreamFailure verdict;
+    bool error_incomplete = false;
     if (status >= 400 || html_2xx) {
         {
             double drain_seconds = 10.0;
@@ -355,9 +363,11 @@ int ProxyServer::Impl::relayStream(const RequestContext &ctx, h::Response &res, 
                 error_detail.append(chunk);
                 if (error_detail.size() > kMaxErrorBody) {
                     error_detail.resize(kMaxErrorBody);
+                    bridge->error_truncated = true;
                     break;
                 }
             }
+            error_incomplete = bridge->error_truncated || !bridge->finished;
             error_headers = bridge->headers;
             bridge->aborted = true;
             bridge->cv.notify_all();
@@ -444,23 +454,39 @@ int ProxyServer::Impl::relayStream(const RequestContext &ctx, h::Response &res, 
 
         std::string out_body = body;
         std::string out_content_type = contentTypeOf(error_headers);
+        bool rewrote_body = false;
+        const bool looks_json = out_content_type.empty() ||
+                                toLower(out_content_type).find("json") != std::string::npos;
         if (is_html_err) {
             const std::string msg = summarizeHtmlError(provider.id, status,
                                                        error_headers, body);
             out_body = dumpJson(
             errorBody(msg, "upstream_error", is_cf_block ? "cf_blocked" : "upstream_error"));
             out_content_type = "application/json";
+            rewrote_body = true;
+        } else if (error_incomplete && looks_json &&
+                   (out_body.empty() || json::parse(out_body, nullptr, false).is_discarded())) {
+            const std::string snippet = truncateUtf8(trim(out_body), 200);
+            const std::string msg = std::format(
+                "{}: upstream HTTP {} truncated error body{}", provider.id, status,
+                snippet.empty() ? std::string{} : (": " + snippet));
+            out_body = dumpJson(errorBody(msg, "upstream_error", "truncated_error_body"));
+            out_content_type = "application/json";
+            rewrote_body = true;
         } else if (out_body.empty()) {
             // A relay that failed with a bare status still owes the caller
             // the OpenAI error shape every other failure path produces.
             out_body = dumpJson(errorBody(std::format("{}", provider.id), "upstream_error",
                                           "upstream_error"));
             out_content_type = "application/json";
+            rewrote_body = true;
         }
 
         res.status = client_status;
         for (const auto &[name, value] : error_headers) {
-            if (!isHopByHop(name) && (!is_html_err || !ciEqual(name, "content-type"))) {
+            if (!isHopByHop(name) &&
+                (!rewrote_body ||
+                 (!ciEqual(name, "content-type") && !ciEqual(name, "content-length")))) {
                 res.set_header(name, value);
             }
         }
@@ -589,6 +615,46 @@ int ProxyServer::Impl::relayStream(const RequestContext &ctx, h::Response &res, 
                     first_byte > 0.0 ? (nowUnix() - first_byte) * 1000.0 : 0.0};
                 return out;
             };
+            const auto fail_committed_stream = [&](const std::string &err_msg,
+                                                   bool record_breaker) {
+                {
+                    std::scoped_lock lock{bridge->mutex};
+                    bridge->aborted = true;
+                }
+                bridge->cv.notify_all();
+                client->stop();
+                retireUpstreamConnection(client);
+                if (record_breaker) {
+                    router.recordFailure(provider_id, upstream_model, err_msg, nowUnix());
+                }
+                const double latency = (nowUnix() - attempt_started) * 1000.0;
+                const auto bytes = bridge->bytes_out.load();
+                const auto tokens = usage_observer->usage();
+                const auto measured = phases(latency);
+                const auto [stream_p_in, stream_p_out] =
+                    provider.pricesFor(upstream_model, request_ctx.model);
+                const double cost = estimateCost(stream_p_in, stream_p_out,
+                                                 tokens.prompt, tokens.completion);
+                recordAttempt(*request_ctx.config.provider(provider_id), request_ctx.model,
+                              AttemptOutcome::Failure, latency, bytes, tokens.prompt,
+                              tokens.completion, payload_size, cost);
+                finish(request_ctx, {.provider = provider_id,
+                                     .upstream_model = upstream_model,
+                                     .status = 502,
+                                     .bytes = bytes,
+                                     .prompt_tokens = tokens.prompt,
+                                     .completion_tokens = tokens.completion,
+                                     .cost_usd = cost,
+                                     .request_bytes = payload_size,
+                                     .message = "upstream stream interrupted: " + err_msg,
+                                     .wait_ms = (attempt_started - request_ctx.started) * 1000.0,
+                                     .ttfb_ms = measured.first,
+                                     .stream_ms = measured.second,
+                                     .response_body = log_body ? *streamed_body : std::string{},
+                                     .failover = failover,
+                                     .attempt = attempt_number,
+                                     .attempts_total = total_attempts});
+            };
             for (;;) {
                 std::string chunk;
                 bool done = false;
@@ -635,38 +701,7 @@ int ProxyServer::Impl::relayStream(const RequestContext &ctx, h::Response &res, 
                 if (!stream_error.empty()) {
                     // Headers are committed: neither a transport failure
                     // nor a plugin failure can switch providers or emit DONE.
-                    {
-                        std::scoped_lock lock{bridge->mutex};
-                        bridge->aborted = true;
-                    }
-                    bridge->cv.notify_all();
-                    client->stop();
-                    retireUpstreamConnection(client);
-                    if (!conversion_failed) router.recordFailure(provider_id, upstream_model, stream_error, nowUnix());
-                    const double latency = (nowUnix() - attempt_started) * 1000.0;
-                    const auto bytes = bridge->bytes_out.load();
-                    const auto tokens = usage_observer->usage();
-                    const auto measured = phases(latency);
-                    const auto [stream_p_in, stream_p_out] = provider.pricesFor(upstream_model, request_ctx.model);
-                    const double cost = estimateCost(stream_p_in, stream_p_out, tokens.prompt, tokens.completion);
-                    recordAttempt(*request_ctx.config.provider(provider_id), request_ctx.model, AttemptOutcome::Failure, latency, bytes,
-                                  tokens.prompt, tokens.completion, payload_size, cost);
-                    finish(request_ctx, {.provider = provider_id,
-                                         .upstream_model = upstream_model,
-                                         .status = 502,
-                                         .bytes = bytes,
-                                         .prompt_tokens = tokens.prompt,
-                                         .completion_tokens = tokens.completion,
-                                         .cost_usd = cost,
-                                         .request_bytes = payload_size,
-                                         .message = "upstream stream interrupted: " + stream_error,
-                                         .wait_ms = (attempt_started - request_ctx.started) * 1000.0,
-                                         .ttfb_ms = measured.first,
-                                         .stream_ms = measured.second,
-                                         .response_body = log_body ? *streamed_body : std::string{},
-                                         .failover = failover,
-                                         .attempt = attempt_number,
-                                         .attempts_total = total_attempts});
+                    fail_committed_stream(stream_error, !conversion_failed);
                     return false;
                 }
                 if (done) {
@@ -697,6 +732,10 @@ int ProxyServer::Impl::relayStream(const RequestContext &ctx, h::Response &res, 
                     // this is the belt to that pair of braces.
                     if (sink.done) {
                         sink.done();
+                    }
+                    if (adapter && !adapter->error().empty()) {
+                        fail_committed_stream(adapter->error(), true);
+                        return true;
                     }
                     const double latency = (nowUnix() - attempt_started) * 1000.0;
                     const std::uint64_t bytes = bridge->bytes_out.load();
@@ -758,12 +797,31 @@ int ProxyServer::Impl::relayStream(const RequestContext &ctx, h::Response &res, 
                 }
 
                 std::string send_chunk;
+                std::string adapter_err;
                 if (adapter) {
                     send_chunk = adapter->feed(chunk);
+                    adapter_err = adapter->error();
                 } else {
                     send_chunk = std::move(chunk);
                 }
                 if (observe_sse && request_ctx.js) send_chunk = request_ctx.js->events(send_chunk, js_context);
+
+                if (!adapter_err.empty()) {
+                    const bool writable = !sink.is_writable || sink.is_writable();
+                    if (!send_chunk.empty() && writable &&
+                        sink.write(send_chunk.data(), send_chunk.size())) {
+                        bridge->bytes_out += send_chunk.size();
+                    }
+                    // The adapter emitted a clean terminal SSE error event, so
+                    // terminate chunked HTTP cleanly via sink.done() so clients
+                    // actually receive the error frame rather than a socket reset,
+                    // while still counting this hop as a failed stream attempt.
+                    if (sink.done) {
+                        sink.done();
+                    }
+                    fail_committed_stream(adapter_err, true);
+                    return true;
+                }
 
                 if (send_chunk.empty()) {
                     continue;

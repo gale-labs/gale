@@ -37,7 +37,7 @@ public:
         if (from_proto_ == to_proto_) {
             return std::string{chunk};
         }
-        if (finished_ || bedrock_broken_ || frame_overflow_) {
+        if (finished_ || !error_.empty() || bedrock_broken_ || frame_overflow_) {
             return {};
         }
 
@@ -45,7 +45,7 @@ public:
         std::string out;
 
         for (;;) {
-            if (finished_) break;
+            if (finished_ || !error_.empty()) break;
             const std::string_view view = pending();
             std::string event_type;
             std::string data_str;
@@ -57,6 +57,11 @@ public:
                 // whole answer and emit nothing until the stream ended.
                 const auto newline = view.find('\n');
                 if (newline == std::string_view::npos) break;
+                if (newline > kMaxPendingStreamFrameBytes) {
+                    out += failStreamError("frame_too_large",
+                                           "stream frame exceeded maximum buffered size");
+                    return out;
+                }
                 std::string line{view.substr(0, newline)};
                 consume(newline + 1);
                 if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -65,8 +70,18 @@ public:
             } else if (from_proto_ == "bedrock") {
                 // AWS event stream: a length-prefixed binary protocol with CRC32
                 // checks on both ends of every message.
-                if (bedrock_broken_) break;
-                if (!nextBedrockEvent(data_str, event_type)) break;
+                const BedrockFrame step = nextBedrockEvent(data_str, event_type);
+                if (step == BedrockFrame::NeedMore) break;
+                if (step == BedrockFrame::TooLarge) {
+                    out += failStreamError("frame_too_large",
+                                           "bedrock event frame exceeded maximum buffered size");
+                    return out;
+                }
+                if (step == BedrockFrame::Corrupt) {
+                    out += failStreamError("corrupt_bedrock_frame",
+                                           "bedrock event frame failed validation");
+                    return out;
+                }
             } else {
                 std::size_t delim_pos = std::string_view::npos;
                 std::size_t delim_len = 0;
@@ -81,6 +96,11 @@ public:
                     delim_len = 2;
                 }
                 if (delim_pos == std::string_view::npos) break;
+                if (delim_pos > kMaxPendingStreamFrameBytes) {
+                    out += failStreamError("frame_too_large",
+                                           "stream frame exceeded maximum buffered size");
+                    return out;
+                }
 
                 const std::string event_block{view.substr(0, delim_pos)};
                 consume(delim_pos + delim_len);
@@ -657,34 +677,19 @@ public:
                 }
             }
         }
-        if (!finished_ && !bedrock_broken_ && !frame_overflow_ &&
+        if (!finished_ && error_.empty() &&
             pending().size() > kMaxPendingStreamFrameBytes) {
-            frame_overflow_ = true;
-            buffer_.clear();
-            read_offset_ = 0;
-            json err = {{"message", "stream frame exceeded maximum buffered size"},
-                        {"type", "stream_error"},
-                        {"code", "frame_too_large"}};
-            if (to_proto_ == "openai_responses") {
-                response_error_ = std::move(err);
-                out += completeResponse();
-            } else {
-                const json wrapped = {{"error", std::move(err)}};
-                if (to_proto_ == "anthropic") {
-                    out += "event: error\ndata: " + dumpJson(wrapped) + "\n\n";
-                } else if (to_proto_ == "gemini") {
-                    out += "data: " + dumpJson(wrapped) + "\n\n";
-                } else {
-                    out += "data: " + dumpJson(wrapped) + "\n\ndata: [DONE]\n\n";
-                }
-                finished_ = true;
-            }
+            out += failStreamError("frame_too_large",
+                                   "stream frame exceeded maximum buffered size");
         }
         return out;
     }
 
     std::string finish() {
-        if (from_proto_ == to_proto_ || finished_) return {};
+        if (from_proto_ == to_proto_ || finished_ || !error_.empty() ||
+            bedrock_broken_ || frame_overflow_) {
+            return {};
+        }
         if (to_proto_ == "openai_responses") return completeResponse();
         if (!finished_) {
             finished_ = true;
@@ -717,7 +722,35 @@ public:
         return {};
     }
 
+    std::string error() const { return error_; }
+
 private:
+    enum class BedrockFrame { Ok, NeedMore, TooLarge, Corrupt };
+
+    std::string failStreamError(std::string_view code, std::string_view message) {
+        error_ = std::string{code};
+        frame_overflow_ = (code == "frame_too_large");
+        bedrock_broken_ = (code == "corrupt_bedrock_frame");
+        buffer_.clear();
+        read_offset_ = 0;
+        json err = {{"message", std::string{message}},
+                    {"type", "stream_error"},
+                    {"code", std::string{code}}};
+        if (to_proto_ == "openai_responses") {
+            response_error_ = std::move(err);
+            return completeResponse();
+        }
+        const json wrapped = {{"error", std::move(err)}};
+        finished_ = true;
+        if (to_proto_ == "anthropic") {
+            return "event: error\ndata: " + dumpJson(wrapped) + "\n\n";
+        }
+        if (to_proto_ == "gemini") {
+            return "data: " + dumpJson(wrapped) + "\n\n";
+        }
+        return "data: " + dumpJson(wrapped) + "\n\ndata: [DONE]\n\n";
+    }
+
     struct IncomingResponseCall {
         int index = -1;
         std::string id;
@@ -968,24 +1001,26 @@ private:
                static_cast<std::uint32_t>(static_cast<unsigned char>(view[at + 3]));
     }
 
-    // Consumes one frame. Returns false when the buffer does not yet hold a whole
-    // one (the caller waits for more bytes) — or when the frame is corrupt, in
-    // which case `bedrock_broken_` stops the stream instead of resynchronising
-    // on whatever looks like a length.
-    bool nextBedrockEvent(std::string &data_out, std::string &event_type_out) {
+    // Consumes one frame cleanly, distinguishing incomplete bytes from
+    // oversized or corrupt frames without re-synchronizing mid-garbage.
+    BedrockFrame nextBedrockEvent(std::string &data_out, std::string &event_type_out) {
         const std::string_view view = pending();
-        if (view.size() < 16) return false;
+        if (view.size() < 16) return BedrockFrame::NeedMore;
         const std::uint32_t total = readU32(view, 0);
         const std::uint32_t header_length = readU32(view, 4);
-        if (total < 16 || total > kMaxPendingStreamFrameBytes || header_length > total - 16) {
+        if (total > kMaxPendingStreamFrameBytes) {
             bedrock_broken_ = true;
-            return false;
+            return BedrockFrame::TooLarge;
         }
-        if (view.size() < total) return false;
+        if (total < 16 || header_length > total - 16) {
+            bedrock_broken_ = true;
+            return BedrockFrame::Corrupt;
+        }
+        if (view.size() < total) return BedrockFrame::NeedMore;
         if (readU32(view, 8) != crc32Of(view.data(), 8) ||
             readU32(view, total - 4) != crc32Of(view.data(), total - 4)) {
             bedrock_broken_ = true;
-            return false;
+            return BedrockFrame::Corrupt;
         }
 
         const std::size_t headers_end = 12 + header_length;
@@ -1039,7 +1074,7 @@ private:
         data_out = std::string{view.substr(headers_end, payload_length)};
         event_type_out = message_type == "event" ? event_type : message_type + ":" + event_type;
         consume(total);
-        return true;
+        return BedrockFrame::Ok;
     }
 
     std::string from_proto_;
@@ -1080,6 +1115,7 @@ private:
     std::string tool_name_;
     bool bedrock_broken_ = false;
     bool frame_overflow_ = false;
+    std::string error_;
 };
 
 StreamProtocolAdapter::StreamProtocolAdapter(const ProviderConfig &provider,
@@ -1104,6 +1140,10 @@ std::string StreamProtocolAdapter::feed(std::string_view chunk) {
 
 std::string StreamProtocolAdapter::finish() {
     return impl_->finish();
+}
+
+std::string StreamProtocolAdapter::error() const {
+    return impl_->error();
 }
 
 } // namespace gale

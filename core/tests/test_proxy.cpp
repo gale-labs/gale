@@ -5941,7 +5941,7 @@ void group48LargeStreamErrorFailover(StubRelay &relay_b) {
     LR_GROUP("48. streamed failover does not stall when an error or HTML body exceeds 64 KiB");
 
     httplib::Server huge_err_relay;
-    std::atomic<int> mode{0}; // 0: 502 huge body, 1: 200 text/html huge body, 2: 400 terminal huge body
+    std::atomic<int> mode{0}; // 0: 502 huge body, 1: 200 HTML, 2: 400 huge JSON, 3: 400 slow JSON, 4: huge SSE frame
     std::atomic<int> hits{0};
     const std::string filler(262144, 'x');
     huge_err_relay.Post("/v1/chat/completions", [&](const httplib::Request &, httplib::Response &res) {
@@ -5954,11 +5954,32 @@ void group48LargeStreamErrorFailover(StubRelay &relay_b) {
         } else if (cur == 1) {
             res.status = 200;
             res.set_content("<html><body>" + filler + "</body></html>", "text/html");
-        } else {
+        } else if (cur == 2) {
             res.status = 400;
             res.set_content(std::string{R"({"error":{"message":")"} + filler + R"("}})",
                             "application/json");
+        } else if (cur == 3) {
+            res.status = 400;
+            res.set_chunked_content_provider(
+                "application/json",
+                [](std::size_t offset, httplib::DataSink &sink) {
+                    if (offset == 0) {
+                        const std::string part = R"({"error":{"message":"slow_cut)";
+                        sink.write(part.data(), part.size());
+                        return true;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+                    return false;
+                });
         }
+    });
+    huge_err_relay.Post("/v1/messages", [&](const httplib::Request &, httplib::Response &res) {
+        ++hits;
+        res.status = 200;
+        const std::string huge_sse =
+            "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"" +
+            std::string(1100000, 's') + "\"}}\n\n";
+        res.set_content(huge_sse, "text/event-stream");
     });
     const int err_port = huge_err_relay.bind_to_any_port("127.0.0.1");
     std::thread err_thread([&] { huge_err_relay.listen_after_bind(); });
@@ -6023,7 +6044,7 @@ void group48LargeStreamErrorFailover(StubRelay &relay_b) {
         LR_CHECK_MSG(elapsed_html_ms < 2500, std::format("huge HTML failover took {} ms", elapsed_html_ms));
         LR_CHECK_EQ(relay_b.chatRequests(), 1);
 
-        // Single candidate returning a >64 KiB non-retryable 400 also answers promptly.
+        // Single candidate returning a >64 KiB non-retryable 400 answers promptly with valid JSON.
         config.providers = {bad};
         config.routes[0].targets = {{.provider = "huge-err"}};
         proxy.updateConfig(config);
@@ -6033,12 +6054,51 @@ void group48LargeStreamErrorFailover(StubRelay &relay_b) {
         const auto elapsed_400_ms =
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t2).count();
         LR_CHECK_EQ(hit_400.status, 400);
-        LR_CHECK_MSG(hit_400.body.size() >= 65536, std::format("size={}", hit_400.body.size()));
+        const json parsed_400 = json::parse(hit_400.body, nullptr, false);
+        LR_CHECK_MSG(parsed_400.is_object() && parsed_400.contains("error") &&
+                         parsed_400["error"].value("code", "") == "truncated_error_body",
+                     hit_400.body);
         LR_CHECK_MSG(elapsed_400_ms < 2500, std::format("huge 400 error took {} ms", elapsed_400_ms));
+
+        // Slow incomplete JSON error below 64 KiB still returns valid structured JSON on drain timeout.
+        config.server.request_deadline_sec = 1;
+        proxy.updateConfig(config);
+        mode.store(3);
+        const Hit hit_slow = postJson(proxy.boundPort(), "/v1/chat/completions", chatRequest(kRouteModel, true));
+        LR_CHECK_EQ(hit_slow.status, 400);
+        const json parsed_slow = json::parse(hit_slow.body, nullptr, false);
+        LR_CHECK_MSG(parsed_slow.is_object() && parsed_slow.contains("error") &&
+                         parsed_slow["error"].value("code", "") == "truncated_error_body",
+                     hit_slow.body);
+
+        // Oversized stream frame on cross-protocol relay records failure telemetry instead of success.
+        proxy.resetStats();
+        config.server.request_deadline_sec = 10;
+        bad.protocol = "anthropic";
+        bad.base_url = std::format("http://127.0.0.1:{}", err_port);
+        config.providers = {bad};
+        proxy.updateConfig(config);
+        const Hit hit_ovr = postJson(proxy.boundPort(), "/v1/chat/completions", chatRequest(kRouteModel, true));
+        LR_CHECK_EQ(hit_ovr.status, 200);
+        LR_CHECK_MSG(hit_ovr.body.find("frame_too_large") != std::string::npos, hit_ovr.body);
+        gale::ProviderStat ovr_stat;
+        bool saw_ovr_failure = false;
+        for (int attempt = 0; attempt < 1000 && !saw_ovr_failure; ++attempt) {
+            const gale::Snapshot snap = proxy.snapshot();
+            if (const auto *st = statOf(snap, "huge-err"); st && st->failures >= 1) {
+                ovr_stat = *st;
+                saw_ovr_failure = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        LR_CHECK_MSG(saw_ovr_failure, "oversized stream frame must record failure telemetry");
+        LR_CHECK_EQ(ovr_stat.failures, std::uint64_t{1});
+        LR_CHECK_EQ(ovr_stat.successes, std::uint64_t{0});
 
         proxy.stop();
     }
-    LR_CHECK(hits.load() >= 3);
+    LR_CHECK(hits.load() >= 5);
     huge_err_relay.stop();
     if (err_thread.joinable()) err_thread.join();
 }

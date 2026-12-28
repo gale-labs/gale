@@ -1287,6 +1287,10 @@ public:
     // Called when upstream stream finishes. Emits any remaining final frames (e.g. data: [DONE]\n\n).
     std::string finish();
 
+    // Non-empty machine-readable code (e.g. "frame_too_large", "corrupt_bedrock_frame")
+    // if the adapter terminated the stream due to a framing failure.
+    [[nodiscard]] std::string error() const;
+
 private:
     class Impl;
     std::unique_ptr<Impl> impl_;

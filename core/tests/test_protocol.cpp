@@ -2230,32 +2230,63 @@ void testStreamProtocolAdapterBoundedFrames() {
                      collected.find("data: [DONE]") != std::string::npos,
                  "offset compaction lost or corrupted events");
 
-    // 2. Oversized incomplete SSE frame terminates explicitly instead of buffering indefinitely.
-    StreamProtocolAdapter overflow_sse("anthropic", "openai", "claude-4", "req_ovr_sse");
+    // 2. Oversized SSE frame fails identically across split chunks or a single complete chunk.
     const std::string huge_chunk(600000, 'a');
+    StreamProtocolAdapter overflow_sse("anthropic", "openai", "claude-4", "req_ovr_sse");
     LR_CHECK(overflow_sse.feed("event: content_block_delta\ndata: " + huge_chunk).empty());
+    LR_CHECK(overflow_sse.error().empty());
     const std::string err_out = overflow_sse.feed(huge_chunk);
-    LR_CHECK_MSG(err_out.find("frame_too_large") != std::string::npos &&
+    LR_CHECK_MSG(overflow_sse.error() == "frame_too_large" &&
+                     err_out.find("frame_too_large") != std::string::npos &&
                      err_out.find("data: [DONE]") != std::string::npos,
                  err_out);
     LR_CHECK(overflow_sse.feed("ignored after overflow\n\n").empty());
     LR_CHECK(overflow_sse.finish().empty());
 
+    StreamProtocolAdapter single_huge_sse("anthropic", "openai", "claude-4", "req_ovr_single");
+    const std::string huge_complete_frame =
+        "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"" +
+        std::string(1100000, 'b') + "\"}}\n\n";
+    const std::string single_err = single_huge_sse.feed(huge_complete_frame);
+    LR_CHECK_MSG(single_huge_sse.error() == "frame_too_large" &&
+                     single_err.find("frame_too_large") != std::string::npos &&
+                     single_err.find("data: [DONE]") != std::string::npos,
+                 single_err);
+    LR_CHECK(single_huge_sse.finish().empty());
+
     // 3. Oversized incomplete Ollama line -> Responses failed event cleanly.
     StreamProtocolAdapter overflow_resp("ollama", "openai_responses", "llama", "req_ovr_resp");
     LR_CHECK(overflow_resp.feed("{\"message\":{\"content\":\"" + huge_chunk).empty());
     const std::string resp_err = overflow_resp.feed(huge_chunk);
-    LR_CHECK_MSG(resp_err.find("response.failed") != std::string::npos &&
+    LR_CHECK_MSG(overflow_resp.error() == "frame_too_large" &&
+                     resp_err.find("response.failed") != std::string::npos &&
                      resp_err.find("frame_too_large") != std::string::npos,
                  resp_err);
     LR_CHECK(overflow_resp.finish().empty());
 
-    // 4. Corrupted Bedrock prelude claiming an absurd total length fails fast.
+    // 4. Corrupted Bedrock preludes fail with terminal error and finish() emits no normal completion.
     StreamProtocolAdapter bogus_bedrock("bedrock", "openai", "claude", "req_bogus_br");
     std::string header(16, '\0');
     header[0] = static_cast<char>(0x10); // > 256 MiB claimed frame size
-    LR_CHECK(bogus_bedrock.feed(header).empty());
+    const std::string br_err = bogus_bedrock.feed(header);
+    LR_CHECK_MSG(bogus_bedrock.error() == "frame_too_large" &&
+                     br_err.find("frame_too_large") != std::string::npos &&
+                     br_err.find("data: [DONE]") != std::string::npos,
+                 br_err);
     LR_CHECK(bogus_bedrock.feed(std::string(64, 'x')).empty());
+    LR_CHECK(bogus_bedrock.finish().empty());
+
+    StreamProtocolAdapter bad_hdr_bedrock("bedrock", "anthropic", "claude", "req_bad_hdr_br");
+    std::string corrupt_hdr(16, '\0');
+    corrupt_hdr[3] = 32; // total = 32
+    corrupt_hdr[7] = 24; // header_length = 24 > total - 16
+    const std::string corrupt_out = bad_hdr_bedrock.feed(corrupt_hdr);
+    LR_CHECK_MSG(bad_hdr_bedrock.error() == "corrupt_bedrock_frame" &&
+                     corrupt_out.find("event: error") != std::string::npos &&
+                     corrupt_out.find("corrupt_bedrock_frame") != std::string::npos,
+                 corrupt_out);
+    LR_CHECK_MSG(bad_hdr_bedrock.finish().empty(),
+                 "corrupt bedrock stream must not emit normal message_stop in finish()");
 }
 
 } // namespace
