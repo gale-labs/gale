@@ -2396,18 +2396,30 @@ int main() {
         LR_CHECK_EQ(formatSaveReply(500, R"({"error":{"code":"write_failed","message":"disk full"}})"),
                     std::string{"Save refused · disk full"});
 
-        // Logs cursor reset when gateway restarts (empty page whose seq < client's lastLogSeq).
-        const PageData restarted_empty = parsePage(3, 200, R"({"entries":[],"seq":2})");
+        // Logs cursor reset when gateway restarts (empty page whose seq < client's lastLogSeq,
+        // or generation changes even after the restarted server overtakes the previous seq).
+        const PageData restarted_empty = parsePage(3, 200, R"({"entries":[],"seq":2,"next_since":2,"generation":"gen-b"})");
         LR_CHECK(restarted_empty.valid);
         LR_CHECK(restarted_empty.has_log_seq);
+        LR_CHECK(restarted_empty.has_log_next_since);
         LR_CHECK_EQ(restarted_empty.log_seq, std::uint64_t{2});
+        LR_CHECK_EQ(restarted_empty.log_next_since, std::uint64_t{2});
+        LR_CHECK_EQ(restarted_empty.log_generation, std::string{"gen-b"});
         LR_CHECK(shouldResetLogsFromServerSeq(50, restarted_empty));
+        LR_CHECK(shouldResetLogsPoll("gen-a", 50, restarted_empty));
         LR_CHECK(!shouldResetLogsFromServerSeq(0, restarted_empty));
         LR_CHECK(!shouldResetLogsFromServerSeq(2, restarted_empty));
 
+        const PageData overtaken = parsePage(3, 200, R"({"entries":[{"seq":51}],"seq":55,"next_since":51,"generation":"gen-b"})");
+        LR_CHECK(shouldResetLogsPoll("gen-a", 50, overtaken));
+        LR_CHECK(!shouldResetLogsPoll("gen-b", 50, overtaken));
+        LR_CHECK_EQ(nextLogCursor(50, overtaken), std::uint64_t{51});
+
         const PageData legacy_no_seq = parsePage(3, 200, R"({"entries":[]})");
         LR_CHECK(!legacy_no_seq.has_log_seq);
+        LR_CHECK(!legacy_no_seq.has_log_next_since);
         LR_CHECK(!shouldResetLogsFromServerSeq(50, legacy_no_seq));
+        LR_CHECK(!shouldResetLogsPoll("gen-a", 50, legacy_no_seq));
 
         // Overview polling pauses on auth challenge and keeps running when disconnected.
         PageData offline_page;

@@ -646,6 +646,9 @@ struct PageData {
     bool config_read_only = false;
     bool has_log_seq = false;
     std::uint64_t log_seq = 0;
+    bool has_log_next_since = false;
+    std::uint64_t log_next_since = 0;
+    std::string log_generation;
     std::string stale_error;
 };
 
@@ -1474,6 +1477,12 @@ inline PageData parsePage(std::size_t page, int status, std::string_view body) {
             out.has_log_seq = true;
             out.log_seq = seq->get<std::uint64_t>();
         }
+        if (const auto next = root.find("next_since");
+            next != root.end() && next->is_number_unsigned()) {
+            out.has_log_next_since = true;
+            out.log_next_since = next->get<std::uint64_t>();
+        }
+        out.log_generation = detail::text(root, "generation");
         out.valid = true;
         return out;
     }
@@ -1933,11 +1942,30 @@ inline std::vector<LogLine> appendLogs(std::vector<LogLine> existing,
     return existing;
 }
 
+inline std::uint64_t nextLogCursor(std::uint64_t current, const PageData &page) {
+    if (page.has_log_next_since) {
+        return page.log_next_since;
+    }
+    return std::max(current, lastLogSeq(page.logs));
+}
+
 // When the gateway restarts cleanly its log cursor moves back below `since`,
 // returning an empty incremental page with a smaller `seq`. Refetch the tail
 // instead of polling past the end of the restarted ring forever.
 inline bool shouldResetLogsFromServerSeq(std::uint64_t requested_since, const PageData &poll) {
     return requested_since > 0 && poll.valid && poll.has_log_seq && poll.log_seq < requested_since;
+}
+
+// Resets incremental log polling whenever the gateway generation token changes
+// (catching fast restarts whose seqs have already overtaken the client cursor)
+// or when an older gateway's head `seq` moves backward below `since`.
+inline bool shouldResetLogsPoll(std::string_view current_generation, std::uint64_t requested_since,
+                                const PageData &poll) {
+    if (!current_generation.empty() && !poll.log_generation.empty() &&
+        poll.log_generation != current_generation) {
+        return poll.valid;
+    }
+    return shouldResetLogsFromServerSeq(requested_since, poll);
 }
 
 // Auth challenges require user input, whereas transient disconnects should keep

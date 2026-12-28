@@ -177,18 +177,58 @@ int main() {
 
             const auto logsRes = client.Get("/__gale/logs?since=0&limit=50");
             LR_CHECK_MSG(logsRes && logsRes->status == 200, "GET /__gale/logs failed");
+            std::string first_generation;
             if (logsRes && logsRes->status == 200) {
                 const json logsJson = json::parse(logsRes->body, nullptr, false);
                 LR_CHECK_MSG(logsJson.is_object() && logsJson.contains("entries") &&
                                  logsJson["entries"].is_array() && !logsJson["entries"].empty() &&
-                                 logsJson.contains("seq") && logsJson["seq"].is_number_unsigned(),
+                                 logsJson.contains("seq") && logsJson["seq"].is_number_unsigned() &&
+                                 logsJson.contains("next_since") && logsJson["next_since"].is_number_unsigned() &&
+                                 logsJson.contains("generation") && logsJson["generation"].is_string(),
                              logsRes->body);
+                first_generation = logsJson.value("generation", "");
+                LR_CHECK(!first_generation.empty());
                 if (logsJson["entries"].is_array() && !logsJson["entries"].empty()) {
                     const std::uint64_t tailSeq = logsJson["entries"].back().value("seq", std::uint64_t{0});
                     LR_CHECK(tailSeq <= logsJson["seq"].get<std::uint64_t>());
+                    LR_CHECK_EQ(logsJson.value("next_since", std::uint64_t{0}), tailSeq);
                 }
             }
+
+            // Resumable limit=1 paging advances page-by-page without jumping to head_seq.
+            (void)client.Post("/__gale/reload");
+            (void)client.Post("/__gale/reset-stats");
+            (void)client.Post("/v1/chat/completions", R"({"model":"m","messages":[]})",
+                              "application/json");
+            const std::string baseUrl = direct.base_url;
+            const auto fullPage = gale::fetchLogs(baseUrl, 0, 50);
+            LR_CHECK(fullPage.reachable && fullPage.entries.size() >= 3);
+            if (fullPage.entries.size() >= 3) {
+                const std::uint64_t startCursor =
+                    fullPage.entries[fullPage.entries.size() - 3].seq - 1;
+                const auto step1 = gale::fetchLogs(baseUrl, startCursor, 1);
+                LR_CHECK(step1.reachable && step1.entries.size() == 1);
+                LR_CHECK(step1.next_since < step1.seq);
+                const auto step2 = gale::fetchLogs(baseUrl, step1.next_since, 1);
+                LR_CHECK(step2.reachable && step2.entries.size() == 1);
+                LR_CHECK(step2.entries[0].seq == step1.entries[0].seq + 1);
+                const auto step3 = gale::fetchLogs(baseUrl, step2.next_since, 1);
+                LR_CHECK(step3.reachable && step3.entries.size() == 1);
+                LR_CHECK_EQ(step3.entries[0].seq, step3.next_since);
+            }
+
+            // Restarting the server assigns a new generation even on the same config.
             proxy.stop();
+            const auto restarted = proxy.start(config);
+            LR_CHECK_MSG(restarted.has_value(), restarted ? "" : restarted.error());
+            if (restarted) {
+                const auto secondPage = gale::fetchLogs(
+                    std::format("http://127.0.0.1:{}", proxy.boundPort()), 0, 50);
+                LR_CHECK(secondPage.reachable && !secondPage.generation.empty());
+                LR_CHECK_MSG(secondPage.generation != first_generation,
+                             std::format("old={} new={}", first_generation, secondPage.generation));
+                proxy.stop();
+            }
         }
     }
     relay.stop();

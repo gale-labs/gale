@@ -131,6 +131,10 @@ void runLogs(Context &ctx, const LogsOptions &opts) {
         if (ctx.json) {
             json root = json::object();
             root["seq"] = page.seq;
+            root["next_since"] = page.next_since;
+            if (!page.generation.empty()) {
+                root["generation"] = page.generation;
+            }
             root["entries"] = entriesJson(entries);
             std::println("{}", dumpJson(root, 2));
         } else {
@@ -140,16 +144,16 @@ void runLogs(Context &ctx, const LogsOptions &opts) {
     }
 
     // --follow: poll the admin log endpoint and print whatever is new. since==0
-    // asks core for the tail on the first poll; afterwards `seq` is fed back so
-    // each poll returns only what came after. Ctrl-C ends the loop. With --json
-    // each new entry is printed as its own JSON object on its own line
-    // (newline-delimited JSON), the usual shape for a stream.
+    // asks core for the tail on the first poll; afterwards the server's
+    // `next_since` advances page by page (never skipping past `--limit`) and
+    // `generation` detects gateway restarts even when seq numbers catch up.
     g_stop_requested.store(false);
     std::signal(SIGINT, handleLogsSignal);
     std::signal(SIGTERM, handleLogsSignal);
     installConsoleStopHandler(&g_stop_requested);
 
     std::uint64_t since = opts.since;
+    std::string generation;
     bool first = true;
     while (!g_stop_requested.load()) {
         const gale::AdminLogs page =
@@ -159,6 +163,17 @@ void runLogs(Context &ctx, const LogsOptions &opts) {
             ctx.exitCode = kExitUnreachable;
             return;
         }
+        const bool restarted =
+            (!generation.empty() && !page.generation.empty() && page.generation != generation) ||
+            (since > 0 && page.seq < since);
+        if (!page.generation.empty()) {
+            generation = page.generation;
+        }
+        if (restarted) {
+            since = 0;
+            continue;
+        }
+        const std::uint64_t prev_since = since;
         const auto entries = filterByLevel(page.entries, opts.level);
         if (!entries.empty()) {
             if (ctx.json) {
@@ -172,13 +187,15 @@ void runLogs(Context &ctx, const LogsOptions &opts) {
                 renderEntries(entries);
             }
             first = false;
-            for (const auto &entry : entries) {
-                since = std::max(since, entry.seq);
-            }
             // Keep a redirected `--follow` stream live rather than buffered.
             std::cout.flush();
         }
-        since = std::max(since, page.seq);
+        // Advance using the unfiltered server page cursor so level filtering or
+        // `--limit 1` never drops pending rows between `next_since` and `seq`.
+        since = std::max(since, page.next_since);
+        if (since > prev_since && since < page.seq && !g_stop_requested.load()) {
+            continue;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
     if (!ctx.quiet && !ctx.json) {

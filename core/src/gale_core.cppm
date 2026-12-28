@@ -1424,7 +1424,9 @@ struct AdminLogs {
     bool reachable = false;
     std::string error;
     std::vector<LogEntry> entries;
-    std::uint64_t seq = 0;   // newest seq the server has issued
+    std::uint64_t seq = 0;        // newest seq the server has issued
+    std::uint64_t next_since = 0; // cursor to pass on the next poll
+    std::string generation;       // unique token per started server instance
 };
 
 AdminLogs fetchLogs(std::string_view base_url, std::uint64_t since, std::size_t limit = 200,

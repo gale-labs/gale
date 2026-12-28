@@ -375,9 +375,9 @@ curl http://127.0.0.1:8787/v1/images/generations \
 
 - **请求**：`GET /__gale/logs?since=<id>&limit=<n>`
 - **参数**：
-  - `since`：拉取日志 ID 大于此值的增量记录；
+  - `since`：拉取日志 ID 严格大于此值的增量记录（`0` 返回最新尾部记录）；
   - `limit`：最多返回条数（默认 500，最大 2000）。
-- **响应**：包含请求摘要、方法、目标模型、上游站点、HTTP 状态码、耗时（毫秒）、Token 统计等。
+- **响应**：包含 `entries`（按 `seq` 升序排列）、`seq`（服务端当前最大日志序号）、`next_since`（分页续读游标，在受 `limit` 截断时等于本页最后一条的 `seq`）与 `generation`（每次服务端启动生成的实例标识，用于重启后重置客户端游标），以及请求摘要、方法、目标模型、上游站点、HTTP 状态码、耗时（毫秒）、Token 统计等。
 
   日志条目保留这条请求的**入站与出站上下文**：`method` / `path` / `ingress_protocol` 是客户端实际调用的接口与协议；`client_ip` / `user_agent` 标识来源；`model` 是客户端请求的逻辑模型，`upstream_model` 是路由重命名后真正发给中转站的模型，`upstream_protocol` 是所选中转站的协议。`request_bytes` 与 `bytes` 分别表示发往上游的请求大小和返回给客户端的响应大小；`prompt_tokens` / `completion_tokens` / `cost_usd` 是上游实际报告并经本地单价换算的用量，媒体或不返回 usage 的协议为 0。`cache_status` 只在本地应答缓存参与时出现，取值 `hit` / `miss`。
 

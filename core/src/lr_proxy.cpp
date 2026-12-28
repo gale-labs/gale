@@ -505,6 +505,7 @@ std::expected<void, std::string> ProxyServer::start(const AppConfig &config) {
     {
         std::scoped_lock lock{impl_->telemetry_mutex};
         impl_->log.setCapacity(static_cast<std::size_t>(std::max(16, config.server.log_capacity)));
+        impl_->log_generation = hexId(8);
     }
     impl_->setPersistence(config.server.persist_telemetry);
     // A verified health probe produces a friendlier diagnostic than bind's

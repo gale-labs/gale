@@ -375,8 +375,9 @@ Neither the admin API nor the desktop console sends CORS headers; only the clien
 
 - **Request**: `GET /__gale/logs?since=<id>&limit=<n>`
 - **Parameters**:
-  - `since`: Retrieve logs strictly newer than sequence ID `id`;
+  - `since`: Retrieve logs strictly newer than sequence ID `id` (`0` returns the latest tail);
   - `limit`: Maximum number of entries (default 500, capped at 2000).
+- **Response**: `entries` (matched rows in ascending `seq` order), `seq` (newest sequence ID issued by the server), `next_since` (resumable cursor for the next poll, equal to the last returned row's `seq` when paginated), and `generation` (instance token that changes on each server start so clients detect restarts even if sequence IDs catch up).
 
   Each entry keeps the ingress and egress context of the request. `method` / `path` / `ingress_protocol` describe what the client actually called; `client_ip` / `user_agent` identify the source; `model` is the logical name the client requested, while `upstream_model` is the name actually sent after route renaming and `upstream_protocol` is the selected relay's protocol. `request_bytes` and `bytes` are the upstream request size and client response size respectively. `prompt_tokens` / `completion_tokens` / `cost_usd` come from usage the upstream reported and the locally configured prices; they are 0 for media or protocols that report no usage. `cache_status` is present only when the local response cache participated, as `hit` or `miss`.
 

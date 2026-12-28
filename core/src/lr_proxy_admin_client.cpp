@@ -324,6 +324,10 @@ AdminLogs fetchLogs(std::string_view base_url, std::uint64_t since, std::size_t 
     }
     out.reachable = true;
     out.seq = parsed.value("seq", std::uint64_t{0});
+    out.next_since = parsed.value("next_since", out.seq);
+    if (const auto gen = parsed.find("generation"); gen != parsed.end() && gen->is_string()) {
+        out.generation = gen->get<std::string>();
+    }
 
     if (const auto it = parsed.find("entries"); it != parsed.end() && it->is_array()) {
         for (const auto &item : *it) {

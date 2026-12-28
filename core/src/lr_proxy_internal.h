@@ -423,6 +423,7 @@ struct ProxyServer::Impl {
     std::map<std::string, ModelStat, std::less<>> model_stats;
     std::map<std::string, LatencyWindow, std::less<>> latency_windows;
     LogRing log;
+    std::string log_generation;
     std::uint64_t total_requests = 0;
     std::uint64_t total_success = 0;
     std::uint64_t total_failure = 0;

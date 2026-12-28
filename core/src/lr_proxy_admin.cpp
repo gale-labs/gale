@@ -464,10 +464,16 @@ srv.Get(admin + "/logs", [this](const h::Request &req, h::Response &res) {
     }
     std::vector<LogEntry> rows;
     std::uint64_t head_seq = 0;
+    std::uint64_t next_since = since;
+    std::string generation;
     {
         std::scoped_lock lock{telemetry_mutex};
         rows = log.since(since, limit);
         head_seq = log.next_seq > 0 ? log.next_seq - 1 : 0;
+        next_since = !rows.empty()
+                         ? rows.back().seq
+                         : (since == 0 || head_seq < since ? head_seq : since);
+        generation = log_generation;
     }
     json entries = json::array();
     for (const auto &entry : rows) {
@@ -476,6 +482,8 @@ srv.Get(admin + "/logs", [this](const h::Request &req, h::Response &res) {
     json root = json::object();
     root["entries"] = std::move(entries);
     root["seq"] = head_seq;
+    root["next_since"] = next_since;
+    root["generation"] = generation;
     res.status = 200;
     res.set_content(dumpJson(root), "application/json");
 });

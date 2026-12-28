@@ -116,6 +116,7 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
     auto selected_log = UseState<std::size_t>(std::numeric_limits<std::size_t>::max());
     auto log_detail = UseState(LogDetail{});
     auto log_seq = UseState<std::uint64_t>(0);
+    auto log_generation = UseState(std::string{});
     auto drafts = UseState(SettingDrafts{});
     auto saving = UseState(false);
     auto cache_confirm = UseState(false);
@@ -168,6 +169,10 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                     if (config.status == 200) plugin_page_list = parsePage(1, config.status, config.body).plugin_pages;
                 }
                 publish(loaded);
+                if (index == 3 && loaded.valid) {
+                    log_generation = loaded.log_generation;
+                    log_seq = nextLogCursor(0, loaded);
+                }
                 data = std::move(loaded);
                 busy = false;
             });
@@ -245,20 +250,28 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
             while (true) {
                 co_await Delay(std::chrono::seconds(3));
                 if (busy.Get()) continue;
-                const std::uint64_t since = lastLogSeq(data->logs);
+                const std::uint64_t since = std::max(log_seq.Get(), lastLogSeq(data->logs));
                 Reply reply = co_await send(*http, credential, HttpMethod::Get,
                                             logsPath(since));
                 if (!reply.reachable() || reply.status != 200) continue;
                 PageData fresh = parsePage(3, reply.status, reply.body);
                 if (!fresh.valid) continue;
-                if (shouldResetLogsFromServerSeq(since, fresh) && fresh.logs.empty()) {
-                    Reply tail_reply = co_await send(*http, credential, HttpMethod::Get, logsPath(0));
-                    if (!tail_reply.reachable() || tail_reply.status != 200) continue;
-                    PageData tail = parsePage(3, tail_reply.status, tail_reply.body);
-                    if (!tail.valid) continue;
-                    data.Update([&tail](PageData &state) { state.logs = std::move(tail.logs); });
-                    log_seq = lastLogSeq(data->logs);
-                    continue;
+                if (shouldResetLogsPoll(log_generation.Get(), since, fresh)) {
+                    const bool gen_changed = !log_generation->empty() && !fresh.log_generation.empty() &&
+                                             fresh.log_generation != log_generation.Get();
+                    if (gen_changed || fresh.logs.empty()) {
+                        Reply tail_reply = co_await send(*http, credential, HttpMethod::Get, logsPath(0));
+                        if (!tail_reply.reachable() || tail_reply.status != 200) continue;
+                        PageData tail = parsePage(3, tail_reply.status, tail_reply.body);
+                        if (!tail.valid) continue;
+                        data.Update([&tail](PageData &state) { state.logs = std::move(tail.logs); });
+                        log_generation = tail.log_generation;
+                        log_seq = nextLogCursor(0, tail);
+                        continue;
+                    }
+                }
+                if (log_generation->empty() && !fresh.log_generation.empty()) {
+                    log_generation = fresh.log_generation;
                 }
                 // A page whose seqs are all behind what is held means the
                 // gateway restarted and began numbering again; `appendLogs`
@@ -267,7 +280,7 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                 data.Update([&incoming](PageData &state) {
                     state.logs = appendLogs(std::move(state.logs), incoming, 200);
                 });
-                log_seq = lastLogSeq(data->logs);
+                log_seq = nextLogCursor(since, fresh);
             }
         });
         return [job] { job.Cancel(); };
