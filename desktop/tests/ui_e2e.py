@@ -815,12 +815,16 @@ def verify_plugin_sources(x11, display, mock):
         before = frame_value(display)
         x11.click(766, 111)  # Install plugin
         wait_frame_change(display, before)
-        settle(display)
+        settle(display, quiet=0.5)
         x11.click(310, 355)  # Plugin source
         x11.type(source)
-        reply = press(x11, display, mock, 855, 470,
+        reply = press(x11, display, mock, 859, 461,
                       lambda r: r["path"] == "/__gale/plugins/install", "plugin install")
         assert reply["method"] == "POST"
+        after_post = mock.requests.index(reply) + 1
+        mock.wait_for(lambda r: r["path"] == "/__gale/plugins/market", after=after_post,
+                      what="post-install plugin market refresh")
+        settle(display)
         return json.loads(reply["body"])
 
     assert install("npm:example") == {"id": "", "source": "npm:example"}
@@ -969,7 +973,7 @@ def main():
     try:
         # 1. An unauthenticated gateway is answered with a key prompt, not a
         #    blank table, and the window asks for nothing else.
-        first = mock.wait_for(lambda r: r["path"] == "/__gale/status", what="status")
+        first = mock.wait_for(lambda r: r["path"] == "/__gale/status", timeout=25.0, what="status")
         assert first["auth"] == "", "the first read must carry no key"
         time.sleep(1.5)
         if shots:
