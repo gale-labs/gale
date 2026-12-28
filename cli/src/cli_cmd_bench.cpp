@@ -38,6 +38,7 @@ struct BenchRow {
     std::string provider;
     std::string upstreamModel;
     int runs = 0;
+    int succeeded = 0;
     int failures = 0;
     int lastStatus = 0;
     double latencyMin = 0.0;
@@ -84,20 +85,25 @@ BenchRow runBench(const gale::ProviderConfig &provider, const gale::Candidate &c
             continue;
         }
         row.lastStatus = result.status;
-        total_latency += result.latency_ms;
-        if (row.latencyMin == 0.0 || result.latency_ms < row.latencyMin) {
-            row.latencyMin = result.latency_ms;
-        }
         gale::ProviderStat usage;
         gale::ProxyServer::accumulateUsage(result.body, usage);
         row.promptTokens += usage.tokens_prompt;
         row.completionTokens += usage.tokens_completion;
         if (result.status < 200 || result.status >= 300) {
             ++row.failures;
+            if (row.error.empty()) {
+                row.error = std::format("HTTP {}", result.status);
+            }
+            continue;
+        }
+        ++row.succeeded;
+        total_latency += result.latency_ms;
+        if (row.latencyMin == 0.0 || result.latency_ms < row.latencyMin) {
+            row.latencyMin = result.latency_ms;
         }
     }
-    if (row.runs > 0) {
-        row.latencyAvg = total_latency / static_cast<double>(row.runs);
+    if (row.succeeded > 0) {
+        row.latencyAvg = total_latency / static_cast<double>(row.succeeded);
     }
     const auto [p_in, p_out] = provider.pricesFor(opts.model);
     row.cost = gale::estimateCost(p_in, p_out, row.promptTokens,
@@ -129,17 +135,32 @@ void runBench(Context &ctx, const BenchOptions &opts) {
         return;
     }
 
+    // Warn to stderr before emitting either output format so operators using
+    // --json still see that billable upstream requests are sent, while keeping
+    // stdout clean JSON.
+    if (!ctx.quiet) {
+        std::cout.flush();
+        printWarn(std::format("sending {} real request(s) per relay for `{}` — this costs money on "
+                              "every account it touches",
+                              opts.runs, opts.model));
+    }
+
     if (ctx.json) {
         json rows = json::array();
+        bool any_succeeded = false;
         for (const auto &candidate : chain) {
             const gale::ProviderConfig *provider = config.provider(candidate.provider);
             if (provider == nullptr) {
                 continue;
             }
             const BenchRow row = runBench(*provider, candidate, opts);
+            if (row.succeeded > 0) {
+                any_succeeded = true;
+            }
             rows.push_back({{"provider", row.provider},
                             {"upstream_model", row.upstreamModel},
                             {"runs", row.runs},
+                            {"succeeded", row.succeeded},
                             {"failures", row.failures},
                             {"status", row.lastStatus},
                             {"latency_ms_min", row.latencyMin},
@@ -151,15 +172,12 @@ void runBench(Context &ctx, const BenchOptions &opts) {
         }
         const json summary{{"model", opts.model}, {"runs", opts.runs}, {"results", rows}};
         std::println("{}", dumpJson(summary, 2));
+        if (!any_succeeded) {
+            ctx.exitCode = kExitFail;
+        }
         return;
     }
 
-    // stdout is block-buffered once it is a pipe or a file, so without this the
-    // warning (stderr) would land after the table it is warning about.
-    std::cout.flush();
-    printWarn(std::format("sending {} real request(s) per relay for `{}` — this costs money on "
-                          "every account it touches",
-                          opts.runs, opts.model));
     std::cout.flush();
     Table table;
     table.column(gale::i18n::tr("RELAY"));
@@ -170,23 +188,29 @@ void runBench(Context &ctx, const BenchOptions &opts) {
     table.column(gale::i18n::tr("COST"), Align::Right);
 
     std::vector<BenchRow> rows;
+    bool any_succeeded = false;
     for (const auto &candidate : chain) {
         const gale::ProviderConfig *provider = config.provider(candidate.provider);
         if (provider == nullptr) {
             continue;
         }
         BenchRow row = runBench(*provider, candidate, opts);
-        const bool ok = row.failures == 0 && row.lastStatus >= 200 && row.lastStatus < 300;
+        if (row.succeeded > 0) {
+            any_succeeded = true;
+        }
+        const bool any_ok = row.succeeded > 0;
+        const bool all_ok = row.failures == 0 && any_ok;
+        const std::string status_text = all_ok
+            ? std::to_string(row.lastStatus)
+            : (any_ok ? std::format("{} ({}/{} ok)", row.lastStatus, row.succeeded, row.runs)
+                      : (row.error.empty() ? std::format("{} failed", row.failures) : row.error));
         table.row({row.provider + (row.upstreamModel != opts.model
                                        ? std::format(" → {}", row.upstreamModel)
                                        : std::string{}),
-                   ok ? colorStatus(row.lastStatus, std::to_string(row.lastStatus))
-                      : colorStatus(row.lastStatus,
-                                    row.error.empty() ? std::format("{} failed", row.failures)
-                                                      : row.error),
-                   ok ? gale::humanMillis(row.latencyAvg) : "—",
-                   ok ? gale::humanMillis(row.latencyMin) : "—",
-                   ok ? gale::humanTokens(row.promptTokens + row.completionTokens) : "—",
+                   colorStatus(all_ok ? row.lastStatus : (any_ok ? 0 : row.lastStatus), status_text),
+                   any_ok ? gale::humanMillis(row.latencyAvg) : "—",
+                   any_ok ? gale::humanMillis(row.latencyMin) : "—",
+                   any_ok ? gale::humanTokens(row.promptTokens + row.completionTokens) : "—",
                    row.cost > 0.0 ? std::format("${:.4f}", row.cost) : "—"});
         rows.push_back(std::move(row));
     }
@@ -194,8 +218,9 @@ void runBench(Context &ctx, const BenchOptions &opts) {
 
     // The two questions the table is for, answered in one line each.
     const auto fastest = std::ranges::min_element(rows, [](const BenchRow &a, const BenchRow &b) {
-        if (a.failures > 0) return false;
-        if (b.failures > 0) return true;
+        if (a.succeeded == 0) return false;
+        if (b.succeeded == 0) return true;
+        if ((a.failures > 0) != (b.failures > 0)) return a.failures == 0;
         return a.latencyAvg < b.latencyAvg;
     });
     const auto cheapest = std::ranges::min_element(rows, [](const BenchRow &a, const BenchRow &b) {
@@ -203,9 +228,12 @@ void runBench(Context &ctx, const BenchOptions &opts) {
         if (b.cost <= 0.0) return true;
         return a.cost < b.cost;
     });
-    if (fastest != rows.end() && fastest->failures == 0) {
+    if (fastest != rows.end() && fastest->succeeded > 0) {
         printInfo(std::format("fastest: {} ({})", fastest->provider,
                               gale::humanMillis(fastest->latencyAvg)));
+    }
+    if (!any_succeeded) {
+        ctx.exitCode = kExitFail;
     }
     if (cheapest != rows.end() && cheapest->cost > 0.0) {
         printInfo(std::format("cheapest here: {} (${:.4f})", cheapest->provider, cheapest->cost));

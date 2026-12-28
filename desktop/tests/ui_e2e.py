@@ -735,12 +735,15 @@ def start_display():
     return process, f":{number}"
 
 
-def window_env(display):
+def window_env(display, lang, state_dir):
     """The application's environment: X11 only, on the private display."""
     env = dict(os.environ)
     env["DISPLAY"] = display
     env["GDK_BACKEND"] = "x11"
     env["GALE_NO_UPDATE_CHECK"] = "1"
+    env["GALE_LANG"] = lang
+    env["GALE_CONFIG"] = str(Path(state_dir) / "config.json")
+    env["GALE_STATE_DIR"] = str(Path(state_dir) / "state")
     env.pop("WAYLAND_DISPLAY", None)
     return env
 
@@ -952,7 +955,9 @@ def main():
     port = server.server_port
 
     display_process, display = start_display()
-    env = window_env(display)
+    state_dir = tempfile.TemporaryDirectory(prefix="gale-ui-e2e-")
+    lang = "en" if args.harness_config_only else "zh"
+    env = window_env(display, lang, state_dir.name)
     harness_dir = tempfile.TemporaryDirectory(prefix="gale-harness-e2e-") if args.harness_config_only else None
     original_models = '{"providers":{"existing":{"models":[{"id":"keep-me"}]}}}\n'
     if harness_dir:
@@ -974,19 +979,30 @@ def main():
         #    key is never sent anywhere else.
         x11 = X11(display)
         print(f"window at {x11.origin}")
+        connect_mark = len(mock.requests)
         x11.click(580, 430)          # the key field
         x11.type(mock.key)
-        time.sleep(0.2)
+        settle(display, quiet=0.35, timeout=5.0)
         if shots:
             screenshot(display, os.path.join(shots, "02-key-entered.png"))
         before_connect = frame_value(display)
         x11.click(580, 480)          # Connect
         authed = mock.wait_for(lambda r: r["auth"] == f"Bearer {mock.key}",
-                               what="authorized read")
+                               after=connect_mark, what="authorized read")
         assert authed["path"] == "/__gale/status", authed["path"]
-        models = mock.wait_for(lambda r: r["path"] == "/v1/models", what="model catalog")
+        models = mock.wait_for(lambda r: r["path"] == "/v1/models",
+                               after=connect_mark, what="model catalog")
         assert models["auth"] == authed["auth"], "the model read carries the gateway key"
+        mock.wait_for(lambda r: r["path"] == "/__gale/config",
+                      after=connect_mark, what="initial overview config")
         wait_frame_change(display, before_connect)
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline and badge_color(display) not in BADGE_OK:
+            time.sleep(0.2)
+        assert badge_color(display) in BADGE_OK, (
+            f"connecting never replaced key prompt with online overview badge; "
+            f"saw {badge_color(display)}"
+        )
         settle(display)
         assert_no_fallback_paint(display, "simple overview")
         if shots:
@@ -1032,14 +1048,21 @@ def main():
             x11.click(742, 522)
             mock.wait_for(lambda r: r["path"] == "/__gale/config" and r["method"] == "GET",
                           after=mark, what="harness preview")
+            # Dialog{} renders in its own window, so main-window `settle` alone can
+            # return before the expanded dialog lays out the Apply button at y=565.
+            time.sleep(0.4)
             settle(display)
             assert models_path.read_text() == original_models
             if shots:
                 screenshot(display, os.path.join(shots, "harness-preview.png"))
-            x11.click(853, 565)
-            deadline = time.monotonic() + 10
-            while models_path.read_text() == original_models and time.monotonic() < deadline:
-                time.sleep(0.2)
+            for _ in range(3):
+                x11.click(853, 565)
+                deadline = time.monotonic() + 5.0
+                while models_path.read_text() == original_models and time.monotonic() < deadline:
+                    time.sleep(0.2)
+                if models_path.read_text() != original_models:
+                    break
+            assert models_path.read_text() != original_models, "Apply to file never updated models.json"
             updated = json.loads(models_path.read_text())
             assert updated["providers"]["existing"]["models"][0]["id"] == "keep-me"
             gale = updated["providers"]["gale"]
@@ -1529,11 +1552,14 @@ def main():
             window.wait(timeout=5)
         except subprocess.TimeoutExpired:
             window.kill()
+            window.wait(timeout=5)
         server.shutdown()
         if harness_dir:
             harness_dir.cleanup()
+        state_dir.cleanup()
         if display_process:
             display_process.kill()
+            display_process.wait(timeout=5)
 
 
 if __name__ == "__main__":

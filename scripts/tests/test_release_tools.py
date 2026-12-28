@@ -179,6 +179,75 @@ class ReleaseTools(unittest.TestCase):
         ci = (ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8')
         self.assertNotIn("-name 'gale*'", ci)
 
+    def test_linux_installer_stages_and_rolls_back_on_broken_desktop_package(self):
+        if os.name == 'nt' or os.uname().sysname != 'Linux':
+            self.skipTest('Linux shell installer staging check runs on Linux')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dist = root / 'dist'
+            dist.mkdir()
+            prefix = root / 'prefix'
+            bin_dir = prefix / 'bin'
+            app_dir = prefix / 'lib' / 'gale'
+            bin_dir.mkdir(parents=True)
+            app_dir.mkdir(parents=True)
+            (bin_dir / 'gale').write_text('#!/bin/sh\necho old-cli\n', encoding='utf-8')
+            (bin_dir / 'gale').chmod(0o755)
+            (app_dir / 'gale-desktop').write_text('#!/bin/sh\necho old-desktop\n', encoding='utf-8')
+            (app_dir / 'gale-desktop').chmod(0o755)
+            (app_dir / 'keep-marker').write_text('previous-install', encoding='utf-8')
+
+            def write_tarball(desktop_exit_code: int, extra_file: str):
+                pkg = root / f'pkg-{desktop_exit_code}'
+                pkg.mkdir(parents=True)
+                (pkg / 'gale').write_text('#!/bin/sh\necho new-cli\n', encoding='utf-8')
+                (pkg / 'gale').chmod(0o755)
+                (pkg / 'gale-desktop').write_text(
+                    f'#!/bin/sh\necho new-desktop\nexit {desktop_exit_code}\n', encoding='utf-8'
+                )
+                (pkg / 'gale-desktop').chmod(0o755)
+                (pkg / 'gale.desktop.in').write_text('[Desktop Entry]\nExec=@EXEC@\nIcon=@ICON@\n', encoding='utf-8')
+                (pkg / extra_file).write_text('marker', encoding='utf-8')
+                arch = os.uname().machine
+                platform = 'linux-x86_64' if arch in ('x86_64', 'amd64') else f'linux-{arch}'
+                tar_path = dist / f'gale-{platform}.tar.gz'
+                with tarfile.open(tar_path, 'w:gz') as tar:
+                    for item in pkg.iterdir():
+                        tar.add(item, arcname=f'gale/{item.name}')
+                (dist / f'gale-{platform}.tar.gz.sha256').write_text(
+                    hashlib.sha256(tar_path.read_bytes()).hexdigest() + f'  {tar_path.name}\n',
+                    encoding='utf-8',
+                )
+
+            env = os.environ | {
+                'HOME': str(root / 'home'),
+                'XDG_DATA_HOME': str(root / 'xdg'),
+                'GALE_RELEASE_BASE': str(dist),
+            }
+            # 1. A broken desktop launcher must abort BEFORE clobbering the old install.
+            write_tarball(1, 'broken-marker')
+            fail_run = subprocess.run(
+                ['bash', str(ROOT / 'scripts/install.sh'), '--prefix', str(prefix)],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(fail_run.returncode, 0)
+            self.assertTrue((app_dir / 'keep-marker').is_file())
+            self.assertIn('old-cli', (bin_dir / 'gale').read_text(encoding='utf-8'))
+            self.assertFalse(list((prefix / 'lib').glob('gale.new.*')))
+            self.assertFalse((root / 'xdg/applications/gale.desktop').exists())
+
+            # 2. A healthy archive replaces cleanly and drops dropped legacy files.
+            write_tarball(0, 'healthy-marker')
+            ok_run = subprocess.run(
+                ['bash', str(ROOT / 'scripts/install.sh'), '--prefix', str(prefix)],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(ok_run.returncode, 0, ok_run.stderr)
+            self.assertTrue((app_dir / 'healthy-marker').is_file())
+            self.assertFalse((app_dir / 'keep-marker').exists())
+            self.assertIn('new-cli', (bin_dir / 'gale').read_text(encoding='utf-8'))
+            self.assertTrue((root / 'xdg/applications/gale.desktop').is_file())
+
 
 if __name__ == '__main__':
     unittest.main()

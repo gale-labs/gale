@@ -93,7 +93,14 @@ if [ "$UNINSTALL" -eq 1 ]; then
 fi
 
 TMP_DIR="$(mktemp -d)"
-cleanup() { rm -rf "$TMP_DIR"; }
+APP_STAGING=""
+APP_BACKUP=""
+BIN_STAGING=""
+cleanup() {
+    rm -rf "$TMP_DIR"
+    [ -n "$APP_STAGING" ] && rm -rf "$APP_STAGING" || true
+    [ -n "$BIN_STAGING" ] && rm -rf "$BIN_STAGING" || true
+}
 trap cleanup EXIT
 
 # The Linux archive is the unit of distribution: it carries the CLI, the
@@ -177,26 +184,51 @@ if [ ! -w "$PREFIX" ] 2>/dev/null && [ ! -w "$parent" ] 2>/dev/null; then
     need_root "installing into $PREFIX"
 fi
 mkdir -p "$BIN_DIR"
-install -m 0755 "$SOURCE_BINARY" "$TARGET"
-echo "Installed $TARGET"
-
 if [ "$INSTALL_DESKTOP" -eq 1 ] && [ "$OS" = "Linux" ]; then
     # The whole package moves: the launcher finds its private loader, libc and
     # resources relative to itself, so the desktop binary alone would not run.
-    # An existing install is replaced in place rather than merged, so a file
-    # this version dropped does not survive into the next one.
+    # Stage beside the destination and verify it launches before replacing an
+    # existing install, rolling back if either move fails.
     [ -n "$PACKAGE_ROOT" ] || die "internal: no package root to install from"
-    rm -rf "$APP_DIR"
-    mkdir -p "$(dirname "$APP_DIR")"
-    cp -a "$PACKAGE_ROOT" "$APP_DIR"
+    APP_PARENT="$(dirname "$APP_DIR")"
+    mkdir -p "$APP_PARENT"
+    APP_STAGING="${APP_DIR}.new.$$"
+    APP_BACKUP="${APP_DIR}.bak.$$"
+    BIN_STAGING="${TARGET}.new.$$"
+    rm -rf "$APP_STAGING" "$APP_BACKUP" "$BIN_STAGING"
+    cp -a "$PACKAGE_ROOT" "$APP_STAGING" || die "cannot stage desktop app into $APP_STAGING"
+    if [ ! -x "$APP_STAGING/gale-desktop" ] || ! "$APP_STAGING/gale-desktop" --help >/dev/null 2>&1; then
+        die "staged desktop app at $APP_STAGING/gale-desktop failed smoke check"
+    fi
+    install -m 0755 "$SOURCE_BINARY" "$BIN_STAGING" || die "cannot stage CLI binary"
+
+    had_existing=0
+    if [ -e "$APP_DIR" ]; then
+        mv "$APP_DIR" "$APP_BACKUP" || die "cannot move existing desktop app aside"
+        had_existing=1
+    fi
+    if ! mv "$APP_STAGING" "$APP_DIR"; then
+        [ "$had_existing" -eq 1 ] && mv "$APP_BACKUP" "$APP_DIR" 2>/dev/null || true
+        die "cannot publish desktop app to $APP_DIR"
+    fi
+    APP_STAGING=""
+    if ! mv -f "$BIN_STAGING" "$TARGET"; then
+        rm -rf "$APP_DIR" 2>/dev/null || true
+        [ "$had_existing" -eq 1 ] && mv "$APP_BACKUP" "$APP_DIR" 2>/dev/null || true
+        die "cannot publish CLI binary to $TARGET"
+    fi
+    BIN_STAGING=""
+    [ "$had_existing" -eq 1 ] && rm -rf "$APP_BACKUP" || true
+    APP_BACKUP=""
+    echo "Installed $TARGET"
     echo "Installed desktop app in $APP_DIR"
 
-    if [ -f "$PACKAGE_ROOT/gale.desktop.in" ] && mkdir -p "$MENU_DIR" 2>/dev/null; then
+    if [ -f "$APP_DIR/gale.desktop.in" ] && mkdir -p "$MENU_DIR" 2>/dev/null; then
         # Paths are filled in here, not baked into the archive: the tarball is
         # extracted wherever the user put it.
         sed -e "s|@EXEC@|$APP_DIR/gale-desktop|" \
             -e "s|@ICON@|$APP_DIR/assets/gale.png|" \
-            "$PACKAGE_ROOT/gale.desktop.in" > "$MENU_ENTRY"
+            "$APP_DIR/gale.desktop.in" > "$MENU_ENTRY"
         chmod 0644 "$MENU_ENTRY"
         command -v update-desktop-database >/dev/null 2>&1 && \
             update-desktop-database "$MENU_DIR" 2>/dev/null || true
@@ -204,6 +236,12 @@ if [ "$INSTALL_DESKTOP" -eq 1 ] && [ "$OS" = "Linux" ]; then
     else
         echo "warning: no menu entry was written; start $APP_DIR/gale-desktop yourself" >&2
     fi
+else
+    BIN_STAGING="${TARGET}.new.$$"
+    install -m 0755 "$SOURCE_BINARY" "$BIN_STAGING"
+    mv -f "$BIN_STAGING" "$TARGET"
+    BIN_STAGING=""
+    echo "Installed $TARGET"
 fi
 
 if [ "$INSTALL_SERVICE" -eq 0 ]; then

@@ -3,11 +3,13 @@
 import argparse
 import hashlib
 import http.client
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import time
 
 
@@ -104,7 +106,75 @@ def main():
                 config.write_text('{broken')
                 run('serve', '--port', '0', code=3)
                 assert config.read_text() == '{broken'
-                print('CLI first-run, dynamic-port, provider presets, key preservation and shutdown: PASS')
+
+                # `bench` must warn to stderr in JSON mode, average latency over succeeded runs only,
+                # ignore fast HTTP errors in minimum latency, and exit non-zero when all runs fail.
+                calls = {'n': 0}
+
+                class BenchHandler(BaseHTTPRequestHandler):
+                    def do_POST(self):
+                        length = int(self.headers.get('Content-Length') or 0)
+                        _ = self.rfile.read(length) if length else b''
+                        calls['n'] += 1
+                        idx = calls['n']
+                        if idx in (1, 3):
+                            self.send_response(500)
+                            self.send_header('Content-Type', 'application/json')
+                            self.end_headers()
+                            self.wfile.write(b'{"error":"upstream failed"}')
+                        else:
+                            time.sleep(0.03)
+                            self.send_response(200)
+                            self.send_header('Content-Type', 'application/json')
+                            self.end_headers()
+                            self.wfile.write(b'{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":3,"completion_tokens":1}}')
+
+                    def log_message(self, *a):
+                        pass
+
+                bench_srv = HTTPServer(('127.0.0.1', 0), BenchHandler)
+                threading.Thread(target=bench_srv.serve_forever, daemon=True).start()
+                try:
+                    bench_cfg = root / 'bench.json'
+                    bench_cfg.write_text(json.dumps({
+                        'schema': 3,
+                        'providers': [{
+                            'id': 'flaky',
+                            'base_url': f'http://127.0.0.1:{bench_srv.server_port}/v1',
+                            'models': ['m'],
+                        }],
+                        'routes': [],
+                    }), encoding='utf-8')
+                    bench_reply = subprocess.run(
+                        [str(binary), '--config', str(bench_cfg), '--json', 'bench', '--model', 'm', '--runs', '4'],
+                        env=env, capture_output=True, text=True, timeout=20,
+                    )
+                    assert bench_reply.returncode == 0, (bench_reply.returncode, bench_reply.stderr, bench_reply.stdout)
+                    assert 'costs money' in bench_reply.stderr, bench_reply.stderr
+                    bench_doc = json.loads(bench_reply.stdout)
+                    row = bench_doc['results'][0]
+                    assert row['runs'] == 4 and row['succeeded'] == 2 and row['failures'] == 2, row
+                    assert row['latency_ms_min'] >= 20.0 and row['latency_ms_avg'] >= 20.0, row
+
+                    fail_cfg = root / 'bench_fail.json'
+                    fail_cfg.write_text(json.dumps({
+                        'schema': 3,
+                        'providers': [{
+                            'id': 'dead',
+                            'base_url': 'http://127.0.0.1:1/v1',
+                            'models': ['m'],
+                        }],
+                        'routes': [],
+                    }), encoding='utf-8')
+                    fail_reply = subprocess.run(
+                        [str(binary), '--config', str(fail_cfg), '--json', 'bench', '--model', 'm', '--runs', '1'],
+                        env=env, capture_output=True, text=True, timeout=20,
+                    )
+                    assert fail_reply.returncode == 1, (fail_reply.returncode, fail_reply.stdout, fail_reply.stderr)
+                finally:
+                    bench_srv.shutdown()
+
+                print('CLI first-run, dynamic-port, provider presets, bench accuracy, key preservation and shutdown: PASS')
             finally:
                 if process is not None and process.poll() is None:
                     process.terminate()

@@ -109,7 +109,7 @@ jobs:
             ~/.mcpp/xpkgs
             ~/.mcpp/git
             ~/.mcpp/indices
-          key: mcpp-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock') }}
+          key: mcpp-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock', 'build-support/**') }}
           restore-keys: |
             mcpp-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-
 
@@ -131,9 +131,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target
-          key: target-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock', 'shared/**', 'core/src/**', 'cli/src/**', 'desktop/src/**', 'core/tests/**', 'cli/tests/**', 'desktop/tests/**') }}
+          key: target-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock', '**/build.mcpp', 'build-support/**', 'shared/**', 'core/src/**', 'cli/src/**', 'desktop/src/**', 'core/tests/**', 'cli/tests/**', 'desktop/tests/**') }}
           restore-keys: |
-            target-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock') }}
+            target-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock', '**/build.mcpp', 'build-support/**') }}
             target-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-
 
       # ninja decides staleness by mtime, and `actions/checkout` stamps every
@@ -310,6 +310,13 @@ jobs:
 
       - name: Test cli
         run: mcpp test -p cli
+
+      - name: Test desktop logic
+        run: mcpp test -p desktop
+
+      - name: CLI harness merge smoke test
+        timeout-minutes: 3
+        run: python3 cli/tests/harness_smoke.py "$(python3 scripts/find_program.py)"
 
       - name: CLI first-run and dynamic-port regressions
         timeout-minutes: 3
