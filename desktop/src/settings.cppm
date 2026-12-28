@@ -22,7 +22,8 @@ export using SettingDrafts = std::map<std::string, std::string>;
 
 export [[huxerui::composable]]
 View ConfigDocumentCard(std::string document, State<std::string> key, State<bool> open,
-                        std::function<void()> on_saved, bool modal = true) {
+                        std::function<void()> on_saved, bool modal = true,
+                        std::function<void()> on_conflict = {}) {
     std::string initial_error;
     auto text = UseState(TextEditingValue::FromText(configImport(document, initial_error)));
     auto error = UseState(std::move(initial_error));
@@ -107,6 +108,9 @@ View ConfigDocumentCard(std::string document, State<std::string> key, State<bool
                     if (!reply.ok()) {
                         error = reply.reachable() ? formatSaveReply(reply.status, reply.body)
                                                   : reply.transport_error;
+                        if (reply.status == 409 && on_conflict) {
+                            on_conflict();
+                        }
                         co_return;
                     }
                     open = false;
@@ -120,7 +124,8 @@ View ConfigDocumentCard(std::string document, State<std::string> key, State<bool
 
 export [[huxerui::composable]]
 View SettingRow(const Setting &setting, State<PageData> data, State<SettingDrafts> drafts,
-                State<std::string> key, std::function<void()> on_committed) {
+                State<std::string> key, std::function<void()> on_committed,
+                std::function<void()> on_conflict = {}) {
     auto http = UseService<HttpClient>();
     auto busy = UseState(false);
     auto error = UseState(std::string{});
@@ -150,6 +155,9 @@ View SettingRow(const Setting &setting, State<PageData> data, State<SettingDraft
             if (!reply.ok()) {
                 error = reply.reachable() ? formatSaveReply(reply.status, reply.body)
                                           : reply.transport_error;
+                if (reply.status == 409 && on_conflict) {
+                    on_conflict();
+                }
                 co_return;
             }
             on_committed();
@@ -392,7 +400,8 @@ View SettingFileRow(const Setting &setting, State<SettingDrafts> drafts) {
 export [[huxerui::composable]]
 View SettingCard(SettingsSection section, State<PageData> data, State<SettingDrafts> drafts,
                  State<std::string> key, std::function<void()> on_committed,
-                 bool include_circuit = false, Label title = {}) {
+                 bool include_circuit = false, Label title = {},
+                 std::function<void()> on_conflict = {}) {
     Views rows;
     for (const auto &setting : data->settings) {
         if (setting.key == "api_key" || setting.key == "tls_cert_file" ||
@@ -415,7 +424,7 @@ View SettingCard(SettingsSection section, State<PageData> data, State<SettingDra
             }
             copy.choices = std::move(choices);
         }
-        rows.Add(SettingRow(copy, data, drafts, key, on_committed).Key(copy.key));
+        rows.Add(SettingRow(copy, data, drafts, key, on_committed, on_conflict).Key(copy.key));
     }
     const Label heading = title.en == nullptr ? settingsSectionLabel(section) : title;
     return Card(Column {

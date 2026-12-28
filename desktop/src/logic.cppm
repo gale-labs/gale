@@ -191,6 +191,8 @@ using lrdesktop::settingsSectionForIssue;
 using lrdesktop::settingsSectionLabel;
 using lrdesktop::settingsSectionOfKey;
 using lrdesktop::shouldAutoCheckUpdates;
+using lrdesktop::shouldPauseOverviewPoll;
+using lrdesktop::shouldResetLogsFromServerSeq;
 using lrdesktop::suggestRelay;
 using lrdesktop::switchTargetKind;
 using lrdesktop::targetKind;

@@ -644,6 +644,9 @@ struct PageData {
     // The config file cannot be written on this deployment, so Save is refused
     // before it is sent.
     bool config_read_only = false;
+    bool has_log_seq = false;
+    std::uint64_t log_seq = 0;
+    std::string stale_error;
 };
 
 // Which of the three states the sidebar's gateway card reports. It answers
@@ -1467,6 +1470,10 @@ inline PageData parsePage(std::size_t page, int status, std::string_view body) {
         }
         // Newest first, without asking the gateway for a second page.
         std::ranges::reverse(out.logs);
+        if (const auto seq = root.find("seq"); seq != root.end() && seq->is_number_unsigned()) {
+            out.has_log_seq = true;
+            out.log_seq = seq->get<std::uint64_t>();
+        }
         out.valid = true;
         return out;
     }
@@ -1924,6 +1931,19 @@ inline std::vector<LogLine> appendLogs(std::vector<LogLine> existing,
         existing.erase(existing.begin() + static_cast<std::ptrdiff_t>(capacity), existing.end());
     }
     return existing;
+}
+
+// When the gateway restarts cleanly its log cursor moves back below `since`,
+// returning an empty incremental page with a smaller `seq`. Refetch the tail
+// instead of polling past the end of the restarted ring forever.
+inline bool shouldResetLogsFromServerSeq(std::uint64_t requested_since, const PageData &poll) {
+    return requested_since > 0 && poll.valid && poll.has_log_seq && poll.log_seq < requested_since;
+}
+
+// Auth challenges require user input, whereas transient disconnects should keep
+// polling so Overview recovers automatically when the gateway returns.
+inline bool shouldPauseOverviewPoll(const PageData &current) {
+    return current.status == 401 || current.status == 403;
 }
 
 inline LogTotals logTotals(const std::vector<LogLine> &logs) {
@@ -3337,7 +3357,11 @@ inline std::string putBody(std::string_view json) {
     }
     const auto nested = root.find("config");
     const Json &doc = (nested != root.end() && nested->is_object()) ? *nested : root;
-    return Json{{"config", doc}}.dump();
+    Json payload = {{"config", doc}};
+    if (const auto rev = root.find("revision"); rev != root.end() && rev->is_number_unsigned()) {
+        payload["expected_revision"] = *rev;
+    }
+    return payload.dump();
 }
 
 // A file import must never turn a parse failure into an empty configuration.
@@ -3380,7 +3404,18 @@ inline std::string formatSaveReply(int status, std::string_view body) {
                 return std::format("{} · {}", tr({"Save refused", "保存被拒绝"}), first);
             }
         }
-        const std::string message = detail::text(root, "message");
+        std::string message = detail::text(root, "message");
+        std::string code;
+        if (const auto err = root.find("error"); err != root.end() && err->is_object()) {
+            if (message.empty()) {
+                message = detail::text(*err, "message");
+            }
+            code = detail::text(*err, "code");
+        }
+        if (status == 409 && code == "config_conflict") {
+            return std::string{tr({"Config changed elsewhere — reloaded latest version; please retry",
+                                   "配置已在别处修改，已重新加载最新配置，请重试"})};
+        }
         if (!message.empty()) {
             return std::format("{} · {}", tr({"Save refused", "保存被拒绝"}), message);
         }

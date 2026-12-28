@@ -282,6 +282,7 @@ struct RequestContext {
     bool stream = false;
     double started = 0.0;
     AppConfig config;
+    std::uint64_t config_revision = 1;
     std::shared_ptr<detail::JsRequest> js;
     inline json jsContext() const {
         const auto &proto = ingress_protocol;
@@ -372,6 +373,7 @@ struct ProxyServer::Impl {
     // Serializes validation and publication of config changes with plugin removal.
     std::mutex config_write_mutex;
     AppConfig config;
+    std::uint64_t config_revision = 1;
     // Actual transport is separate from the next-start settings in config.
     ServerConfig bound_server;
     std::string config_path;
@@ -469,6 +471,8 @@ struct ProxyServer::Impl {
     bool otlp_write_failed = false;
 
     AppConfig snapshotConfig() const;
+    std::pair<AppConfig, std::uint64_t> snapshotConfigRevision() const;
+    std::uint64_t configRevision() const;
     std::string configPath() const;
     bool configWritable() const;
     void scheduleShutdown(ProxyServer *owner);

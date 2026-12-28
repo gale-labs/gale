@@ -336,6 +336,16 @@ AppConfig ProxyServer::Impl::snapshotConfig() const {
     return config;
 }
 
+std::pair<AppConfig, std::uint64_t> ProxyServer::Impl::snapshotConfigRevision() const {
+    std::scoped_lock lock{config_mutex};
+    return {config, config_revision};
+}
+
+std::uint64_t ProxyServer::Impl::configRevision() const {
+    std::scoped_lock lock{config_mutex};
+    return config_revision;
+}
+
 std::string ProxyServer::Impl::configPath() const {
     std::scoped_lock lock{config_mutex};
     return config_path;

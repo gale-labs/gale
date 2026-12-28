@@ -453,6 +453,7 @@ Neither the admin API nor the desktop console sends CORS headers; only the clien
   {
     "path": "/home/me/.config/gale/config.json",
     "exists": true,
+    "revision": 1,
     "config": { "server": { "...": "..." }, "providers": [ "..." ], "routes": [ "..." ] },
     "plugin_protocols": ["plugin:js-example-provider"],
     "validation": { "ok": false, "summary": "0 errors, 1 warning", "issues": [ "..." ] }
@@ -464,7 +465,8 @@ Neither the admin API nor the desktop console sends CORS headers; only the clien
 ### 10. Update & Persist Running Config
 
 - **Request**: `PUT /__gale/config`
-- **Request Body**: `{ "config": <AppConfig> }` or bare `<AppConfig>` object
+- **Request Body**: `{ "config": <AppConfig>, "expected_revision": <optional uint> }` or bare `<AppConfig>` object
+- **Optimistic Concurrency**: When `expected_revision` is supplied and no longer matches the gateway's current configuration revision, returns **409 Conflict** (`config_conflict`, with `error.current_revision`) without modifying memory or disk. Callers that omit `expected_revision` continue to overwrite directly.
 - **Validation & Atomicity**: Deserializes JSON, then runs semantic validation (`validate()`). If any errors occur, returns **422 Unprocessable Entity** and touches neither memory nor disk config.
 - **Secret Preservation Rules**:
   - An empty server or provider `api_key` preserves its stored value (safe round-trip from the redacted GET response). Providers match by ID;
@@ -473,7 +475,7 @@ Neither the admin API nor the desktop console sends CORS headers; only the clien
   - AWS fields follow the same blank-means-keep rule with `<field>_clear: true` for explicit removal. Blank authentication-header values keep the stored value case-insensitively; `headers_clear: ["Authorization"]` explicitly clears a value, and removing a header entry removes it. Provider IDs remain the identity used for preservation.
   - Environment references in provider header values are resolved only when sending upstream, on buffered, streaming and probe paths; saves preserve the reference text.
 - **Persistence**: When started with a config path, saves atomically using temporary-file-and-rename and calls `updateConfig()`; when running without a config path, updates memory only and returns `"saved": false`.
-- **Response**: `{"ok": true, "saved": true, "path": "...", "summary": "...", "issues": [...]}`
+- **Response**: `{"ok": true, "saved": true, "revision": 2, "path": "...", "summary": "...", "issues": [...]}`
 
 ### 11. Manage JavaScript plugins
 

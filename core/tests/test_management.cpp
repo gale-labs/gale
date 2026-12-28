@@ -126,6 +126,68 @@ int main() {
             const auto invalid = client.Post("/__gale/probe",
                 R"({"base_url":"http://127.0.0.1:0","protocol":"gemini"})", "application/json");
             LR_CHECK_MSG(invalid && invalid->status == 422, "invalid inline probe was not rejected");
+
+            LR_GROUP("optimistic config revisions prevent stale overwrites and logs keep a consistent cursor");
+            const auto initialCfgRes = client.Get("/__gale/config");
+            LR_CHECK_MSG(initialCfgRes && initialCfgRes->status == 200, "GET /__gale/config failed");
+            if (initialCfgRes && initialCfgRes->status == 200) {
+                const json get1 = json::parse(initialCfgRes->body, nullptr, false);
+                LR_CHECK_MSG(get1.is_object() && get1.contains("revision") && get1["revision"].is_number_unsigned(),
+                             initialCfgRes->body);
+                const std::uint64_t rev1 = get1.value("revision", std::uint64_t{0});
+                LR_CHECK(rev1 >= 1);
+
+                // First writer wins cleanly with expected_revision == rev1 while preserving redacted secret.
+                json firstDoc = get1["config"];
+                firstDoc["server"]["log_capacity"] = 250;
+                const auto put1 = client.Put("/__gale/config",
+                                             json{{"config", firstDoc}, {"expected_revision", rev1}}.dump(),
+                                             "application/json");
+                LR_CHECK_MSG(put1 && put1->status == 200, put1 ? put1->body : "put1 failed");
+                const json put1Body = json::parse(put1->body, nullptr, false);
+                const std::uint64_t rev2 = put1Body.value("revision", std::uint64_t{0});
+                LR_CHECK_MSG(rev2 > rev1, put1->body);
+                LR_CHECK_EQ(proxy.config().server.log_capacity, 250);
+                LR_CHECK_EQ(proxy.config().providers.front().api_key, std::string{"stored-secret"});
+
+                // Competing stale writer holding rev1 gets 409 Conflict and cannot revert log_capacity.
+                json staleDoc = get1["config"];
+                staleDoc["server"]["log_capacity"] = 999;
+                const auto stalePut = client.Put("/__gale/config",
+                                                 json{{"config", staleDoc}, {"expected_revision", rev1}}.dump(),
+                                                 "application/json");
+                LR_CHECK_MSG(stalePut && stalePut->status == 409,
+                             stalePut ? std::format("status={}", stalePut->status) : "stalePut failed");
+                const json staleBody = json::parse(stalePut->body, nullptr, false);
+                LR_CHECK_MSG(staleBody.contains("error") &&
+                                 staleBody["error"].value("code", "") == "config_conflict" &&
+                                 staleBody["error"].value("current_revision", std::uint64_t{0}) == rev2,
+                             stalePut->body);
+                LR_CHECK_EQ(proxy.config().server.log_capacity, 250);
+                LR_CHECK_EQ(proxy.config().providers.front().api_key, std::string{"stored-secret"});
+
+                // Callers omitting expected_revision remain backwards-compatible.
+                staleDoc["server"]["log_capacity"] = 300;
+                const auto unguardedPut = client.Put("/__gale/config", json{{"config", staleDoc}}.dump(),
+                                                     "application/json");
+                LR_CHECK_MSG(unguardedPut && unguardedPut->status == 200,
+                             unguardedPut ? unguardedPut->body : "unguardedPut failed");
+                LR_CHECK_EQ(proxy.config().server.log_capacity, 300);
+            }
+
+            const auto logsRes = client.Get("/__gale/logs?since=0&limit=50");
+            LR_CHECK_MSG(logsRes && logsRes->status == 200, "GET /__gale/logs failed");
+            if (logsRes && logsRes->status == 200) {
+                const json logsJson = json::parse(logsRes->body, nullptr, false);
+                LR_CHECK_MSG(logsJson.is_object() && logsJson.contains("entries") &&
+                                 logsJson["entries"].is_array() && !logsJson["entries"].empty() &&
+                                 logsJson.contains("seq") && logsJson["seq"].is_number_unsigned(),
+                             logsRes->body);
+                if (logsJson["entries"].is_array() && !logsJson["entries"].empty()) {
+                    const std::uint64_t tailSeq = logsJson["entries"].back().value("seq", std::uint64_t{0});
+                    LR_CHECK(tailSeq <= logsJson["seq"].get<std::uint64_t>());
+                }
+            }
             proxy.stop();
         }
     }

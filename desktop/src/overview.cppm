@@ -942,6 +942,16 @@ View OverviewPage(const PageData &data, State<std::string> key, State<bool> toke
     const Overview &overview = data.overview;
     auto details = UseState(false);
     const std::string tokens = humanTokens(overview.tokens_prompt + overview.tokens_completion);
+    View stale_banner = data.stale_error.empty()
+                            ? View{}
+                            : View{TonalCard(
+                                  Row {
+                                      BadgePill(tr({"Connection lost — reconnecting...",
+                                                    "与网关连接断开，正在重连…"}),
+                                                ToneRole::Error, true),
+                                      Caption(std::string{data.stale_error}).With(Grow()),
+                                  }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
+                                  false)};
     View header = Row {
         SectionTitle(details.Get() ? tr({"Live telemetry", "实时遥测"})
                                    : tr({"Quick start", "快捷工作台"}),
@@ -958,6 +968,7 @@ View OverviewPage(const PageData &data, State<std::string> key, State<bool> toke
     if (!details.Get()) {
         return ScrollView {
             Column {
+                stale_banner,
                 std::move(header),
                 OnboardingCard(overview, navigate),
                 Row {
@@ -977,6 +988,7 @@ View OverviewPage(const PageData &data, State<std::string> key, State<bool> toke
                                    static_cast<double>(overview.total_requests);
     return ScrollView {
         Column {
+            stale_banner,
             std::move(header),
             Row {
                 StatTile(tr({"Total requests", "总请求数"}),

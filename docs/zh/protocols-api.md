@@ -454,6 +454,7 @@ curl http://127.0.0.1:8787/v1/images/generations \
   {
     "path": "/home/me/.config/gale/config.json",
     "exists": true,
+    "revision": 1,
     "config": { "server": { "...": "..." }, "providers": [ "..." ], "routes": [ "..." ] },
     "plugin_protocols": ["plugin:js-example-provider"],
     "validation": { "ok": false, "summary": "0 errors, 1 warning", "issues": [ "..." ] }
@@ -465,7 +466,8 @@ curl http://127.0.0.1:8787/v1/images/generations \
 ### 10. 更新运行配置与持久化
 
 - **请求**：`PUT /__gale/config`
-- **请求体**：`{ "config": <AppConfig> }` 或裸 `<AppConfig>` 对象
+- **请求体**：`{ "config": <AppConfig>, "expected_revision": <可选非负整数> }` 或裸 `<AppConfig>` 对象
+- **乐观并发校验**：若提供 `expected_revision` 且与网关当前配置修订号不一致，则直接返回 **409 Conflict**（错误码 `config_conflict`，附带 `error.current_revision`），不修改内存或磁盘配置；未携带该字段的调用方保持兼容直接覆盖。
 - **校验与原子性**：先执行 JSON 反序列化，再执行语义校验（`validate()`）。若存在任何 `error` 级别错误，返回 **422 Unprocessable Entity**，且不改动内存和磁盘配置。
 - **密钥保留规则**：
   - 服务器或中转站的 `api_key` 为空字符串：自动保留已保存的密钥（支持将脱敏 GET 的结果安全原样回传）。中转站按 ID 匹配；
@@ -474,7 +476,7 @@ curl http://127.0.0.1:8787/v1/images/generations \
   - AWS 字段同样遵循空值保留规则，以 `<字段>_clear: true` 显式清空。鉴权请求头的空值按名称忽略大小写保留原值，`headers_clear: ["Authorization"]` 显式清空其值，删除请求头条目则移除该请求头。保留凭据仍以中转站 ID 为身份依据。
   - 中转站请求头值中的环境变量引用仅在缓冲、流式及探测路径向上游发包时解析；保存始终保留原始引用文本。
 - **持久化**：有配置文件路径时使用临时文件重命名原子落盘，并调用 `updateConfig()`；无路径时仅更新内存并返回 `"saved": false`。
-- **响应**：`{"ok": true, "saved": true, "path": "...", "summary": "...", "issues": [...]}`
+- **响应**：`{"ok": true, "saved": true, "revision": 2, "path": "...", "summary": "...", "issues": [...]}`
 
 ### 11. JavaScript 插件管理
 

@@ -210,6 +210,7 @@ void ProxyServer::Impl::applyConfig(const AppConfig &config) {
     {
         std::scoped_lock lock{config_mutex};
         this->config = config;
+        ++config_revision;
     }
     router.setConfig(config);
     upstream_limiter.setConfig(config);

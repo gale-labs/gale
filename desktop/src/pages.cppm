@@ -186,10 +186,24 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                 if (index != 0) co_return;
                 while (true) {
                     co_await Delay(std::chrono::milliseconds(2500));
-                    if (busy.Get()) continue;
-                    if (!data->error.empty() || data->status == 401) continue;
+                    if (busy.Get() || shouldPauseOverviewPoll(data.Get())) continue;
                     PageData fresh = co_await loadPage(*http, credential, 0);
-                    if (!fresh.error.empty() || !fresh.valid) continue;
+                    if (!fresh.error.empty()) {
+                        if (data->valid) {
+                            gateway = GatewayState::Offline;
+                            data.Update([&fresh](PageData &state) { state.stale_error = fresh.error; });
+                        } else {
+                            publish(fresh);
+                            data = fresh;
+                        }
+                        continue;
+                    }
+                    if (!fresh.valid) {
+                        publish(fresh);
+                        data = fresh;
+                        continue;
+                    }
+                    fresh.stale_error.clear();
                     publish(fresh);
                     data = fresh;
                     uptime_boost = 0.0;
@@ -208,7 +222,9 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                 if (index != 0) co_return;
                 while (true) {
                     co_await Delay(std::chrono::seconds(1));
-                    if (!data->overview.running) continue;
+                    if (!data->overview.running || !data->error.empty() || !data->stale_error.empty()) {
+                        continue;
+                    }
                     uptime_boost = uptime_boost.Get() + 1.0;
                 }
             });
@@ -235,6 +251,15 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                 if (!reply.reachable() || reply.status != 200) continue;
                 PageData fresh = parsePage(3, reply.status, reply.body);
                 if (!fresh.valid) continue;
+                if (shouldResetLogsFromServerSeq(since, fresh) && fresh.logs.empty()) {
+                    Reply tail_reply = co_await send(*http, credential, HttpMethod::Get, logsPath(0));
+                    if (!tail_reply.reachable() || tail_reply.status != 200) continue;
+                    PageData tail = parsePage(3, tail_reply.status, tail_reply.body);
+                    if (!tail.valid) continue;
+                    data.Update([&tail](PageData &state) { state.logs = std::move(tail.logs); });
+                    log_seq = lastLogSeq(data->logs);
+                    continue;
+                }
                 // A page whose seqs are all behind what is held means the
                 // gateway restarted and began numbering again; `appendLogs`
                 // replaces the ring in that case instead of appending.
@@ -281,8 +306,11 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                 toast.Show(tr({"Saved", "已保存"}));
                 ++revision;
             } else {
-                toast.Show(reply.reachable() ? std::format("{} · {}", reply.status, reply.body)
+                toast.Show(reply.reachable() ? formatSaveReply(reply.status, reply.body)
                                              : reply.transport_error);
+                if (reply.status == 409) {
+                    ++revision;
+                }
             }
         });
     };
@@ -337,7 +365,8 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                                                                .provider = plugin_id,
                                                                .account = relay_id,
                                                                .id = "starting-" + relay_id};
-                                          })
+                                          },
+                                          refresh)
                                  .Key(provider.id)
                                  .With(Grow()));
                 }
@@ -390,7 +419,7 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
             for (const std::size_t position : visible_routes) {
                 const Route &route = data->routes[position];
                 wall.Add(RouteCard(route, position, data.Get(), key, route_edit, route_removal,
-                                   saved)
+                                   saved, refresh)
                              .Key(route.model));
             }
             body = Column {
@@ -768,7 +797,7 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                 Views connection;
                 for (const std::string_view field_key : {"host", "port", "reload_on_change"}) {
                     if (const Setting *setting = find_setting(field_key)) {
-                        connection.Add(SettingRow(*setting, data, drafts, key, saved)
+                        connection.Add(SettingRow(*setting, data, drafts, key, saved, refresh)
                                            .Key(std::string{field_key}));
                     }
                 }
@@ -805,13 +834,13 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                                    .With(Spacing(14.0F), CrossAlign(CrossAxisAlignment::Stretch));
             } else if (current_section == SettingsSection::Routing) {
                 section_body = Column {
-                    SettingCard(SettingsSection::Routing, data, drafts, key, saved, false),
+                    SettingCard(SettingsSection::Routing, data, drafts, key, saved, false, {}, refresh),
                     SettingCard(SettingsSection::Routing, data, drafts, key, saved, true,
-                                {"Circuit breaker", "熔断器"}),
+                                {"Circuit breaker", "熔断器"}, refresh),
                 }.With(Spacing(14.0F), CrossAlign(CrossAxisAlignment::Stretch));
             } else if (current_section == SettingsSection::Cache) {
                 section_body = Column {
-                    SettingCard(SettingsSection::Cache, data, drafts, key, saved),
+                    SettingCard(SettingsSection::Cache, data, drafts, key, saved, false, {}, refresh),
                     Card(Column {
                         SectionTitle(tr({"Cache action", "缓存操作"}),
                                      std::format("{} {}",
@@ -864,12 +893,12 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                 }.With(Spacing(14.0F), CrossAlign(CrossAxisAlignment::Stretch));
             } else if (current_section == SettingsSection::Telemetry) {
                 section_body = SettingCard(SettingsSection::Telemetry, data, drafts,
-                                           key, saved);
+                                           key, saved, false, {}, refresh);
             } else if (current_section == SettingsSection::Updates) {
                 section_body = Column {
                     UpdatesPanel(update_state.Get(), nullptr, data, drafts, key, saved,
                                  on_check_update, on_install_update),
-                    SettingCard(SettingsSection::Updates, data, drafts, key, saved),
+                    SettingCard(SettingsSection::Updates, data, drafts, key, saved, false, {}, refresh),
                 }.With(Spacing(14.0F), CrossAlign(CrossAxisAlignment::Stretch));
             } else {
                 section_body = Column {
@@ -882,7 +911,7 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                             : BadgePill(tr({"Writable", "可写"}), ToneRole::Ok, true),
                     }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch))),
                     PluginPanelRows("settings", data.Get(), key, options_edit),
-                    ConfigDocumentCard(data->config_json, key, config_open, saved, false),
+                    ConfigDocumentCard(data->config_json, key, config_open, saved, false, refresh),
                 }.With(Spacing(14.0F), CrossAlign(CrossAxisAlignment::Stretch));
             }
 
@@ -994,7 +1023,7 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                     return View{};
                 }
                 return RemoveProviderCard(provider_removal.Get(), data.Get(), key, provider_removal,
-                                          saved);
+                                          saved, refresh);
             },
             .on_dismiss_request = [=] { provider_removal = ProviderRemoval{}; },
         })
@@ -1004,7 +1033,8 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                 if (!route_removal->open) {
                     return View{};
                 }
-                return RemoveRouteCard(route_removal.Get(), data.Get(), key, route_removal, saved);
+                return RemoveRouteCard(route_removal.Get(), data.Get(), key, route_removal, saved,
+                                       refresh);
             },
             .on_dismiss_request = [=] { route_removal = RouteRemoval{}; },
         })
@@ -1036,7 +1066,7 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
         .With(Dialog{
             .visible = config_open.Get(),
             .content = [=]() -> View {
-                return ConfigDocumentCard(data->config_json, key, config_open, saved);
+                return ConfigDocumentCard(data->config_json, key, config_open, saved, true, refresh);
             },
             .on_dismiss_request = [=] { config_open = false; },
         })
@@ -1051,7 +1081,7 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                         std::numeric_limits<std::size_t>::max()) {
                     return View{};
                 }
-                return EditProviderCard(edit->creating, data.Get(), key, edit, saved);
+                return EditProviderCard(edit->creating, data.Get(), key, edit, saved, refresh);
             },
             .on_dismiss_request = [=] {
                 edit.Update([](ProviderEditor &state) { state.open = false; });
@@ -1065,7 +1095,7 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                     return View{};
                 }
                 return EditRouteCard(route_edit->index, route_edit->creating, data.Get(), key,
-                                     route_edit, saved);
+                                     route_edit, saved, refresh);
             },
             .on_dismiss_request = [=] {
                 route_edit.Update([](RouteEditor &state) { state.open = false; });
@@ -1095,7 +1125,7 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
         })
         .With(Dialog{
             .visible = mapping_open.Get(),
-            .content = [=]() -> View { return MappingCard(data.Get(), key, mapping, mapping_open, saved); },
+            .content = [=]() -> View { return MappingCard(data.Get(), key, mapping, mapping_open, saved, refresh); },
             .on_dismiss_request = [=] { mapping_open = false; },
         })
         .With(Dialog{

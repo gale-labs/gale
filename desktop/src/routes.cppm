@@ -23,7 +23,8 @@ export struct RouteRemoval {
 
 export [[huxerui::composable]]
 View EditRouteCard(std::size_t index, bool creating, PageData data, State<std::string> key,
-                   State<RouteEditor> editor, std::function<void()> on_saved) {
+                   State<RouteEditor> editor, std::function<void()> on_saved,
+                   std::function<void()> on_conflict = {}) {
     auto http = UseService<HttpClient>();
     auto busy = UseState(false);
     auto error = UseState(std::string{});
@@ -295,6 +296,9 @@ View EditRouteCard(std::size_t index, bool creating, PageData data, State<std::s
                         if (!reply.ok()) {
                             error = reply.reachable() ? formatSaveReply(reply.status, reply.body)
                                                       : reply.transport_error;
+                            if (reply.status == 409 && on_conflict) {
+                                on_conflict();
+                            }
                             co_return;
                         }
                         editor.Update([](RouteEditor &state) { state.open = false; });
@@ -373,7 +377,7 @@ View HopStep(const RouteTarget &hop, std::size_t number, PageData data) {
 export [[huxerui::composable]]
 View RouteCard(const Route &route, std::size_t index, PageData data, State<std::string> key,
                State<RouteEditor> editor, State<RouteRemoval> removal,
-               std::function<void()> on_changed) {
+               std::function<void()> on_changed, std::function<void()> on_conflict = {}) {
     const ThemeSpec &theme = UseTheme();
     auto http = UseService<HttpClient>();
     auto busy = UseState(false);
@@ -431,6 +435,9 @@ View RouteCard(const Route &route, std::size_t index, PageData data, State<std::
             if (!reply.ok()) {
                 report = reply.reachable() ? formatSaveReply(reply.status, reply.body)
                                            : reply.transport_error;
+                if (reply.status == 409 && on_conflict) {
+                    on_conflict();
+                }
                 co_return;
             }
             on_changed();
@@ -577,7 +584,8 @@ View RouteCard(const Route &route, std::size_t index, PageData data, State<std::
 
 export [[huxerui::composable]]
 View RemoveRouteCard(RouteRemoval target, PageData data, State<std::string> key,
-                     State<RouteRemoval> removal, std::function<void()> on_removed) {
+                     State<RouteRemoval> removal, std::function<void()> on_removed,
+                     std::function<void()> on_conflict = {}) {
     auto http = UseService<HttpClient>();
     auto busy = UseState(false);
     auto error = UseState(std::string{});
@@ -634,6 +642,9 @@ View RemoveRouteCard(RouteRemoval target, PageData data, State<std::string> key,
                             if (!reply.ok()) {
                                 error = reply.reachable() ? formatSaveReply(reply.status, reply.body)
                                                           : reply.transport_error;
+                                if (reply.status == 409 && on_conflict) {
+                                    on_conflict();
+                                }
                                 co_return;
                             }
                             removal = RouteRemoval{};

@@ -63,7 +63,8 @@ export [[huxerui::composable]]
 View ProviderCard(const Provider &provider, std::size_t index, PageData data,
                   State<std::string> key, State<ProviderEditor> editor,
                   State<ProviderRemoval> removal, std::function<void()> on_changed,
-                  std::function<void(std::string, std::string)> on_login = {}) {
+                  std::function<void(std::string, std::string)> on_login = {},
+                  std::function<void()> on_conflict = {}) {
     const ThemeSpec &theme = UseTheme();
     auto http = UseService<HttpClient>();
     const auto clipboard = UseApplication().Clipboard();
@@ -101,6 +102,9 @@ View ProviderCard(const Provider &provider, std::size_t index, PageData data,
             if (!reply.ok()) {
                 probe = reply.reachable() ? formatSaveReply(reply.status, reply.body)
                                           : reply.transport_error;
+                if (reply.status == 409 && on_conflict) {
+                    on_conflict();
+                }
                 co_return;
             }
             on_changed();
@@ -246,7 +250,8 @@ View ProviderCard(const Provider &provider, std::size_t index, PageData data,
 // models stop answering.
 export [[huxerui::composable]]
 View RemoveProviderCard(ProviderRemoval target, PageData data, State<std::string> key,
-                        State<ProviderRemoval> removal, std::function<void()> on_removed) {
+                        State<ProviderRemoval> removal, std::function<void()> on_removed,
+                        std::function<void()> on_conflict = {}) {
     auto http = UseService<HttpClient>();
     auto busy = UseState(false);
     auto error = UseState(std::string{});
@@ -294,6 +299,9 @@ View RemoveProviderCard(ProviderRemoval target, PageData data, State<std::string
                             if (!reply.ok()) {
                                 error = reply.reachable() ? formatSaveReply(reply.status, reply.body)
                                                           : reply.transport_error;
+                                if (reply.status == 409 && on_conflict) {
+                                    on_conflict();
+                                }
                                 co_return;
                             }
                             removal = ProviderRemoval{};
@@ -377,7 +385,8 @@ struct ProviderDiscovery {
 
 export [[huxerui::composable]]
 View EditProviderCard(bool creating, PageData data, State<std::string> key,
-                      State<ProviderEditor> editor, std::function<void()> on_saved) {
+                      State<ProviderEditor> editor, std::function<void()> on_saved,
+                      std::function<void()> on_conflict = {}) {
     auto http = UseService<HttpClient>();
     auto picker = UseService<FilePicker>();
     auto busy = UseState(false);
@@ -1011,6 +1020,9 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                         if (!reply.ok()) {
                             error = reply.reachable() ? formatSaveReply(reply.status, reply.body)
                                                       : reply.transport_error;
+                            if (reply.status == 409 && on_conflict) {
+                                on_conflict();
+                            }
                             co_return;
                         }
                         editor.Update([](ProviderEditor &state) { state.open = false; });
@@ -1172,7 +1184,8 @@ View MappingProposalRow(const MappingProposal &proposal, State<MappingPreview> m
 
 export [[huxerui::composable]]
 View MappingCard(PageData data, State<std::string> key, State<MappingPreview> mapping,
-                 State<bool> mapping_open, std::function<void()> on_saved) {
+                 State<bool> mapping_open, std::function<void()> on_saved,
+                 std::function<void()> on_conflict = {}) {
     auto http = UseService<HttpClient>();
     auto busy = UseState(false);
     auto error = UseState(std::string{});
@@ -1329,6 +1342,9 @@ View MappingCard(PageData data, State<std::string> key, State<MappingPreview> ma
                         if (!reply.ok()) {
                             error = reply.reachable() ? formatSaveReply(reply.status, reply.body)
                                                       : reply.transport_error;
+                            if (reply.status == 409 && on_conflict) {
+                                on_conflict();
+                            }
                             co_return;
                         }
                         mapping_open = false;

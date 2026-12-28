@@ -2328,5 +2328,44 @@ int main() {
         LR_CHECK_EQ(small_plan.visible_count, std::size_t{5});
         LR_CHECK(!small_plan.truncated);
     }
+
+    LR_GROUP("optimistic revisions, log cursor restart detection, and overview polling policy");
+    {
+        const auto with_rev = R"({"path":"/tmp/c.json","exists":true,"revision":7,"config":{"server":{"port":8787},"providers":[],"routes":[]}})";
+        std::string edit_err;
+        const std::string mutated = setSetting(with_rev, "port", "8788", edit_err);
+        LR_CHECK_MSG(edit_err.empty(), edit_err);
+        const Json put_doc = Json::parse(putBody(mutated));
+        LR_CHECK_EQ(put_doc.value("expected_revision", std::uint64_t{0}), std::uint64_t{7});
+        LR_CHECK_EQ(put_doc["config"]["server"].value("port", 0), 8788);
+        LR_CHECK_MSG(!Json::parse(putBody(providerDocument())).contains("expected_revision"),
+                     "legacy GET responses without revision omit expected_revision");
+
+        LR_CHECK_EQ(formatSaveReply(409, R"({"error":{"code":"config_conflict","message":"configuration changed"}})"),
+                    std::string{"Config changed elsewhere — reloaded latest version; please retry"});
+        LR_CHECK_EQ(formatSaveReply(500, R"({"error":{"code":"write_failed","message":"disk full"}})"),
+                    std::string{"Save refused · disk full"});
+
+        // Logs cursor reset when gateway restarts (empty page whose seq < client's lastLogSeq).
+        const PageData restarted_empty = parsePage(3, 200, R"({"entries":[],"seq":2})");
+        LR_CHECK(restarted_empty.valid);
+        LR_CHECK(restarted_empty.has_log_seq);
+        LR_CHECK_EQ(restarted_empty.log_seq, std::uint64_t{2});
+        LR_CHECK(shouldResetLogsFromServerSeq(50, restarted_empty));
+        LR_CHECK(!shouldResetLogsFromServerSeq(0, restarted_empty));
+        LR_CHECK(!shouldResetLogsFromServerSeq(2, restarted_empty));
+
+        const PageData legacy_no_seq = parsePage(3, 200, R"({"entries":[]})");
+        LR_CHECK(!legacy_no_seq.has_log_seq);
+        LR_CHECK(!shouldResetLogsFromServerSeq(50, legacy_no_seq));
+
+        // Overview polling pauses on auth challenge and keeps running when disconnected.
+        PageData offline_page;
+        offline_page.error = "connection refused";
+        LR_CHECK(!shouldPauseOverviewPoll(offline_page));
+        PageData auth_page;
+        auth_page.status = 401;
+        LR_CHECK(shouldPauseOverviewPoll(auth_page));
+    }
     return LR_SUMMARY("desktop console logic");
 }

@@ -8,6 +8,7 @@ import std;
 import nlohmann.json;
 
 #include "lr_proxy_internal.h"
+#include "lr_log_json.h"
 
 namespace gale {
 using namespace proxy_detail;
@@ -234,7 +235,7 @@ void ProxyServer::Impl::registerAdminRoutes(ProxyServer &owner) {
 // leaves the machine: it is blanked and labelled, while a `${VAR}` reference
 // passes through untouched — it names a variable, not a key.
 srv.Get(admin + "/config", [this](const h::Request &, h::Response &res) {
-    const AppConfig cfg = snapshotConfig();
+    const auto [cfg, cfg_revision] = snapshotConfigRevision();
     json doc = json::parse(toJsonString(cfg), nullptr, false);
     if (doc.is_discarded() || !doc.is_object()) {
         doc = json::object();
@@ -271,6 +272,7 @@ srv.Get(admin + "/config", [this](const h::Request &, h::Response &res) {
     json root = json::object();
     root["path"] = path;
     root["exists"] = !path.empty() && std::filesystem::is_regular_file(pathFromUtf8(path), ec);
+    root["revision"] = cfg_revision;
     root["config"] = std::move(doc);
     root["validation"] = validationJson(validateActiveConfig(cfg));
     std::vector<std::string> protocols;
@@ -331,7 +333,29 @@ srv.Put(admin + "/config", [this](const h::Request &req, h::Response &res) {
     const auto nested = body.find("config");
     const json doc = (nested != body.end() && nested->is_object()) ? *nested : body;
 
-    const AppConfig current = snapshotConfig();
+    const auto [current, current_revision] = snapshotConfigRevision();
+    if (const auto expected = body.find("expected_revision");
+        expected != body.end() && !expected->is_null()) {
+        std::uint64_t expected_rev = 0;
+        if (expected->is_number_unsigned()) {
+            expected_rev = expected->get<std::uint64_t>();
+        } else if (expected->is_number_integer() && expected->get<long long>() >= 0) {
+            expected_rev = static_cast<std::uint64_t>(expected->get<long long>());
+        } else {
+            sendError(res, 400, "expected_revision must be a non-negative integer",
+                      "invalid_request", "bad_config_revision");
+            return;
+        }
+        if (expected_rev != current_revision) {
+            json conflict = errorBody("configuration changed since it was loaded; reload and retry",
+                                      "conflict", "config_conflict");
+            conflict["error"]["current_revision"] = current_revision;
+            res.status = 409;
+            res.set_content(dumpJson(conflict), "application/json");
+            return;
+        }
+    }
+
     auto parsed = appConfigFromJson(dumpJson(doc));
     if (!parsed) {
         sendError(res, 422, parsed.error(), "invalid_config", "config_invalid");
@@ -389,6 +413,7 @@ srv.Put(admin + "/config", [this](const h::Request &req, h::Response &res) {
     json root = validationJson(report);
     root["ok"] = true;
     root["saved"] = saved;
+    root["revision"] = configRevision();
     root["path"] = path;
     res.status = 200;
     res.set_content(dumpJson(root, 2), "application/json");
@@ -422,7 +447,7 @@ srv.Get(admin + "/metrics", [this, &owner](const h::Request &, h::Response &res)
     res.set_content(metricsText(owner.snapshot()), "text/plain; version=0.0.4; charset=utf-8");
 });
 
-srv.Get(admin + "/logs", [this, &owner](const h::Request &req, h::Response &res) {
+srv.Get(admin + "/logs", [this](const h::Request &req, h::Response &res) {
     std::uint64_t since = 0;
     std::size_t limit = 500;
     if (req.has_param("since")) {
@@ -437,21 +462,20 @@ srv.Get(admin + "/logs", [this, &owner](const h::Request &req, h::Response &res)
         } catch (...) {
         }
     }
+    std::vector<LogEntry> rows;
+    std::uint64_t head_seq = 0;
+    {
+        std::scoped_lock lock{telemetry_mutex};
+        rows = log.since(since, limit);
+        head_seq = log.next_seq > 0 ? log.next_seq - 1 : 0;
+    }
     json entries = json::array();
-    for (const auto &entry : owner.logsSince(since, limit)) {
-        if (auto parsed = json::parse(toJsonString(entry), nullptr, false);
-            !parsed.is_discarded()) {
-            entries.push_back(std::move(parsed));
-        }
+    for (const auto &entry : rows) {
+        entries.push_back(detail::logEntryToJson(entry));
     }
     json root = json::object();
     root["entries"] = std::move(entries);
-    // Read the cursor under the same lock that allocates it. The returned
-    // entries remain the client's advancement boundary when a page is full.
-    {
-        std::scoped_lock lock{telemetry_mutex};
-        root["seq"] = log.next_seq > 0 ? log.next_seq - 1 : 0;
-    }
+    root["seq"] = head_seq;
     res.status = 200;
     res.set_content(dumpJson(root), "application/json");
 });

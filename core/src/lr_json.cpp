@@ -20,6 +20,7 @@ import std;
 import nlohmann.json;
 
 #include "lr_dump.h"
+#include "lr_log_json.h"
 
 namespace gale {
 
@@ -731,7 +732,9 @@ std::string toJsonString(const ModelStat &stat) {
     return dumpJson(modelStatToJson(stat));
 }
 
-std::string toJsonString(const LogEntry &entry) {
+namespace detail {
+
+json logEntryToJson(const LogEntry &entry) {
     json node = json::object();
     node["seq"] = entry.seq;
     node["time_unix"] = entry.time_unix;
@@ -773,7 +776,13 @@ std::string toJsonString(const LogEntry &entry) {
     if (!entry.response_body.empty()) {
         node["response_body"] = entry.response_body;
     }
-    return dumpJson(node);
+    return node;
+}
+
+} // namespace detail
+
+std::string toJsonString(const LogEntry &entry) {
+    return dumpJson(detail::logEntryToJson(entry));
 }
 
 std::string toJsonString(const ProviderProbe &probe) {
