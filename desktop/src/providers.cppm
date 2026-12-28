@@ -2,7 +2,7 @@ export module gale.desktop.providers;
 import std;
 import huxerui;
 import gale.core;
-import gale.desktop.logic;
+import gale.desktop.logic_providers;
 import gale.desktop.kit;
 import gale.desktop.runtime;
 

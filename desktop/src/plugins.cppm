@@ -2,7 +2,7 @@ export module gale.desktop.plugins;
 import std;
 import huxerui;
 import gale.core;
-import gale.desktop.logic;
+import gale.desktop.logic_plugins;
 import gale.desktop.kit;
 import gale.desktop.runtime;
 
@@ -319,7 +319,7 @@ View PluginPanelRows(std::string slot, const PageData &data, State<std::string> 
                                 error = reply.transport_error;
                                 co_return;
                             }
-                            const PageData page = parsePage(4, reply.status, reply.body);
+                            const PageData page = parsePluginsPage(reply.status, reply.body);
                             const auto found = std::ranges::find_if(
                                 page.plugins, [&id](const Plugin &plugin) { return plugin.id == id; });
                             if (found == page.plugins.end() || !found->enabled ||

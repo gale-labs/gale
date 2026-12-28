@@ -1,11 +1,6 @@
 export module gale.desktop.update_runtime;
 import std;
-import huxerui;
 import gale.core;
-import gale.desktop.logic;
-
-using namespace huxerui;
-using namespace lrdesktop;
 
 // ── built-in self-update runtime ────────────────────────────────────────────
 //

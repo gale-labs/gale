@@ -5,6 +5,7 @@ import gale.core;
 import gale.desktop.logic;
 import gale.desktop.kit;
 import gale.desktop.runtime;
+import gale.desktop.page_loader;
 import gale.desktop.update_runtime;
 import gale.desktop.overview;
 import gale.desktop.logs;

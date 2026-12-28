@@ -19,7 +19,7 @@ import std;
 import huxerui;
 import gale.core;
 import gale.desktop.kit;
-import gale.desktop.logic;
+import gale.desktop.logic_runtime;
 import gale.desktop.runtime;
 import gale.desktop.update_runtime;
 import gale.desktop.pages;

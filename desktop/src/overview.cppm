@@ -3,7 +3,7 @@ import std;
 import huxerui;
 import gale.core;
 import gale.desktop.kit;
-import gale.desktop.logic;
+import gale.desktop.logic_overview;
 import gale.desktop.runtime;
 import tomlplusplus;
 import nlohmann.json;
@@ -702,14 +702,14 @@ View HarnessConfigCard(const Overview &overview, State<std::string> key, State<b
         tasks.Launch([=]() -> Task<void> {
             const auto reply = co_await send(*http, credential, HttpMethod::Get, "/config");
             busy = false;
-            const auto gateway = parsePage(1, reply.status, reply.body);
-            if (!reply.ok() || gateway.config_path.empty()) {
+            const std::string config_path = parseConfigPath(reply.status, reply.body);
+            if (!reply.ok() || config_path.empty()) {
                 error = std::string{tr({"Could not confirm the gateway configuration path.",
                                        "无法确认网关配置文件路径。"})};
                 co_return;
             }
             const auto next = gale_harness::prepare(client_id, destination, url, requested,
-                !credential.empty(), gale::pathFromUtf8(gateway.config_path), legacy_format);
+                !credential.empty(), gale::pathFromUtf8(config_path), legacy_format);
             if (!next) {
                 error = std::string{tr(harnessConfigError(next.error()))};
                 co_return;
