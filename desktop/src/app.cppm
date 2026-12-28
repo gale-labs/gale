@@ -12,12 +12,17 @@
 module;
 #include "console_logic.hpp"
 #include "tray_icon.hpp"
+#include <fstream>
+#include <sstream>
 
 export module gale.desktop;
 import std;
 import huxerui;
 import gale.core;
 import gale.desktop.kit;
+import tomlplusplus;
+
+#include "../../shared/harness_config.hpp"
 
 using namespace huxerui;
 using namespace lrdesktop;
@@ -1067,8 +1072,141 @@ View EndpointCard(std::string config_path) {
 
 // Quick-start card: the local URL plus a ready-to-paste snippet for the client
 // the user picked. Copy actions report through a toast.
+Label harnessConfigError(std::string_view error) {
+    if (error == "Choose a concrete Gale model ID")
+        return {"Choose a concrete Gale model ID", "请选择具体的 Gale 模型 ID"};
+    if (error == "Could not determine the harness configuration path")
+        return {"Could not determine the client file path", "无法确定客户端配置文件路径"};
+    if (error == "Choose a harness file separate from the Gale configuration")
+        return {"Choose a file separate from the Gale configuration", "请选择不同于 Gale 配置的文件"};
+    if (error == "Could not read the harness configuration")
+        return {"Could not read the client file", "无法读取客户端配置文件"};
+    if (error == "Invalid harness configuration. The file was left untouched.")
+        return {"Invalid client configuration. The file is unchanged.", "客户端配置无效，文件未修改。"};
+    if (error == "Could not back up the harness configuration")
+        return {"Could not back up the client file", "无法备份客户端配置文件"};
+    if (error == "The harness configuration changed while it was being read")
+        return {"The file changed. Check the changes again before applying.", "文件已变更，请重新检查后再应用。"};
+    return {"Could not save the client file", "无法保存客户端配置文件"};
+}
+
 [[huxerui::composable]]
-View QuickConnectCard(const Overview &overview) {
+View HarnessConfigCard(const Overview &overview, State<std::string> key, State<bool> open) {
+    constexpr std::array<std::string_view, 4> ids{"pi", "codex", "claude", "opencode"};
+    auto client = UseState<std::size_t>(0);
+    auto model = UseState(TextEditingValue::FromText(
+        overview.models_available.empty() ? "" : overview.models_available.front().id));
+    auto file = UseState(TextEditingValue::FromText(gale::pathToUtf8(
+        gale_harness::defaultHarnessPath(ids.front()))));
+    auto legacy = UseState(false);
+    auto plan = UseState(std::optional<gale_harness::Plan>{});
+    auto report = UseState(std::string{});
+    auto error = UseState(std::string{});
+    auto busy = UseState(false);
+    auto http = UseService<HttpClient>();
+    auto tasks = UseTaskScope();
+    const std::string credential = key;
+    const std::string url = consoleUrl(options.https, options.port);
+    const auto clear = [=] {
+        plan = std::nullopt;
+        report = std::string{};
+        error = std::string{};
+    };
+    const auto prepared = plan.Get();
+    const auto client_id = std::string{ids[client.Get()]};
+    const auto description = client_id == "codex" || client_id == "claude"
+        ? tr({"Sets Gale and this model as the current default.", "将 Gale 和此模型设为当前默认选项。"})
+        : tr({"Adds the model to your picker and preserves the current default.",
+              "将模型加入选择列表，保留当前默认选项。"});
+    const auto verify = [=] {
+        if (busy.Get()) return;
+        clear();
+        const std::string requested = gale::trim(model->text);
+        const std::string destination = gale::trim(file->text);
+        const bool legacy_format = client_id == "opencode" && legacy.Get();
+        busy = true;
+        tasks.Launch([=]() -> Task<void> {
+            const auto reply = co_await send(*http, credential, HttpMethod::Get, "/config");
+            busy = false;
+            const auto gateway = parsePage(1, reply.status, reply.body);
+            if (!reply.ok() || gateway.config_path.empty()) {
+                error = std::string{tr({"Could not confirm the gateway configuration path.",
+                                       "无法确认网关配置文件路径。"})};
+                co_return;
+            }
+            const auto next = gale_harness::prepare(client_id, destination, url, requested,
+                !credential.empty(), gale::pathFromUtf8(gateway.config_path), legacy_format);
+            if (!next) {
+                error = std::string{tr(harnessConfigError(next.error()))};
+                co_return;
+            }
+            plan = *next;
+        });
+    };
+
+    return DialogCard(Column {
+        SectionTitle(tr({"Configure coding clients", "配置编程客户端"}),
+                     tr({"Check the file before applying. Existing files are backed up.",
+                         "先检查文件再应用。覆盖前会备份已有文件。"})),
+        SegmentedButton({"Pi", "Codex", "Claude Code", "OpenCode"}, client.Get()).With(Enabled(!busy.Get())).OnChanged([=](std::size_t choice) {
+            if (choice >= ids.size() || choice == client.Get()) return;
+            client = choice;
+            file = TextEditingValue::FromText(gale::pathToUtf8(gale_harness::defaultHarnessPath(ids[choice])));
+            legacy = false;
+            clear();
+        }),
+        Caption(description),
+        TextField(model).Label(tr({"Model ID", "模型 ID"})).With(Enabled(!busy.Get()))
+            .OnChanged([=](const TextEditingValue &value) { model = value; clear(); }),
+        TextField(file).Label(tr({"Client configuration file", "客户端配置文件"})).With(Enabled(!busy.Get()))
+            .OnChanged([=](const TextEditingValue &value) { file = value; clear(); }),
+        client_id == "opencode"
+            ? View{Switch(tr({"Use OpenCode v1 format", "使用 OpenCode v1 格式"}), legacy.Get())
+                .With(Enabled(!busy.Get())).OnChanged([=](bool on) { legacy = on; clear(); })}
+            : View{},
+        prepared ? View{Column {
+            FactRow(tr({"File", "文件"}), gale::pathToUtf8(prepared->path)),
+            FactRow(tr({"Endpoint", "端点"}), client_id == "claude" ? url : url + "/v1"),
+            Caption(prepared->wouldChange()
+                ? prepared->exists ? tr({"Merge into the existing file", "合并到已有文件"})
+                                   : tr({"Create a new configuration file", "创建新的配置文件"})
+                : tr({"This file is up to date.", "此文件已是最新配置。"})),
+            prepared->exists && prepared->wouldChange()
+                ? Caption(tr({"Writing may reformat the file or remove comments. The backup keeps the original.",
+                              "写入可能重新排版或移除注释，备份保留原文。"})) : View{},
+        }.With(Spacing(5.0F), CrossAlign(CrossAxisAlignment::Stretch))} : View{},
+        credential.empty() ? View{} : Caption(client_id == "claude"
+            ? tr({"Set ANTHROPIC_AUTH_TOKEN in the client environment.", "请在客户端环境中设置 ANTHROPIC_AUTH_TOKEN。"})
+            : tr({"Set GALE_API_KEY in the client environment.", "请在客户端环境中设置 GALE_API_KEY。"})),
+        error->empty() ? View{} : ErrorText(error.Get()),
+        report->empty() ? View{} : Caption(report.Get()),
+        Row {
+            OutlinedBtn(Button(tr({"Close", "关闭"})).OnClick([=] { open = false; })),
+            Spacer().With(Grow()),
+            OutlinedBtn(Button(busy.Get() ? tr({"Checking…", "检查中…"}) : tr({"Check file", "检查文件"}))
+                .With(Enabled(!busy.Get() && !gale::trim(model->text).empty())).OnClick(verify)),
+            TonalBtn(Button(tr({"Apply to file", "写入文件"}))
+                .With(Enabled(!busy.Get() && prepared && prepared->wouldChange()))
+                .OnClick([=] {
+                    const auto ready = plan.Get();
+                    if (!ready || !ready->wouldChange() || busy.Get()) return;
+                    const auto saved = gale_harness::apply(*ready);
+                    clear();
+                    if (!saved) {
+                        error = std::string{tr(harnessConfigError(saved.error()))};
+                        return;
+                    }
+                    report = saved->backup.empty()
+                        ? std::string{tr({"Client file saved.", "客户端配置已保存。"})}
+                        : std::format("{} {}", tr({"Backup saved to", "备份已保存至"}),
+                                      gale::pathToUtf8(saved->backup));
+                }), true),
+        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
+    }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)));
+}
+
+[[huxerui::composable]]
+View QuickConnectCard(const Overview &overview, State<bool> harness_open) {
     const ThemeSpec &theme = UseTheme();
     const auto clipboard = UseApplication().Clipboard();
     auto toast = UseToast();
@@ -1082,9 +1220,13 @@ View QuickConnectCard(const Overview &overview) {
                                                       : "openai";
     const std::string snippet = clientConnectSnippet(kind, url, model);
     return Card(Column {
-        SectionTitle(tr({"Quick connect", "快速接入"}),
-                     tr({"Use this local URL in any OpenAI-compatible or Anthropic client",
-                         "在任意 OpenAI 兼容或 Anthropic 客户端中填入下方本地地址"})),
+        Row {
+            SectionTitle(tr({"Quick connect", "快速接入"}),
+                         tr({"Use this local URL in any OpenAI-compatible or Anthropic client",
+                             "在任意 OpenAI 兼容或 Anthropic 客户端中填入下方本地地址"})).With(Grow()),
+            OutlinedBtn(Button(tr({"Configure clients", "配置客户端"}))
+                .OnClick([=] { harness_open = true; })),
+        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Start)),
         Row {
             Row {
                 glyph(Ico::ExternalLink, 15.0F, theme.colors.on_primary_container),
@@ -1217,6 +1359,7 @@ View OnboardingCard(const Overview &overview, std::function<void(std::size_t)> n
 // Keep the monitoring dashboard available behind a single action.
 [[huxerui::composable]]
 View OverviewPage(const PageData &data, State<std::string> key, State<bool> token_open,
+                  State<bool> harness_open,
                   double uptime_boost, std::function<void(std::size_t)> navigate,
                   std::function<void(std::string)> on_logs) {
     const ThemeSpec &theme = UseTheme();
@@ -1242,7 +1385,7 @@ View OverviewPage(const PageData &data, State<std::string> key, State<bool> toke
                 std::move(header),
                 OnboardingCard(overview, navigate),
                 Row {
-                    QuickConnectCard(overview).With(Grow(3)),
+                    QuickConnectCard(overview, harness_open).With(Grow(3)),
                     GatewayPulseCard(overview, uptime_boost)
                         .With(Frame{.width = 268.0F}),
                 }.With(Spacing(16.0F), CrossAlign(CrossAxisAlignment::Start)),
@@ -5547,6 +5690,7 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
     auto revision = UseState(0);
     auto edit = UseState(ProviderEditor{});
     auto route_edit = UseState(RouteEditor{});
+    auto harness_open = UseState(false);
     auto route_removal = UseState(RouteRemoval{});
     auto route_query = UseState(std::string{});
     auto route_status = UseState(std::string{});
@@ -5766,7 +5910,7 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
             // Clicking a relay's log button jumps to the log page already
             // filtered to it, so the operator lands on the answer instead of
             // repeating the search by hand.
-            body = OverviewPage(data.Get(), key, token_open, uptime_boost.Get(), on_navigate,
+            body = OverviewPage(data.Get(), key, token_open, harness_open, uptime_boost.Get(), on_navigate,
                                 [=](std::string provider) {
                 provider_filter = std::move(provider);
                 query = provider_filter.Get();
@@ -6444,6 +6588,11 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
     }
         .With(Padding(EdgeInsets{24.0F, 20.0F, 24.0F, 24.0F}), Spacing(16.0F), Grow(),
               CrossAlign(CrossAxisAlignment::Stretch))
+        .With(Dialog{
+            .visible = harness_open.Get(),
+            .content = [=]() -> View { return HarnessConfigCard(data->overview, key, harness_open); },
+            .on_dismiss_request = [=] { harness_open = false; },
+        })
         .With(Dialog{
             .visible = provider_removal.Get().open &&
                        !data->providers.empty(),

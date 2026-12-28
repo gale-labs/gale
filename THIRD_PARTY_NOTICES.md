@@ -23,7 +23,7 @@ Core/CLI dependencies below are linked statically unless noted.
 |---|---|---|:---:|:---:|:---:|
 | `compat.httplib` | 0.64.0 | MIT | ✔ | ✔ | ✔ |
 | `nlohmann.json` | 3.12.0 | MIT | ✔ | ✔ | ✔ |
-| `marzer.tomlplusplus` | 3.4.0 | MIT | · | ✔ | · |
+| `marzer.tomlplusplus` | 3.4.0 | MIT | · | ✔ | ✔ |
 | `compat.CLI11` | 2.7.2 | BSD-3-Clause | · | ✔ | · |
 | `compat.openssl` | 3.5.10 | Apache-2.0 | ✔ | ✔ | ✔ |
 | `compat.zlib` | 1.4 | Zlib | ✔ | ✔ | ✔ |
@@ -104,7 +104,7 @@ with equivalent access, and must update these records if the runtime changes.
 
 ### MIT
 
-Applies to `compat.httplib`, `gale-js.quickjs-ng`, `nlohmann.json` and
+Applies to `compat.httplib`, `gale-js.quickjs-ng`, `nlohmann.json`, `marzer.tomlplusplus` and
 `huxerui` (each carries `SPDX-License-Identifier: MIT`). Copyright lines:
 
 ```

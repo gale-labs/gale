@@ -368,6 +368,8 @@ one that was logged — worse than not replaying it at all.
 
 ## Configure coding harnesses
 
+To perform the same merge in the desktop app, open **Overview → Quick connect → Configure clients**. Select the client, enter the model ID and file path, then choose **Check file** followed by **Apply to file**.
+
 Run a command once to add a Gale model to the client configuration. Then start the client as usual.
 
 ```bash

@@ -131,7 +131,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target
-          key: target-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock', 'core/src/**', 'cli/src/**', 'desktop/src/**', 'core/tests/**', 'cli/tests/**', 'desktop/tests/**') }}
+          key: target-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock', 'shared/**', 'core/src/**', 'cli/src/**', 'desktop/src/**', 'core/tests/**', 'cli/tests/**', 'desktop/tests/**') }}
           restore-keys: |
             target-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock') }}
             target-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-

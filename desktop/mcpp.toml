@@ -31,6 +31,9 @@ nlohmann.json = "3.12.0"
 [dependencies.gale]
 core = { path = "../core" }
 
+[dependencies.marzer]
+tomlplusplus = "3.4.0"
+
 [targets.gale-desktop]
 kind = "bin"
 main = "src/main.cpp"

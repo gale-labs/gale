@@ -28,6 +28,7 @@ import threading
 import time
 import zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 # ── the mock gateway ────────────────────────────────────────────────────────
 
@@ -923,6 +924,7 @@ def main():
     parser.add_argument("--plugin-sources-only", action="store_true")
     parser.add_argument("--relay-status-only", action="store_true")
     parser.add_argument("--route-preview-only", action="store_true")
+    parser.add_argument("--harness-config-only", action="store_true")
     args = parser.parse_args()
     shots = args.shots
     if shots:
@@ -950,7 +952,14 @@ def main():
     port = server.server_port
 
     display_process, display = start_display()
-    window = subprocess.Popen([args.binary, "--port", str(port)], env=window_env(display),
+    env = window_env(display)
+    harness_dir = tempfile.TemporaryDirectory(prefix="gale-harness-e2e-") if args.harness_config_only else None
+    original_models = '{"providers":{"existing":{"models":[{"id":"keep-me"}]}}}\n'
+    if harness_dir:
+        env["PI_CODING_AGENT_DIR"] = harness_dir.name
+        models_path = Path(harness_dir.name) / "models.json"
+        models_path.write_text(original_models)
+    window = subprocess.Popen([args.binary, "--port", str(port)], env=env,
                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
         # 1. An unauthenticated gateway is answered with a key prompt, not a
@@ -1011,6 +1020,36 @@ def main():
                 settle(display)
             print("PASS: login-first provisioning, model removal, addition and refresh")
             return
+        if args.harness_config_only:
+            before = frame_value(display)
+            x11.click(555, 236)
+            wait_frame_change(display, before)
+            settle(display)
+            if shots:
+                screenshot(display, os.path.join(shots, "harness-config.png"))
+            assert models_path.read_text() == original_models
+            mark = len(mock.requests)
+            x11.click(742, 522)
+            mock.wait_for(lambda r: r["path"] == "/__gale/config" and r["method"] == "GET",
+                          after=mark, what="harness preview")
+            settle(display)
+            assert models_path.read_text() == original_models
+            if shots:
+                screenshot(display, os.path.join(shots, "harness-preview.png"))
+            x11.click(853, 565)
+            deadline = time.monotonic() + 10
+            while models_path.read_text() == original_models and time.monotonic() < deadline:
+                time.sleep(0.2)
+            updated = json.loads(models_path.read_text())
+            assert updated["providers"]["existing"]["models"][0]["id"] == "keep-me"
+            gale = updated["providers"]["gale"]
+            assert gale["baseUrl"] == f"http://127.0.0.1:{port}/v1", gale
+            assert gale["models"][0]["id"] == "gpt-4o" and gale["apiKey"] == "$GALE_API_KEY"
+            backups = list(models_path.parent.glob("models.json.gale-backup-*"))
+            assert len(backups) == 1 and backups[0].read_text() == original_models
+            assert all(r["method"] == "GET" for r in mock.requests[mark:])
+            print("PASS: desktop previews and merges a temporary Pi configuration with backup")
+            return
         if args.route_preview_only:
             navigate(x11, display, mock, 294, "/__gale/config")
             settle(display)
@@ -1069,9 +1108,10 @@ def main():
         # 3. The provider page, its edit dialog, and a save that must not carry
         #    a secret. The dialog is opened by clicking, so this also proves the
         #    page rendered the rows it parsed.
-        x11.click(60, 249)           # Providers
+        prov_mark = len(mock.requests)
+        navigate(x11, display, mock, 249, "/__gale/config")
         providers = mock.wait_for(lambda r: r["path"] == "/__gale/config",
-                                  what="provider read")
+                                  after=prov_mark, what="provider read")
         assert providers["auth"] == f"Bearer {mock.key}", "a read after connect carries the key"
         settle(display)
         if shots:
@@ -1134,9 +1174,13 @@ def main():
         x11.click(408, 481)          # Edit
         wait_frame_change(display, before_reopen)
         settle(display)
-        before_cancel = frame_value(display)
+        modal_open = frame_value(display)
         x11.click(762, 645)          # Cancel
-        wait_frame_change(display, before_cancel)
+        deadline = time.monotonic() + 15.0
+        while abs(frame_value(display) - modal_open) < 200:
+            if time.monotonic() >= deadline:
+                raise AssertionError("edit dialog did not close on cancel")
+            time.sleep(0.2)
         settle(display)
         time.sleep(0.5)
         assert len(writes()) == before, \
@@ -1145,13 +1189,7 @@ def main():
         # 5. The automatic mapping: preview, drop one proposal, apply. The
         #    routes that reach the gateway must name the relay's own model id,
         #    and the secrets must be exactly what the read returned.
-        route_mark = len(mock.requests)
-        route_before = frame_value(display)
-        x11.click(60, 294)           # Routes
-        mock.wait_for(lambda r: r["path"] == "/__gale/config",
-                      after=route_mark, what="route read")
-        wait_frame_change(display, route_before)
-        settle(display)
+        navigate(x11, display, mock, 294, "/__gale/config")
         before_mapping = frame_value(display)
         x11.click(755, 112)      # Auto-map models
         deadline = time.monotonic() + 20
@@ -1400,12 +1438,13 @@ def main():
         for theme in ("light", "dark"):
             if theme == "dark":
                 light_mean = frame_value(display)
-                x11.click(34, 706)
-                deadline = time.monotonic() + 30.0
-                while frame_value(display) >= light_mean * 0.7:
-                    if time.monotonic() >= deadline:
-                        raise AssertionError("dark theme did not repaint")
-                    time.sleep(0.3)
+                for _ in range(3):
+                    x11.click(34, 706)
+                    deadline = time.monotonic() + 10.0
+                    while frame_value(display) >= light_mean * 0.7 and time.monotonic() < deadline:
+                        time.sleep(0.3)
+                    if frame_value(display) < light_mean * 0.7:
+                        break
                 settle(display)
                 assert frame_value(display) < light_mean * 0.7, "dark theme did not repaint"
             for name, y, endpoint in (
@@ -1442,9 +1481,15 @@ def main():
             assert_no_fallback_paint(display, f"{theme} config dialog")
             if shots:
                 screenshot(display, os.path.join(shots, f"theme-{theme}-dialog.png"))
-            before_close = frame_value(display)
-            x11.click(789, 590)              # Explicit Cancel; Escape does not close this dialog
-            wait_frame_change(display, before_close)
+            modal_value = frame_value(display)
+            for _ in range(3):
+                x11.click(789, 590)              # Explicit Cancel; Escape does not close this dialog
+                deadline = time.monotonic() + 6.0
+                while abs(frame_value(display) - modal_value) < 200 and time.monotonic() < deadline:
+                    time.sleep(0.2)
+                if abs(frame_value(display) - modal_value) >= 200:
+                    break
+            assert abs(frame_value(display) - modal_value) >= 200, f"{theme} config dialog did not close"
             settle(display)
 
         # 14. A gateway that stops answering is reported, not silently blank —
@@ -1485,6 +1530,8 @@ def main():
         except subprocess.TimeoutExpired:
             window.kill()
         server.shutdown()
+        if harness_dir:
+            harness_dir.cleanup()
         if display_process:
             display_process.kill()
 
