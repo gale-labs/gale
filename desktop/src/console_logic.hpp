@@ -3346,6 +3346,39 @@ inline std::string setProviderEnabled(std::string_view json, std::string_view id
     return std::string{json};
 }
 
+// Reads the monotonic gateway revision carried on `GET /config`, if present.
+inline std::optional<std::uint64_t> configRevisionOf(std::string_view json) {
+    const Json root = Json::parse(json, nullptr, false);
+    if (root.is_discarded() || !root.is_object()) {
+        return std::nullopt;
+    }
+    const auto rev = root.find("revision");
+    if (rev != root.end() && rev->is_number_unsigned()) {
+        return rev->get<std::uint64_t>();
+    }
+    return std::nullopt;
+}
+
+// Re-attaches (or clears) a draft's original `revision` on top of an edited
+// document so `putBody()` forwards `expected_revision` even when an editor
+// normalized or imported only the inner config object.
+inline std::string withConfigRevision(std::string_view json,
+                                      std::optional<std::uint64_t> revision) {
+    const Json root = Json::parse(json, nullptr, false);
+    if (root.is_discarded() || !root.is_object()) {
+        return std::string{json};
+    }
+    Json out = root.contains("config") && root["config"].is_object()
+                   ? root
+                   : Json{{"config", root}};
+    if (revision.has_value()) {
+        out["revision"] = *revision;
+    } else {
+        out.erase("revision");
+    }
+    return out.dump(2);
+}
+
 // The body of `PUT /config`. The document this console holds is the whole
 // `GET /config` answer — path, exists, config — so the config object is lifted
 // out of it here. Sending that answer unchanged would nest a second `config`
@@ -4066,6 +4099,28 @@ inline bool applyRouteDraft(Json &entry, const RouteDraft &draft, const Json &co
 
 } // namespace detail
 
+inline std::size_t routeIndexByModel(std::string_view json, std::string_view model) {
+    constexpr auto kNone = std::numeric_limits<std::size_t>::max();
+    if (model.empty()) {
+        return kNone;
+    }
+    const Json root = Json::parse(json, nullptr, false);
+    if (root.is_discarded() || !root.is_object()) {
+        return kNone;
+    }
+    const Json &target = root.contains("config") && root["config"].is_object() ? root["config"] : root;
+    const auto routes = target.find("routes");
+    if (routes == target.end() || !routes->is_array()) {
+        return kNone;
+    }
+    for (std::size_t i = 0; i < routes->size(); ++i) {
+        if ((*routes)[i].is_object() && detail::text((*routes)[i], "model") == model) {
+            return i;
+        }
+    }
+    return kNone;
+}
+
 inline std::string editRoute(std::string_view json, std::size_t index, const RouteDraft &draft,
                              std::string &error) {
     error.clear();
@@ -4082,6 +4137,49 @@ inline std::string editRoute(std::string_view json, std::size_t index, const Rou
         return std::string{json};
     }
     const Json config = target;
+    if (!detail::applyRouteDraft((*routes)[index], draft, config, error)) {
+        return std::string{json};
+    }
+    return out.dump(2);
+}
+
+// Updates a route addressed by its original model name instead of array position,
+// so reordering or inserting routes concurrently never applies a draft to a
+// different route.
+inline std::string editRouteByModel(std::string_view json, std::string_view original_model,
+                                    const RouteDraft &draft, std::string &error) {
+    error.clear();
+    const Json root = Json::parse(json, nullptr, false);
+    if (root.is_discarded() || !root.is_object()) {
+        error = tr({"Not a config document", "不是配置文档"});
+        return std::string{json};
+    }
+    Json out = root;
+    Json &target = out.contains("config") ? out["config"] : out;
+    auto routes = target.find("routes");
+    const std::size_t index = routeIndexByModel(json, original_model);
+    if (routes == target.end() || !routes->is_array() || index >= routes->size()) {
+        error = tr({"No such route", "没有这条路由"});
+        return std::string{json};
+    }
+    if (draft.model != original_model) {
+        for (std::size_t i = 0; i < routes->size(); ++i) {
+            if (i != index && detail::text((*routes)[i], "model") == draft.model) {
+                error = std::format("{} · {}", tr({"That route already exists", "该路由已存在"}),
+                                    draft.model);
+                return std::string{json};
+            }
+        }
+    }
+    Json config = target;
+    if (original_model != draft.model) {
+        for (auto &entry : config["routes"]) {
+            if (detail::text(entry, "model") == original_model) {
+                entry["model"] = draft.model;
+                break;
+            }
+        }
+    }
     if (!detail::applyRouteDraft((*routes)[index], draft, config, error)) {
         return std::string{json};
     }

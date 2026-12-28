@@ -2341,6 +2341,56 @@ int main() {
         LR_CHECK_MSG(!Json::parse(putBody(providerDocument())).contains("expected_revision"),
                      "legacy GET responses without revision omit expected_revision");
 
+        // Raw JSON import strips the envelope revision, so re-binding preserves conflict checks.
+        std::string import_err;
+        const std::string stripped = configImport(with_rev, import_err);
+        LR_CHECK_MSG(import_err.empty(), import_err);
+        LR_CHECK(!configRevisionOf(stripped).has_value());
+        LR_CHECK_EQ(configRevisionOf(with_rev).value_or(0), std::uint64_t{7});
+        const std::string rebound = withConfigRevision(stripped, configRevisionOf(with_rev));
+        const Json rebound_put = Json::parse(putBody(rebound));
+        LR_CHECK_EQ(rebound_put.value("expected_revision", std::uint64_t{0}), std::uint64_t{7});
+
+        // Route edits target by original model name even if another route reorders array indices.
+        const std::string routes_doc = R"({
+          "revision": 11,
+          "config": {
+            "server": {"port": 8787},
+            "providers": [
+              {"id": "p1", "name": "p1", "base_url": "https://a.example", "models": ["m1", "m2"]},
+              {"id": "p2", "name": "p2", "base_url": "https://b.example", "models": ["m1", "m2"]}
+            ],
+            "routes": [
+              {"model": "inserted-first", "enabled": true, "targets": [{"provider": "p1"}]},
+              {"model": "target-alias", "enabled": true, "targets": [{"provider": "p1"}]}
+            ]
+          }
+        })";
+        LR_CHECK_EQ(routeIndexByModel(routes_doc, "target-alias"), std::size_t{1});
+        LR_CHECK_EQ(routeIndexByModel(routes_doc, "missing-alias"),
+                    std::numeric_limits<std::size_t>::max());
+        RouteDraft shifted;
+        shifted.model = "target-alias-v2";
+        shifted.enabled = true;
+        shifted.targets = {RouteTarget{.provider = "p2"}};
+        std::string route_err;
+        const std::string updated_routes = editRouteByModel(routes_doc, "target-alias", shifted, route_err);
+        LR_CHECK_MSG(route_err.empty(), route_err);
+        const Json updated_put = Json::parse(putBody(withConfigRevision(updated_routes, std::uint64_t{9})));
+        LR_CHECK_EQ(updated_put.value("expected_revision", std::uint64_t{0}), std::uint64_t{9});
+        LR_CHECK_EQ(updated_put["config"]["routes"][0].value("model", std::string{}),
+                    std::string{"inserted-first"});
+        LR_CHECK_EQ(updated_put["config"]["routes"][1].value("model", std::string{}),
+                    std::string{"target-alias-v2"});
+        LR_CHECK_EQ(updated_put["config"]["routes"][1]["targets"][0].value("provider", std::string{}),
+                    std::string{"p2"});
+        std::string dup_route_err;
+        (void)editRouteByModel(routes_doc, "inserted-first", shifted, dup_route_err);
+        LR_CHECK(dup_route_err.empty());
+        shifted.model = "target-alias";
+        (void)editRouteByModel(routes_doc, "inserted-first", shifted, dup_route_err);
+        LR_CHECK_MSG(!dup_route_err.empty(), "renaming a route to an existing model must fail");
+
         LR_CHECK_EQ(formatSaveReply(409, R"({"error":{"code":"config_conflict","message":"configuration changed"}})"),
                     std::string{"Config changed elsewhere — reloaded latest version; please retry"});
         LR_CHECK_EQ(formatSaveReply(500, R"({"error":{"code":"write_failed","message":"disk full"}})"),

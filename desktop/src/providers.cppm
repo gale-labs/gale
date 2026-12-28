@@ -398,6 +398,11 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
     auto reveal_key = UseState(false);
     auto tasks = UseTaskScope();
     const std::string credential = key;
+    auto base_revision = UseState(configRevisionOf(data.config_json));
+    const std::optional<std::uint64_t> server_revision = configRevisionOf(data.config_json);
+    const bool stale_revision =
+        server_revision.has_value() && base_revision.Get().has_value() &&
+        *server_revision != *base_revision.Get();
 
     // The draft is seeded once from the row being edited. A new relay starts
     // from the values the server would default to, so an untouched save still
@@ -407,8 +412,8 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
     // would let the operator add a relay, save, and watch it never be tried.
     const std::size_t seed_index =
         creating ? data.providers.size() : providerIndexById(data.config_json, editor->id);
-    Provider seed = creating || seed_index >= data.providers.size() ? Provider{}
-                                                                   : data.providers[seed_index];
+    const bool target_missing = !creating && seed_index >= data.providers.size();
+    Provider seed = creating || target_missing ? Provider{} : data.providers[seed_index];
     if (creating || seed_index >= data.providers.size()) {
         seed.enabled = true;
         // A preset carries an id the gateway already knows how to route; a
@@ -983,6 +988,13 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                                                     Padding(EdgeInsets{.right = 12.0F})),
                 }.With(Frame{.height = 408.0F}, ScrollBar(), Enabled(!busy && !discovery->busy))},
         std::move(route_controls),
+        target_missing
+            ? View{ErrorText(tr({"This relay was deleted elsewhere; cancel or reload.",
+                                 "该中转站已在别处删除；请取消或重新加载。"}))}
+            : stale_revision
+                  ? View{Caption(tr({"Gateway config changed elsewhere. Reload latest or cancel before overwriting.",
+                                     "网关配置已在别处更新。请先重新加载最新配置再保存，或取消编辑。"}))}
+                  : View{},
         error->empty() ? View{} : ErrorText(error.Get()),
         Row {
             compact ? View{TextBtn(Button(tr({"More options", "更多选项"})).OnClick([=] {
@@ -993,10 +1005,61 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                           tab = 0;
                           show_advanced = false;
                       }).With(Enabled(!busy && !discovery->busy)), true)} : View{},
+            stale_revision
+                ? View{OutlinedBtn(Button(tr({"Reload latest", "重新加载最新配置"}))
+                                       .With(Enabled(!busy && !discovery->busy))
+                                       .OnClick([=] {
+                                           if (!creating && seed_index < data.providers.size()) {
+                                               const ProviderDraft next = draftOf(data.providers[seed_index]);
+                                               id = TextEditingValue::FromText(next.id);
+                                               name = TextEditingValue::FromText(next.name);
+                                               base_url = TextEditingValue::FromText(next.base_url);
+                                               api_key = TextEditingValue{};
+                                               clear_key = false;
+                                               enabled = next.enabled;
+                                               stream = next.supports_stream;
+                                               strip_state = next.strip_responses_state;
+                                               clear_aws = false;
+                                               aws_key = TextEditingValue{};
+                                               aws_secret = TextEditingValue{};
+                                               aws_token = TextEditingValue{};
+                                               priority = TextEditingValue::FromText(next.priority);
+                                               weight = TextEditingValue::FromText(next.weight);
+                                               protocol = TextEditingValue::FromText(next.protocol);
+                                               manual_protocol = false;
+                                               chat_path = TextEditingValue::FromText(next.chat_path);
+                                               embeddings_path = TextEditingValue::FromText(next.embeddings_path);
+                                               api_version = TextEditingValue::FromText(next.api_version);
+                                               region = TextEditingValue::FromText(next.region);
+                                               project = TextEditingValue::FromText(next.project);
+                                               credentials_file = TextEditingValue::FromText(next.credentials_file);
+                                               note = TextEditingValue::FromText(next.note);
+                                               models = TextEditingValue::FromText(next.models);
+                                               groups = TextEditingValue::FromText(next.groups);
+                                               headers = TextEditingValue::FromText(next.headers);
+                                               price_rows = detail::modelPriceRows(next.model_prices);
+                                               timeout = TextEditingValue::FromText(next.timeout_sec);
+                                               connect_timeout = TextEditingValue::FromText(next.connect_timeout_sec);
+                                               concurrent = TextEditingValue::FromText(next.max_concurrent);
+                                               rpm = TextEditingValue::FromText(next.requests_per_minute);
+                                               price_in = TextEditingValue::FromText(next.price_in);
+                                               price_out = TextEditingValue::FromText(next.price_out);
+                                               discovery = ProviderDiscovery{};
+                                               picked = std::vector<std::string>{};
+                                               error = std::string{};
+                                           } else if (!creating) {
+                                               error = std::string{tr({"This relay was deleted elsewhere; cancel or reload.",
+                                                                       "该中转站已在别处删除；请取消或重新加载。"})};
+                                           } else {
+                                               error = std::string{};
+                                           }
+                                           base_revision = server_revision;
+                                       }))}
+                : View{},
             OutlinedBtn(Button(tr({"Cancel", "取消"})).OnClick(close)),
             Button(busy ? tr({"Saving...", "保存中…"})
                         : creating ? tr({"Add relay", "添加中转站"}) : tr({"Save", "保存"}))
-                .With(Enabled(!busy && !discovery->busy && !normalized_url.empty()))
+                .With(Enabled(!busy && !discovery->busy && !normalized_url.empty() && !target_missing))
                 .OnClick([=] {
                     if (busy) {
                         return;
@@ -1007,7 +1070,7 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                     error = std::string{};
                     tasks.Launch([=]() -> Task<void> {
                         std::string problem;
-                        const std::string document =
+                        const std::string raw =
                             creating ? addProviderWithRoutes(data.config_json, pending, add_routes, problem)
                                      : editProvider(data.config_json, editing_id, pending, problem);
                         if (!problem.empty()) {
@@ -1015,6 +1078,8 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                             error = problem;
                             co_return;
                         }
+                        const std::string document =
+                            withConfigRevision(raw, base_revision.Get());
                         Reply reply = co_await saveConfig(*http, credential, document);
                         busy = false;
                         if (!reply.ok()) {

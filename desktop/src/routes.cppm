@@ -34,10 +34,19 @@ View EditRouteCard(std::size_t index, bool creating, PageData data, State<std::s
     // Same asymmetry as the relay editor: the parsed default is `false`
     // because a route the server never sent is not serving, but a route being
     // created now is. Seeding it off would add a route that never matches.
-    Route seed = creating || index >= data.routes.size() ? Route{} : data.routes[index];
-    if (creating || index >= data.routes.size()) {
+    auto editing_model = UseState(creating ? std::string{} : editor->model);
+    auto base_revision = UseState(configRevisionOf(data.config_json));
+    const std::size_t live_index =
+        creating ? data.routes.size() : routeIndexByModel(data.config_json, editing_model.Get());
+    const bool target_missing = !creating && live_index >= data.routes.size();
+    Route seed = creating || target_missing ? Route{} : data.routes[live_index];
+    if (creating) {
         seed.enabled = true;
     }
+    const std::optional<std::uint64_t> server_revision = configRevisionOf(data.config_json);
+    const bool stale_revision =
+        server_revision.has_value() && base_revision.Get().has_value() &&
+        *server_revision != *base_revision.Get();
     const RouteDraft initial = draftOf(seed);
     auto model = UseState(TextEditingValue::FromText(initial.model));
     auto enabled = UseState(initial.enabled);
@@ -265,11 +274,45 @@ View EditRouteCard(std::size_t index, bool creating, PageData data, State<std::s
             }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch),
                    Padding(EdgeInsets{.right = 12.0F})),
         }.With(Frame{.height = 300.0F}, ScrollBar()),
+        target_missing
+            ? View{ErrorText(tr({"This route was deleted elsewhere; cancel or save as new.",
+                                 "该路由已在别处删除；请取消或另存为新路由。"}))}
+            : stale_revision
+                  ? View{Caption(tr({"Gateway config changed elsewhere. Reload latest or cancel before overwriting.",
+                                     "网关配置已在别处更新。请先重新加载最新配置再保存，或取消编辑。"}))}
+                  : View{},
         error->empty() ? View{} : ErrorText(error.Get()),
         Row {
+            stale_revision
+                ? View{OutlinedBtn(Button(tr({"Reload latest", "重新加载最新配置"}))
+                                       .With(Enabled(!busy))
+                                       .OnClick([=] {
+                                           if (!creating && live_index < data.routes.size()) {
+                                               const RouteDraft next_draft = draftOf(data.routes[live_index]);
+                                               editing_model = data.routes[live_index].model;
+                                               model = TextEditingValue::FromText(next_draft.model);
+                                               enabled = next_draft.enabled;
+                                               policy = next_draft.policy;
+                                               chain.Clear();
+                                               hop_kinds.Clear();
+                                               for (const auto &t : next_draft.targets) {
+                                                   chain.PushBack(t);
+                                                   const std::string k = targetKind(t);
+                                                   hop_kinds.PushBack(k.empty() ? "provider" : k);
+                                               }
+                                               error = std::string{};
+                                           } else if (!creating) {
+                                               error = std::string{tr({"This route was deleted elsewhere; cancel or save as new.",
+                                                                       "该路由已在别处删除；请取消或另存为新路由。"})};
+                                           } else {
+                                               error = std::string{};
+                                           }
+                                           base_revision = server_revision;
+                                       }))}
+                : View{},
             OutlinedBtn(Button(tr({"Cancel", "取消"})).OnClick(close)),
             Button(busy ? tr({"Saving...", "保存中…"}) : tr({"Save", "保存"}))
-                .With(Enabled(!busy))
+                .With(Enabled(!busy && !target_missing))
                 .OnClick([=] {
                     if (busy) {
                         return;
@@ -283,14 +326,17 @@ View EditRouteCard(std::size_t index, bool creating, PageData data, State<std::s
                     error = std::string{};
                     tasks.Launch([=]() -> Task<void> {
                         std::string problem;
-                        const std::string document =
+                        const std::string raw =
                             creating ? addRoute(data.config_json, draft, problem)
-                                     : editRoute(data.config_json, index, draft, problem);
+                                     : editRouteByModel(data.config_json, editing_model.Get(), draft,
+                                                        problem);
                         if (!problem.empty()) {
                             busy = false;
                             error = problem;
                             co_return;
                         }
+                        const std::string document =
+                            withConfigRevision(raw, base_revision.Get());
                         Reply reply = co_await saveConfig(*http, credential, document);
                         busy = false;
                         if (!reply.ok()) {
@@ -545,6 +591,9 @@ View RouteCard(const Route &route, std::size_t index, PageData data, State<std::
                         if (!reply.ok()) {
                             report = reply.reachable() ? formatSaveReply(reply.status, reply.body)
                                                        : reply.transport_error;
+                            if (reply.status == 409 && on_conflict) {
+                                on_conflict();
+                            }
                             co_return;
                         }
                         on_changed();

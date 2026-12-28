@@ -26,6 +26,7 @@ View ConfigDocumentCard(std::string document, State<std::string> key, State<bool
                         std::function<void()> on_conflict = {}) {
     std::string initial_error;
     auto text = UseState(TextEditingValue::FromText(configImport(document, initial_error)));
+    auto base_revision = UseState(configRevisionOf(document));
     auto error = UseState(std::move(initial_error));
     auto busy = UseState(false);
     auto tasks = UseTaskScope();
@@ -34,6 +35,10 @@ View ConfigDocumentCard(std::string document, State<std::string> key, State<bool
     const auto clipboard = UseApplication().Clipboard();
     const File scratch = UseApplication().Directories().temporary_directory.Child("gale-config.json");
     const std::string credential = key;
+    const std::optional<std::uint64_t> server_revision = configRevisionOf(document);
+    const bool stale_revision =
+        server_revision.has_value() && base_revision.Get().has_value() &&
+        *server_revision != *base_revision.Get();
     View inner = Column {
         SectionTitle(tr({"Configuration JSON", "配置 JSON"}),
                      tr({"Import replaces this draft. Save replaces the gateway configuration. "
@@ -41,6 +46,10 @@ View ConfigDocumentCard(std::string document, State<std::string> key, State<bool
                          "导入只替换草稿；保存才替换网关配置。空密钥保留服务端原值。"})),
         TextField(text).LineLimits(TextFieldLineLimits::MultiLine(10, 16))
             .OnChanged([=](const TextEditingValue &value) { text = value; }),
+        stale_revision
+            ? View{Caption(tr({"Gateway config changed elsewhere. Reload latest or cancel before overwriting.",
+                               "网关配置已在别处更新。请先重新加载最新配置再保存，或取消编辑。"}))}
+            : View{},
         error->empty() ? View{} : ErrorText(error.Get()),
         Row {
             OutlinedBtn(
@@ -92,6 +101,20 @@ View ConfigDocumentCard(std::string document, State<std::string> key, State<bool
                             : std::string{tr({"Copy failed", "复制失败"})};
                     })),
             Spacer().With(Grow()),
+            stale_revision
+                ? View{OutlinedBtn(Button(tr({"Reload latest", "重新加载最新配置"}))
+                                       .With(Enabled(!busy))
+                                       .OnClick([=] {
+                                           std::string problem;
+                                           const std::string reloaded = configImport(document, problem);
+                                           if (problem.empty()) {
+                                               text = TextEditingValue::FromText(reloaded);
+                                               base_revision = server_revision;
+                                           }
+                                           error = problem;
+                                       }),
+                                   true)}
+                : View{},
             modal ? OutlinedBtn(Button(tr({"Cancel", "取消"})).With(Enabled(!busy)).OnClick([=] {
                         open = false;
                     }))
@@ -101,9 +124,10 @@ View ConfigDocumentCard(std::string document, State<std::string> key, State<bool
                 const std::string content = configImport(text->text, problem);
                 error = problem;
                 if (!problem.empty()) return;
+                const std::string payload = withConfigRevision(content, base_revision.Get());
                 busy = true;
                 tasks.Launch([=]() -> Task<void> {
-                    Reply reply = co_await saveConfig(*http, credential, content);
+                    Reply reply = co_await saveConfig(*http, credential, payload);
                     busy = false;
                     if (!reply.ok()) {
                         error = reply.reachable() ? formatSaveReply(reply.status, reply.body)

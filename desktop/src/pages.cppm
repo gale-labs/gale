@@ -1071,14 +1071,9 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
             .on_dismiss_request = [=] { config_open = false; },
         })
         .With(Dialog{
-            .visible = edit.Get().open &&
-                       (edit->creating ||
-                        providerIndexById(data->config_json, edit->id) !=
-                            std::numeric_limits<std::size_t>::max()),
+            .visible = edit.Get().open,
             .content = [=]() -> View {
-                if (!edit->creating &&
-                    providerIndexById(data->config_json, edit->id) ==
-                        std::numeric_limits<std::size_t>::max()) {
+                if (!edit->open) {
                     return View{};
                 }
                 return EditProviderCard(edit->creating, data.Get(), key, edit, saved, refresh);
@@ -1088,13 +1083,15 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
             },
         })
         .With(Dialog{
-            .visible = route_edit.Get().open &&
-                       (route_edit->creating || route_edit->index < data->routes.size()),
+            .visible = route_edit.Get().open,
             .content = [=]() -> View {
-                if (!route_edit->creating && route_edit->index >= data->routes.size()) {
+                if (!route_edit->open) {
                     return View{};
                 }
-                return EditRouteCard(route_edit->index, route_edit->creating, data.Get(), key,
+                const std::size_t live_index = route_edit->creating
+                    ? data->routes.size()
+                    : routeIndexByModel(data->config_json, route_edit->model);
+                return EditRouteCard(live_index, route_edit->creating, data.Get(), key,
                                      route_edit, saved, refresh);
             },
             .on_dismiss_request = [=] {
