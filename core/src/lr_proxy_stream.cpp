@@ -30,6 +30,7 @@ struct StreamBridge {
     std::size_t queued_bytes = 0;
 
     bool headers_ready = false;
+    bool capture_error_only = false;
     bool finished = false;
     bool aborted = false;
 
@@ -100,6 +101,7 @@ int ProxyServer::Impl::relayStream(const RequestContext &ctx, h::Response &res, 
             // had queued is not part of the answer the client will get.
             std::scoped_lock lock{bridge->mutex};
             bridge->headers_ready = false;
+            bridge->capture_error_only = false;
             bridge->finished = false;
             bridge->aborted = false;
             bridge->error.clear();
@@ -151,7 +153,7 @@ int ProxyServer::Impl::relayStream(const RequestContext &ctx, h::Response &res, 
             upstream.set_header("Content-Type", request_type);
         }
 
-        upstream.response_handler = [bridge](const h::Response &response) {
+        upstream.response_handler = [bridge, opaque_response](const h::Response &response) {
 #if defined(__linux__) && defined(TCP_QUICKACK)
             // A warm socket can delay ACKs after the initial quick-ACK
             // window. A peer using Nagle then holds its first SSE chunk
@@ -173,6 +175,10 @@ int ProxyServer::Impl::relayStream(const RequestContext &ctx, h::Response &res, 
             for (const auto &[name, value] : response.headers) {
                 bridge->headers.emplace_back(name, value);
             }
+            const bool html_2xx =
+                !opaque_response && response.status >= 200 && response.status < 300 &&
+                isHtmlResponseBody(headerValue(bridge->headers, "content-type"), {});
+            bridge->capture_error_only = response.status >= 400 || html_2xx;
             bridge->headers_ready = true;
             bridge->cv.notify_all();
             // The body is wanted either way: on 2xx it is the answer, on a
@@ -185,6 +191,20 @@ int ProxyServer::Impl::relayStream(const RequestContext &ctx, h::Response &res, 
             std::unique_lock lock{bridge->mutex};
             if (bridge->aborted) {
                 return false;
+            }
+            if (bridge->capture_error_only) {
+                // Only kMaxErrorBody bytes of a failed/HTML body are inspected or
+                // relayed. Stopping once the prefix is full avoids blocking on
+                // kStreamHighWatermark while the consumer waits for finished/prefix.
+                if (bridge->queued_bytes < kMaxErrorBody) {
+                    const std::size_t take =
+                        std::min(length, kMaxErrorBody - bridge->queued_bytes);
+                    bridge->queue.emplace_back(data, take);
+                    bridge->queued_bytes += take;
+                }
+                const bool full = bridge->queued_bytes >= kMaxErrorBody;
+                bridge->cv.notify_all();
+                return !full;
             }
             bridge->cv.wait(lock, [&] {
                 return bridge->aborted || bridge->queued_bytes < kStreamHighWatermark;
@@ -320,12 +340,21 @@ int ProxyServer::Impl::relayStream(const RequestContext &ctx, h::Response &res, 
     UpstreamFailure verdict;
     if (status >= 400 || html_2xx) {
         {
+            double drain_seconds = 10.0;
+            if (ctx.config.server.request_deadline_sec > 0) {
+                const double left =
+                    (ctx.started + static_cast<double>(ctx.config.server.request_deadline_sec)) -
+                    nowUnix();
+                drain_seconds = std::min(drain_seconds, std::max(0.05, left));
+            }
             std::unique_lock lock{bridge->mutex};
-            bridge->cv.wait_for(lock, std::chrono::seconds(10),
-                                [&] { return bridge->finished; });
+            bridge->cv.wait_for(lock, std::chrono::duration<double>(drain_seconds), [&] {
+                return bridge->finished || bridge->queued_bytes >= kMaxErrorBody;
+            });
             for (const auto &chunk : bridge->queue) {
                 error_detail.append(chunk);
                 if (error_detail.size() > kMaxErrorBody) {
+                    error_detail.resize(kMaxErrorBody);
                     break;
                 }
             }

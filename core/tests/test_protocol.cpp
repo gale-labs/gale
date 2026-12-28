@@ -2208,6 +2208,56 @@ void testToolNameSanitization() {
     LR_CHECK_MSG(added_name == done_name && added_name == completed_name, sse);
 }
 
+void testStreamProtocolAdapterBoundedFrames() {
+    LR_GROUP("StreamProtocolAdapter bounds incomplete frames and handles offset compaction");
+
+    // 1. Many events spanning split delimiter chunks trigger offset compaction without losing bytes.
+    StreamProtocolAdapter compacted("anthropic", "openai", "claude-4", "req_compact");
+    std::string collected;
+    collected += compacted.feed("event: message_start\ndata: {\"message\":{\"id\":\"m_cmp\",\"usage\":{\"input_tokens\":5}}}\n\n");
+    for (int i = 0; i < 600; ++i) {
+        const std::string ev = "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"tok" +
+                               std::to_string(i) + " \"}}\n\n";
+        const std::size_t half = ev.size() / 2;
+        collected += compacted.feed(ev.substr(0, half));
+        collected += compacted.feed(ev.substr(half));
+    }
+    collected += compacted.feed("event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":600}}\n\n");
+    collected += compacted.feed("event: message_stop\ndata: {}\n\n");
+    collected += compacted.finish();
+    LR_CHECK_MSG(collected.find("tok0 ") != std::string::npos &&
+                     collected.find("tok599 ") != std::string::npos &&
+                     collected.find("data: [DONE]") != std::string::npos,
+                 "offset compaction lost or corrupted events");
+
+    // 2. Oversized incomplete SSE frame terminates explicitly instead of buffering indefinitely.
+    StreamProtocolAdapter overflow_sse("anthropic", "openai", "claude-4", "req_ovr_sse");
+    const std::string huge_chunk(600000, 'a');
+    LR_CHECK(overflow_sse.feed("event: content_block_delta\ndata: " + huge_chunk).empty());
+    const std::string err_out = overflow_sse.feed(huge_chunk);
+    LR_CHECK_MSG(err_out.find("frame_too_large") != std::string::npos &&
+                     err_out.find("data: [DONE]") != std::string::npos,
+                 err_out);
+    LR_CHECK(overflow_sse.feed("ignored after overflow\n\n").empty());
+    LR_CHECK(overflow_sse.finish().empty());
+
+    // 3. Oversized incomplete Ollama line -> Responses failed event cleanly.
+    StreamProtocolAdapter overflow_resp("ollama", "openai_responses", "llama", "req_ovr_resp");
+    LR_CHECK(overflow_resp.feed("{\"message\":{\"content\":\"" + huge_chunk).empty());
+    const std::string resp_err = overflow_resp.feed(huge_chunk);
+    LR_CHECK_MSG(resp_err.find("response.failed") != std::string::npos &&
+                     resp_err.find("frame_too_large") != std::string::npos,
+                 resp_err);
+    LR_CHECK(overflow_resp.finish().empty());
+
+    // 4. Corrupted Bedrock prelude claiming an absurd total length fails fast.
+    StreamProtocolAdapter bogus_bedrock("bedrock", "openai", "claude", "req_bogus_br");
+    std::string header(16, '\0');
+    header[0] = static_cast<char>(0x10); // > 256 MiB claimed frame size
+    LR_CHECK(bogus_bedrock.feed(header).empty());
+    LR_CHECK(bogus_bedrock.feed(std::string(64, 'x')).empty());
+}
+
 } // namespace
 
 int main() {
@@ -2233,5 +2283,6 @@ int main() {
     testBedrockAdaptation();
     testOllamaBedrockStreaming();
     testToolNameSanitization();
+    testStreamProtocolAdapterBoundedFrames();
     return LR_SUMMARY("test_protocol");
 }

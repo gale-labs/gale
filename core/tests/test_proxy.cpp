@@ -5937,6 +5937,112 @@ void group47InvalidToolNames(StubRelay &relay) {
     proxy.stop();
 }
 
+void group48LargeStreamErrorFailover(StubRelay &relay_b) {
+    LR_GROUP("48. streamed failover does not stall when an error or HTML body exceeds 64 KiB");
+
+    httplib::Server huge_err_relay;
+    std::atomic<int> mode{0}; // 0: 502 huge body, 1: 200 text/html huge body, 2: 400 terminal huge body
+    std::atomic<int> hits{0};
+    const std::string filler(262144, 'x');
+    huge_err_relay.Post("/v1/chat/completions", [&](const httplib::Request &, httplib::Response &res) {
+        ++hits;
+        const int cur = mode.load();
+        if (cur == 0) {
+            res.status = 502;
+            res.set_content(std::string{R"({"error":{"message":")"} + filler + R"("}})",
+                            "application/json");
+        } else if (cur == 1) {
+            res.status = 200;
+            res.set_content("<html><body>" + filler + "</body></html>", "text/html");
+        } else {
+            res.status = 400;
+            res.set_content(std::string{R"({"error":{"message":")"} + filler + R"("}})",
+                            "application/json");
+        }
+    });
+    const int err_port = huge_err_relay.bind_to_any_port("127.0.0.1");
+    std::thread err_thread([&] { huge_err_relay.listen_after_bind(); });
+    huge_err_relay.wait_until_ready();
+
+    gale::AppConfig config;
+    config.server.host = "127.0.0.1";
+    config.server.port = 0;
+    config.server.pass_through_unknown = false;
+    config.server.persist_telemetry = false;
+    config.server.max_attempts = 2;
+
+    gale::ProviderConfig bad;
+    bad.id = "huge-err";
+    bad.base_url = std::format("http://127.0.0.1:{}/v1", err_port);
+    bad.priority = 10;
+    bad.timeout_sec = 10;
+    bad.connect_timeout_sec = 2;
+    bad.models = {kRouteModel};
+
+    gale::ProviderConfig good;
+    good.id = "healthy-stream";
+    good.base_url = relay_b.baseUrl();
+    good.priority = 20;
+    good.timeout_sec = 10;
+    good.connect_timeout_sec = 2;
+    good.models = {kRouteModel};
+
+    config.providers = {bad, good};
+    gale::RouteConfig route;
+    route.model = kRouteModel;
+    route.targets = {{.provider = "huge-err"}, {.provider = "healthy-stream"}};
+    config.routes = {route};
+
+    gale::ProxyServer proxy;
+    const auto started = proxy.start(config);
+    LR_CHECK_MSG(started.has_value(), started ? "" : started.error());
+    if (started) {
+        LR_CHECK(waitForHealth(proxy.boundPort()));
+        relay_b.setMode(StubRelay::Mode::Stream);
+        relay_b.resetCounters();
+
+        const auto t0 = std::chrono::steady_clock::now();
+        const Hit hit_502 = postJson(proxy.boundPort(), "/v1/chat/completions", chatRequest(kRouteModel, true));
+        const auto elapsed_502_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        LR_CHECK_EQ(hit_502.status, 200);
+        LR_CHECK_EQ(hit_502.body, join(relay_b.sseChunks()));
+        LR_CHECK_MSG(elapsed_502_ms < 2500, std::format("huge 502 failover took {} ms", elapsed_502_ms));
+        LR_CHECK_EQ(relay_b.chatRequests(), 1);
+
+        // Reset breaker before HTML WAF check so `huge-err` is attempted first again.
+        proxy.updateConfig(config);
+        mode.store(1);
+        relay_b.resetCounters();
+        const auto t1 = std::chrono::steady_clock::now();
+        const Hit hit_html = postJson(proxy.boundPort(), "/v1/chat/completions", chatRequest(kRouteModel, true));
+        const auto elapsed_html_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t1).count();
+        LR_CHECK_EQ(hit_html.status, 200);
+        LR_CHECK_EQ(hit_html.body, join(relay_b.sseChunks()));
+        LR_CHECK_MSG(elapsed_html_ms < 2500, std::format("huge HTML failover took {} ms", elapsed_html_ms));
+        LR_CHECK_EQ(relay_b.chatRequests(), 1);
+
+        // Single candidate returning a >64 KiB non-retryable 400 also answers promptly.
+        config.providers = {bad};
+        config.routes[0].targets = {{.provider = "huge-err"}};
+        proxy.updateConfig(config);
+        mode.store(2);
+        const auto t2 = std::chrono::steady_clock::now();
+        const Hit hit_400 = postJson(proxy.boundPort(), "/v1/chat/completions", chatRequest(kRouteModel, true));
+        const auto elapsed_400_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t2).count();
+        LR_CHECK_EQ(hit_400.status, 400);
+        LR_CHECK_MSG(hit_400.body.size() >= 65536, std::format("size={}", hit_400.body.size()));
+        LR_CHECK_MSG(elapsed_400_ms < 2500, std::format("huge 400 error took {} ms", elapsed_400_ms));
+
+        proxy.stop();
+    }
+    LR_CHECK(hits.load() >= 3);
+    huge_err_relay.stop();
+    if (err_thread.joinable()) err_thread.join();
+}
+
 int main() {
     // A real server writes its telemetry where GALE_STATE_DIR points; the
     // guard is what keeps a test run out of the developer's own state dir.
@@ -6045,6 +6151,7 @@ int main() {
         group45GeminiThoughtSignatures();
         group46SingleProviderModelRoundRobin(relay_a);
         group47InvalidToolNames(relay_a);
+        group48LargeStreamErrorFailover(relay_b);
         // Before the shared fixture is stopped: this group starts its own
         // servers, but it reads relay_a's answer through a forward proxy.
         group40UpstreamProxy(relay_a);

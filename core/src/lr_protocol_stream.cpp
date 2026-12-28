@@ -16,6 +16,9 @@ namespace {
 
 using namespace protocol_detail;
 
+constexpr std::size_t kMaxPendingStreamFrameBytes = 1024 * 1024;
+constexpr std::size_t kCompactionThresholdBytes = 65536;
+
 } // namespace
 
 // ── StreamProtocolAdapter ───────────────────────────────────────────────────
@@ -34,7 +37,7 @@ public:
         if (from_proto_ == to_proto_) {
             return std::string{chunk};
         }
-        if (finished_ || bedrock_broken_) {
+        if (finished_ || bedrock_broken_ || frame_overflow_) {
             return {};
         }
 
@@ -43,6 +46,7 @@ public:
 
         for (;;) {
             if (finished_) break;
+            const std::string_view view = pending();
             std::string event_type;
             std::string data_str;
 
@@ -51,10 +55,10 @@ public:
                 // object per line, with no `data:` prefix and no blank-line
                 // terminator. Reusing the SSE splitter here would buffer the
                 // whole answer and emit nothing until the stream ended.
-                const auto newline = buffer_.find('\n');
-                if (newline == std::string::npos) break;
-                std::string line = buffer_.substr(0, newline);
-                buffer_.erase(0, newline + 1);
+                const auto newline = view.find('\n');
+                if (newline == std::string_view::npos) break;
+                std::string line{view.substr(0, newline)};
+                consume(newline + 1);
                 if (!line.empty() && line.back() == '\r') line.pop_back();
                 if (trim(line).empty()) continue;
                 data_str = std::move(line);
@@ -64,21 +68,22 @@ public:
                 if (bedrock_broken_) break;
                 if (!nextBedrockEvent(data_str, event_type)) break;
             } else {
-                std::size_t delim_pos = std::string::npos;
+                std::size_t delim_pos = std::string_view::npos;
                 std::size_t delim_len = 0;
-                auto pos_crlf = buffer_.find("\r\n\r\n");
-                auto pos_lf = buffer_.find("\n\n");
-                if (pos_crlf != std::string::npos && (pos_lf == std::string::npos || pos_crlf < pos_lf)) {
+                const auto pos_crlf = view.find("\r\n\r\n");
+                const auto pos_lf = view.find("\n\n");
+                if (pos_crlf != std::string_view::npos &&
+                    (pos_lf == std::string_view::npos || pos_crlf < pos_lf)) {
                     delim_pos = pos_crlf;
                     delim_len = 4;
-                } else if (pos_lf != std::string::npos) {
+                } else if (pos_lf != std::string_view::npos) {
                     delim_pos = pos_lf;
                     delim_len = 2;
                 }
-                if (delim_pos == std::string::npos) break;
+                if (delim_pos == std::string_view::npos) break;
 
-                std::string event_block = buffer_.substr(0, delim_pos);
-                buffer_.erase(0, delim_pos + delim_len);
+                const std::string event_block{view.substr(0, delim_pos)};
+                consume(delim_pos + delim_len);
 
                 std::istringstream stream(event_block);
                 std::string line;
@@ -652,6 +657,29 @@ public:
                 }
             }
         }
+        if (!finished_ && !bedrock_broken_ && !frame_overflow_ &&
+            pending().size() > kMaxPendingStreamFrameBytes) {
+            frame_overflow_ = true;
+            buffer_.clear();
+            read_offset_ = 0;
+            json err = {{"message", "stream frame exceeded maximum buffered size"},
+                        {"type", "stream_error"},
+                        {"code", "frame_too_large"}};
+            if (to_proto_ == "openai_responses") {
+                response_error_ = std::move(err);
+                out += completeResponse();
+            } else {
+                const json wrapped = {{"error", std::move(err)}};
+                if (to_proto_ == "anthropic") {
+                    out += "event: error\ndata: " + dumpJson(wrapped) + "\n\n";
+                } else if (to_proto_ == "gemini") {
+                    out += "data: " + dumpJson(wrapped) + "\n\n";
+                } else {
+                    out += "data: " + dumpJson(wrapped) + "\n\ndata: [DONE]\n\n";
+                }
+                finished_ = true;
+            }
+        }
         return out;
     }
 
@@ -917,11 +945,27 @@ private:
         return crc ^ 0xFFFFFFFFu;
     }
 
-    std::uint32_t readU32(std::size_t at) const {
-        return (static_cast<std::uint32_t>(static_cast<unsigned char>(buffer_[at])) << 24) |
-               (static_cast<std::uint32_t>(static_cast<unsigned char>(buffer_[at + 1])) << 16) |
-               (static_cast<std::uint32_t>(static_cast<unsigned char>(buffer_[at + 2])) << 8) |
-               static_cast<std::uint32_t>(static_cast<unsigned char>(buffer_[at + 3]));
+    std::string_view pending() const {
+        return std::string_view{buffer_}.substr(read_offset_);
+    }
+
+    void consume(std::size_t bytes) {
+        read_offset_ += bytes;
+        if (read_offset_ >= buffer_.size()) {
+            buffer_.clear();
+            read_offset_ = 0;
+        } else if (read_offset_ >= kCompactionThresholdBytes &&
+                   read_offset_ * 2 >= buffer_.size()) {
+            buffer_.erase(0, read_offset_);
+            read_offset_ = 0;
+        }
+    }
+
+    static std::uint32_t readU32(std::string_view view, std::size_t at) {
+        return (static_cast<std::uint32_t>(static_cast<unsigned char>(view[at])) << 24) |
+               (static_cast<std::uint32_t>(static_cast<unsigned char>(view[at + 1])) << 16) |
+               (static_cast<std::uint32_t>(static_cast<unsigned char>(view[at + 2])) << 8) |
+               static_cast<std::uint32_t>(static_cast<unsigned char>(view[at + 3]));
     }
 
     // Consumes one frame. Returns false when the buffer does not yet hold a whole
@@ -929,16 +973,17 @@ private:
     // which case `bedrock_broken_` stops the stream instead of resynchronising
     // on whatever looks like a length.
     bool nextBedrockEvent(std::string &data_out, std::string &event_type_out) {
-        if (buffer_.size() < 16) return false;
-        const std::uint32_t total = readU32(0);
-        const std::uint32_t header_length = readU32(4);
-        if (total < 16 || header_length > total - 16) {
+        const std::string_view view = pending();
+        if (view.size() < 16) return false;
+        const std::uint32_t total = readU32(view, 0);
+        const std::uint32_t header_length = readU32(view, 4);
+        if (total < 16 || total > kMaxPendingStreamFrameBytes || header_length > total - 16) {
             bedrock_broken_ = true;
             return false;
         }
-        if (buffer_.size() < total) return false;
-        if (readU32(8) != crc32Of(buffer_.data(), 8) ||
-            readU32(total - 4) != crc32Of(buffer_.data(), total - 4)) {
+        if (view.size() < total) return false;
+        if (readU32(view, 8) != crc32Of(view.data(), 8) ||
+            readU32(view, total - 4) != crc32Of(view.data(), total - 4)) {
             bedrock_broken_ = true;
             return false;
         }
@@ -948,19 +993,19 @@ private:
         std::string message_type = "event";
         std::string event_type;
         while (at < headers_end) {
-            const std::size_t name_length = static_cast<unsigned char>(buffer_[at++]);
+            const std::size_t name_length = static_cast<unsigned char>(view[at++]);
             if (at + name_length + 1 > headers_end) break;
-            const std::string name = buffer_.substr(at, name_length);
+            const std::string name{view.substr(at, name_length)};
             at += name_length;
-            const unsigned char type = static_cast<unsigned char>(buffer_[at++]);
+            const unsigned char type = static_cast<unsigned char>(view[at++]);
             const auto read_string = [&]() -> std::string {
                 if (at + 2 > headers_end) return {};
                 const std::size_t length =
-                    (static_cast<std::size_t>(static_cast<unsigned char>(buffer_[at])) << 8) |
-                    static_cast<unsigned char>(buffer_[at + 1]);
+                    (static_cast<std::size_t>(static_cast<unsigned char>(view[at])) << 8) |
+                    static_cast<unsigned char>(view[at + 1]);
                 at += 2;
                 if (at + length > headers_end) return {};
-                std::string value = buffer_.substr(at, length);
+                std::string value{view.substr(at, length)};
                 at += length;
                 return value;
             };
@@ -975,8 +1020,8 @@ private:
             case 6:
                 if (at + 2 <= headers_end) {
                     const std::size_t length =
-                        (static_cast<std::size_t>(static_cast<unsigned char>(buffer_[at])) << 8) |
-                        static_cast<unsigned char>(buffer_[at + 1]);
+                        (static_cast<std::size_t>(static_cast<unsigned char>(view[at])) << 8) |
+                        static_cast<unsigned char>(view[at + 1]);
                     at += 2 + length;
                 }
                 break;
@@ -991,9 +1036,9 @@ private:
         }
 
         const std::size_t payload_length = total - 4 - headers_end;
-        data_out = buffer_.substr(headers_end, payload_length);
+        data_out = std::string{view.substr(headers_end, payload_length)};
         event_type_out = message_type == "event" ? event_type : message_type + ":" + event_type;
-        buffer_.erase(0, total);
+        consume(total);
         return true;
     }
 
@@ -1003,6 +1048,7 @@ private:
     std::string request_id_;
     std::string stream_id_;
     std::string buffer_;
+    std::size_t read_offset_ = 0;
     bool finished_ = false;
     bool sent_role_ = false;
     bool sent_anthropic_start_ = false;
@@ -1033,6 +1079,7 @@ private:
     std::string tool_id_;
     std::string tool_name_;
     bool bedrock_broken_ = false;
+    bool frame_overflow_ = false;
 };
 
 StreamProtocolAdapter::StreamProtocolAdapter(const ProviderConfig &provider,
