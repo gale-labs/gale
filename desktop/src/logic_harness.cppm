@@ -1,0 +1,70 @@
+module;
+
+#include <nlohmann/json.hpp>
+#if defined(_MSC_VER)
+// Avoid clang-cl duplicate static-inline SSE2 intrinsic mangling across modules.
+#define TOML_ENABLE_SIMD 0
+#endif
+#include <toml++/toml.hpp>
+
+// Keep TOML + JSON module imports out of HuxerUI composable UI modules: Clang
+// 22 `-O2` miscompiles `std::vector<View>::emplace_back`'s captured `__end`
+// inside `overview.cppm` when `huxerui`, `tomlplusplus`, and `nlohmann.json`
+// merge `<vector>` GMFs in the same C++23 module unit.
+export module gale.desktop.logic_harness;
+
+import std;
+import gale.core;
+
+#include "../../shared/harness_config.hpp"
+
+export namespace lrdesktop {
+
+/// Result metadata returned after applying a coding-client configuration plan.
+struct HarnessSavedConfig {
+    bool changed = false;
+    std::filesystem::path backup;
+};
+
+/// Staged file merge preview produced before modifying a client config file.
+struct HarnessPlan {
+    std::filesystem::path path;
+    std::string original;
+    std::string updated;
+    bool exists = false;
+
+    bool wouldChange() const { return !exists || original != updated; }
+    bool operator==(const HarnessPlan &) const = default;
+};
+
+/// Returns the default configuration file path for the given coding client id.
+std::filesystem::path defaultHarnessPath(std::string_view client) {
+    return gale_harness::defaultHarnessPath(client);
+}
+
+/// Computes a non-destructive configuration merge plan for a coding client.
+std::expected<HarnessPlan, std::string_view> prepareHarness(
+    std::string_view client, const std::string &file, const std::string &url,
+    const std::string &model, bool authenticated, const std::filesystem::path &protected_path,
+    bool legacy_opencode = false) {
+    auto res = gale_harness::prepare(client, file, url, model, authenticated, protected_path,
+                                     legacy_opencode);
+    if (!res) return std::unexpected(res.error());
+    return HarnessPlan{.path = std::move(res->path),
+                       .original = std::move(res->original),
+                       .updated = std::move(res->updated),
+                       .exists = res->exists};
+}
+
+/// Atomically writes a prepared harness configuration plan and optional backup.
+std::expected<HarnessSavedConfig, std::string_view> applyHarness(const HarnessPlan &plan) {
+    gale_harness::Plan prepared{.path = plan.path,
+                                .original = plan.original,
+                                .updated = plan.updated,
+                                .exists = plan.exists};
+    auto res = gale_harness::apply(prepared);
+    if (!res) return std::unexpected(res.error());
+    return HarnessSavedConfig{.changed = res->changed, .backup = std::move(res->backup)};
+}
+
+} // namespace lrdesktop

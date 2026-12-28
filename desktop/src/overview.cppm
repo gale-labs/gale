@@ -3,12 +3,9 @@ import std;
 import huxerui;
 import gale.core;
 import gale.desktop.kit;
+import gale.desktop.logic_harness;
 import gale.desktop.logic_overview;
 import gale.desktop.runtime;
-import tomlplusplus;
-import nlohmann.json;
-
-#include "../../shared/harness_config.hpp"
 
 using namespace huxerui;
 using namespace lrdesktop;
@@ -671,9 +668,9 @@ View HarnessConfigCard(const Overview &overview, State<std::string> key, State<b
     auto model = UseState(TextEditingValue::FromText(
         overview.models_available.empty() ? "" : overview.models_available.front().id));
     auto file = UseState(TextEditingValue::FromText(gale::pathToUtf8(
-        gale_harness::defaultHarnessPath(ids.front()))));
+        defaultHarnessPath(ids.front()))));
     auto legacy = UseState(false);
-    auto plan = UseState(std::optional<gale_harness::Plan>{});
+    auto plan = UseState(std::optional<HarnessPlan>{});
     auto report = UseState(std::string{});
     auto error = UseState(std::string{});
     auto busy = UseState(false);
@@ -708,7 +705,7 @@ View HarnessConfigCard(const Overview &overview, State<std::string> key, State<b
                                        "无法确认网关配置文件路径。"})};
                 co_return;
             }
-            const auto next = gale_harness::prepare(client_id, destination, url, requested,
+            const auto next = prepareHarness(client_id, destination, url, requested,
                 !credential.empty(), gale::pathFromUtf8(config_path), legacy_format);
             if (!next) {
                 error = std::string{tr(harnessConfigError(next.error()))};
@@ -725,7 +722,7 @@ View HarnessConfigCard(const Overview &overview, State<std::string> key, State<b
         SegmentedButton({"Pi", "Codex", "Claude Code", "OpenCode"}, client.Get()).With(Enabled(!busy.Get())).OnChanged([=](std::size_t choice) {
             if (choice >= ids.size() || choice == client.Get()) return;
             client = choice;
-            file = TextEditingValue::FromText(gale::pathToUtf8(gale_harness::defaultHarnessPath(ids[choice])));
+            file = TextEditingValue::FromText(gale::pathToUtf8(defaultHarnessPath(ids[choice])));
             legacy = false;
             clear();
         }),
@@ -764,7 +761,7 @@ View HarnessConfigCard(const Overview &overview, State<std::string> key, State<b
                 .OnClick([=] {
                     const auto ready = plan.Get();
                     if (!ready || !ready->wouldChange() || busy.Get()) return;
-                    const auto saved = gale_harness::apply(*ready);
+                    const auto saved = applyHarness(*ready);
                     clear();
                     if (!saved) {
                         error = std::string{tr(harnessConfigError(saved.error()))};
