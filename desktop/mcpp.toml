@@ -42,6 +42,8 @@ main = "src/main.cpp"
 [build]
 sources = []
 dialect_cxxflags = ["-pthread"]
+bmi_schedule = "on"
+jobs = "auto"
 # No ldflags here. This binary wants DT_RPATH, which is what mcpp's
 # loader_contract already gives an executable, and it appends that decision
 # last: nothing a manifest adds can outrank it. It is also the right answer.
