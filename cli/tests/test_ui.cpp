@@ -9,6 +9,7 @@
 // table rather than as a failing command, so nothing caught it before.
 #include "cli_ui.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <sstream>
 #include <string>
@@ -18,6 +19,7 @@
 import gale.core;
 import nlohmann.json;
 
+#include "cli_bench_util.hpp"
 #include "cli_core.hpp"
 #include "cli_json.hpp"
 
@@ -318,6 +320,68 @@ void testPrintIssues() {
     LR_CHECK_EQ(lrcli::stripAnsi(out.str()), "no validation issues\n");
 }
 
+void testBenchValidationAndCostRanking() {
+    LR_GROUP("bench: validate completion shapes, reject HTML, and rank by cost per success");
+
+    using gale::WireShape;
+    // OpenAI / Azure
+    LR_CHECK(lrcli::isBenchCompletion(WireShape::OpenAi,
+        R"({"choices":[{"message":{"role":"assistant","content":""}}]})"));
+    LR_CHECK(!lrcli::isBenchCompletion(WireShape::OpenAi, R"({"choices":[]})"));
+    LR_CHECK(!lrcli::isBenchCompletion(WireShape::OpenAi, R"({"usage":{"prompt_tokens":5}})"));
+    LR_CHECK(!lrcli::isBenchCompletion(WireShape::OpenAi, R"({"error":{"message":"bad"},"choices":[{"message":{"content":"x"}}]})"));
+
+    // Anthropic
+    LR_CHECK(lrcli::isBenchCompletion(WireShape::Anthropic,
+        R"({"content":[{"type":"text","text":"ok"}]})"));
+    LR_CHECK(!lrcli::isBenchCompletion(WireShape::Anthropic,
+        R"({"type":"error","content":[{"type":"text","text":"fail"}]})"));
+
+    // Gemini / Vertex
+    LR_CHECK(lrcli::isBenchCompletion(WireShape::Gemini,
+        R"({"candidates":[{"content":{"parts":[{"text":"ok"}]}}]})"));
+    LR_CHECK(!lrcli::isBenchCompletion(WireShape::Gemini,
+        R"({"candidates":[{"finishReason":"STOP"}]})"));
+
+    // Responses
+    LR_CHECK(lrcli::isBenchCompletion(WireShape::Responses,
+        R"({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]})"));
+    LR_CHECK(!lrcli::isBenchCompletion(WireShape::Responses,
+        R"({"status":"failed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]})"));
+
+    // Ollama
+    LR_CHECK(lrcli::isBenchCompletion(WireShape::Ollama,
+        R"({"done":true,"message":{"content":"ok"}})"));
+    LR_CHECK(!lrcli::isBenchCompletion(WireShape::Ollama,
+        R"({"done":false,"message":{"content":"partial"}})"));
+
+    // Bedrock
+    LR_CHECK(lrcli::isBenchCompletion(WireShape::Bedrock,
+        R"({"output":{"message":{"content":[{"text":"ok"}]}}})"));
+    LR_CHECK(!lrcli::isBenchCompletion(WireShape::Bedrock,
+        R"({"output":{"message":{"content":[]}}})"));
+
+    // HTML portal on 200 fails even under application/json MIME type.
+    gale::ProviderConfig p;
+    p.protocol = "openai";
+    gale::UpstreamResult html_res;
+    html_res.ok = true;
+    html_res.status = 200;
+    html_res.headers = {{"Content-Type", "application/json"}};
+    html_res.body = "<!DOCTYPE html><html><body>Just a moment...</body></html>";
+    LR_CHECK(!lrcli::validateBenchResponse(p, html_res).empty());
+
+    // cheapest ranks positive per-success cost and ignores failed or zero-cost rows.
+    std::vector<lrcli::BenchRow> rows{
+        {.provider = "dead", .runs = 2, .succeeded = 0, .failures = 2, .cost = 0.001},
+        {.provider = "free", .runs = 1, .succeeded = 1, .failures = 0, .cost = 0.0},
+        {.provider = "three-ok", .runs = 3, .succeeded = 3, .failures = 0, .cost = 0.06},
+        {.provider = "one-ok", .runs = 1, .succeeded = 1, .failures = 0, .cost = 0.03},
+    };
+    LR_CHECK_EQ(lrcli::cheapestBenchIndex(rows), std::size_t{2});
+    LR_CHECK(std::abs(lrcli::benchUnitCost(rows[2]) - 0.02) < 1e-12);
+}
+
 } // namespace
 
 int main() {
@@ -332,5 +396,6 @@ int main() {
     testJsonWithInvalidUtf8Path();
     testTrAlias();
     testPrintIssues();
+    testBenchValidationAndCostRanking();
     return LR_SUMMARY("test_ui");
 }

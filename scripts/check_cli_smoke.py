@@ -107,9 +107,10 @@ def main():
                 run('serve', '--port', '0', code=3)
                 assert config.read_text() == '{broken'
 
-                # `bench` must warn to stderr in JSON mode, average latency over succeeded runs only,
-                # ignore fast HTTP errors in minimum latency, and exit non-zero when all runs fail.
-                calls = {'n': 0}
+                # `bench` must warn to stderr in JSON mode, validate completion bodies,
+                # reject 200 HTML/invalid responses with fabricated usage, price via routed
+                # upstream_model fallback, and rank cheapest by average cost per success.
+                calls = {'mode': 'flaky', 'n': 0}
 
                 class BenchHandler(BaseHTTPRequestHandler):
                     def do_POST(self):
@@ -117,17 +118,43 @@ def main():
                         _ = self.rfile.read(length) if length else b''
                         calls['n'] += 1
                         idx = calls['n']
-                        if idx in (1, 3):
-                            self.send_response(500)
-                            self.send_header('Content-Type', 'application/json')
+                        mode = calls['mode']
+                        if mode == 'flaky':
+                            if idx == 1:
+                                self.send_response(500)
+                                self.send_header('Content-Type', 'application/json')
+                                self.end_headers()
+                                self.wfile.write(b'{"error":"upstream failed","usage":{"prompt_tokens":99,"completion_tokens":99}}')
+                            elif idx == 2:
+                                self.send_response(200)
+                                self.send_header('Content-Type', 'application/json')
+                                self.end_headers()
+                                self.wfile.write(b'<!DOCTYPE html><html><body>WAF</body></html>')
+                            elif idx == 3:
+                                self.send_response(200)
+                                self.send_header('Content-Type', 'application/json')
+                                self.end_headers()
+                                self.wfile.write(b'{"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":50}}')
+                            else:
+                                time.sleep(0.03)
+                                self.send_response(200)
+                                self.send_header('Content-Type', 'application/json')
+                                self.end_headers()
+                                self.wfile.write(b'{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":3,"completion_tokens":1}}')
+                        elif mode == 'all_html':
+                            self.send_response(200)
+                            self.send_header('Content-Type', 'text/html')
                             self.end_headers()
-                            self.wfile.write(b'{"error":"upstream failed"}')
-                        else:
-                            time.sleep(0.03)
+                            self.wfile.write(b'<html><body>Portal</body></html>')
+                        elif mode == 'cost_rank':
                             self.send_response(200)
                             self.send_header('Content-Type', 'application/json')
                             self.end_headers()
-                            self.wfile.write(b'{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":3,"completion_tokens":1}}')
+                            if self.path.endswith('/p_bad/chat/completions'):
+                                # Invalid completion carrying fabricated usage must not win cheapest.
+                                self.wfile.write(b'{"error":"bad","usage":{"prompt_tokens":1,"completion_tokens":0}}')
+                            else:
+                                self.wfile.write(b'{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1000000,"completion_tokens":0}}')
 
                     def log_message(self, *a):
                         pass
@@ -153,8 +180,70 @@ def main():
                     assert 'costs money' in bench_reply.stderr, bench_reply.stderr
                     bench_doc = json.loads(bench_reply.stdout)
                     row = bench_doc['results'][0]
-                    assert row['runs'] == 4 and row['succeeded'] == 2 and row['failures'] == 2, row
+                    assert row['runs'] == 4 and row['succeeded'] == 1 and row['failures'] == 3, row
+                    assert row['prompt_tokens'] == 3 and row['completion_tokens'] == 1, row
                     assert row['latency_ms_min'] >= 20.0 and row['latency_ms_avg'] >= 20.0, row
+
+                    calls['mode'] = 'all_html'
+                    calls['n'] = 0
+                    html_reply = subprocess.run(
+                        [str(binary), '--config', str(bench_cfg), '--json', 'bench', '--model', 'm', '--runs', '1'],
+                        env=env, capture_output=True, text=True, timeout=20,
+                    )
+                    assert html_reply.returncode == 1, (html_reply.returncode, html_reply.stdout)
+                    html_doc = json.loads(html_reply.stdout)
+                    assert html_doc['results'][0]['status'] == 200 and html_doc['results'][0]['succeeded'] == 0, html_doc
+                    assert 'HTML' in html_doc['results'][0]['error'], html_doc
+
+                    # Cost ranking picks lowest per-success average via upstream_model pricing.
+                    calls['mode'] = 'cost_rank'
+                    calls['n'] = 0
+                    price_cfg = root / 'bench_price.json'
+                    base = f'http://127.0.0.1:{bench_srv.server_port}'
+                    price_cfg.write_text(json.dumps({
+                        'schema': 3,
+                        'providers': [
+                            {
+                                'id': 'p_bad',
+                                'base_url': f'{base}/p_bad',
+                                'models': ['m-alias'],
+                                'price_in_per_million': 0.001,
+                            },
+                            {
+                                'id': 'p_bulk',
+                                'base_url': f'{base}/p_bulk',
+                                'models': ['real-m'],
+                                'priority': 10,
+                                'model_prices': {
+                                    'real-m': {'price_in_per_million': 0.02, 'price_out_per_million': 0.0},
+                                    'm-alias': {'price_in_per_million': 99.0, 'price_out_per_million': 0.0},
+                                },
+                            },
+                            {
+                                'id': 'p_single',
+                                'base_url': f'{base}/p_single',
+                                'models': ['m-alias'],
+                                'priority': 20,
+                                'price_in_per_million': 0.03,
+                            },
+                        ],
+                        'routes': [{
+                            'model': 'm-alias',
+                            'targets': [
+                                {'provider': 'p_bad', 'model': 'm-alias'},
+                                {'provider': 'p_bulk', 'model': 'real-m'},
+                                {'provider': 'p_single', 'model': 'm-alias'},
+                            ],
+                        }],
+                    }), encoding='utf-8')
+                    # Run 3 iterations cleanly via human table: p_bulk has total $0.06 vs $0.09,
+                    # and each costs $0.02 vs $0.03 per successful request; p_bad fails.
+                    human_reply = subprocess.run(
+                        [str(binary), '--config', str(price_cfg), '--no-color', 'bench', '--model', 'm-alias', '--runs', '3'],
+                        env=env, capture_output=True, text=True, timeout=20,
+                    )
+                    assert human_reply.returncode == 0, (human_reply.returncode, human_reply.stdout, human_reply.stderr)
+                    assert 'cheapest here: p_bulk → real-m ($0.0200/successful request)' in human_reply.stdout, human_reply.stdout
 
                     fail_cfg = root / 'bench_fail.json'
                     fail_cfg.write_text(json.dumps({
