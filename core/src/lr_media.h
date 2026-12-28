@@ -8,7 +8,7 @@
 // usage object. The actual response bypasses this filter entirely.
 class MediaUsageFilter {
 public:
-    std::string feed(std::string_view input) {
+    inline std::string feed(std::string_view input) {
         std::string out;
         for (const char ch : input) {
             if (!in_string_) {
@@ -51,11 +51,11 @@ struct MediaRequest {
     bool stream = false;
     std::string boundary;
 
-    std::string contentType() const {
+    inline std::string contentType() const {
         return "multipart/form-data; boundary=" + boundary;
     }
 
-    std::string metadata() const {
+    inline std::string metadata() const {
         json out{{"model", model}, {"stream", stream}};
         // No file data in telemetry, even when log_bodies is enabled.
         out["parts"] = json::array();
@@ -67,7 +67,7 @@ struct MediaRequest {
         return out.dump(-1, ' ', false, json::error_handler_t::replace);
     }
 
-    std::string payload(std::string_view upstream_model) const {
+    inline std::string payload(std::string_view upstream_model) const {
         std::string out;
         bool has_model = false;
         for (const auto &part : parts) {
@@ -100,7 +100,7 @@ struct MediaRequest {
     }
 };
 
-std::expected<MediaRequest, std::string> readMediaMultipart(const h::ContentReader &reader) {
+inline std::expected<MediaRequest, std::string> readMediaMultipart(const h::ContentReader &reader) {
     MediaRequest media;
     std::size_t size = 0;
     bool too_large = false;
