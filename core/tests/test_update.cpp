@@ -7,6 +7,12 @@
 #include <openssl/objects.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
+#if !defined(_WIN32)
+#  include <cstdlib>
+#  include <sys/stat.h>
+#  include <sys/wait.h>
+#  include <unistd.h>
+#endif
 
 import gale.core;
 
@@ -327,6 +333,178 @@ int main() {
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
     }
+
+#if !defined(_WIN32) && !defined(__APPLE__)
+    LR_GROUP("Linux applyDesktopUpdate validates destinations, stages paired CLI, and rolls back on failure");
+    {
+        const auto dir = makeTempDir("linux-desktop-update");
+        const auto prefix = dir / "prefix with spaces";
+        const auto app_dir = prefix / "lib" / "gale";
+        const auto bin_dir = prefix / "bin";
+        const auto cli_bin = bin_dir / "gale";
+        const auto desktop_launcher = app_dir / "gale-desktop";
+        const auto desktop_bin = app_dir / "lib" / "desktop" / "gale-desktop.bin";
+        std::error_code ec;
+        std::filesystem::create_directories(app_dir / "lib" / "desktop", ec);
+        std::filesystem::create_directories(bin_dir, ec);
+
+        const auto writeScript = [](const std::filesystem::path &p, std::string_view body) {
+            {
+                std::ofstream out{p, std::ios::binary | std::ios::trunc};
+                out << body;
+            }
+            ::chmod(p.c_str(), 0755);
+        };
+        const auto makeArchive = [&](const std::filesystem::path &src_root,
+                                     const std::filesystem::path &archive_path) {
+            const std::string real_cmd = std::format(
+                "tar -czf '{}' -C '{}' '{}'",
+                pathToUtf8(archive_path),
+                pathToUtf8(src_root.parent_path()),
+                pathToUtf8(src_root.filename()));
+            return std::system(real_cmd.c_str()) == 0;
+        };
+
+        writeScript(cli_bin, "#!/bin/sh\necho old-cli\n");
+        writeScript(desktop_launcher,
+                    std::format("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+                                pathToUtf8(dir / "relaunch.log")));
+        writeScript(desktop_bin, "#!/bin/sh\necho old-bin\n");
+        {
+            std::ofstream out{app_dir / "old-marker"};
+            out << "old";
+        }
+
+        // Valid staged archive with wrapped `gale/` root.
+        const auto pkg_stage = dir / "pkg-src";
+        const auto pkg = pkg_stage / "gale";
+        std::filesystem::create_directories(pkg / "lib" / "desktop", ec);
+        writeScript(pkg / "gale-desktop",
+                    std::format("#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then exit 0; fi\n"
+                                "printf '%s\\n' \"$*\" >> '{}'\n",
+                                pathToUtf8(dir / "relaunch.log")));
+        writeScript(pkg / "lib" / "desktop" / "gale-desktop.bin", "#!/bin/sh\necho new-bin\n");
+        writeScript(pkg / "gale", "#!/bin/sh\necho new-cli\n");
+        {
+            std::ofstream out{pkg / "new-marker"};
+            out << "new";
+        }
+        const auto valid_tar = dir / "valid.tar.gz";
+        LR_CHECK(makeArchive(pkg, valid_tar));
+
+        // Broken smoke check archive fails before scheduling restart.
+        const auto broken_pkg = dir / "pkg-broken" / "gale";
+        std::filesystem::create_directories(broken_pkg / "lib" / "desktop", ec);
+        writeScript(broken_pkg / "gale-desktop", "#!/bin/sh\nexit 1\n");
+        writeScript(broken_pkg / "lib" / "desktop" / "gale-desktop.bin", "#!/bin/sh\nexit 0\n");
+        writeScript(broken_pkg / "gale", "#!/bin/sh\nexit 0\n");
+        const auto broken_tar = dir / "broken.tar.gz";
+        LR_CHECK(makeArchive(broken_pkg, broken_tar));
+
+        LR_CHECK(!applyDesktopUpdate(broken_tar, desktop_launcher, {}, false).has_value());
+        LR_CHECK(std::filesystem::exists(app_dir / "old-marker"));
+
+        // Symlink / directory at CLI destination must fail BEFORE restarting desktop.
+        std::filesystem::remove(cli_bin, ec);
+        std::filesystem::create_directories(cli_bin, ec);
+        LR_CHECK(!applyDesktopUpdate(valid_tar, desktop_launcher, {}, false).has_value());
+        std::filesystem::remove_all(cli_bin, ec);
+        std::filesystem::create_symlink("/nonexistent/gale", cli_bin, ec);
+        LR_CHECK(!applyDesktopUpdate(valid_tar, desktop_launcher, {}, false).has_value());
+        std::filesystem::remove(cli_bin, ec);
+        writeScript(cli_bin, "#!/bin/sh\necho old-cli\n");
+
+        // Inject a CLI mv failure via PATH shim inside a forked updater child -> rollback both.
+        const auto shim_dir = dir / "shim";
+        std::filesystem::create_directories(shim_dir, ec);
+        writeScript(shim_dir / "mv",
+                    std::format("#!/bin/sh\nsaw_staged=0\nlast=''\n"
+                                "for arg in \"$@\"; do\n"
+                                "  last=\"$arg\"\n"
+                                "  case \"$arg\" in *.gale.cli.*) saw_staged=1 ;; esac\n"
+                                "done\n"
+                                "if [ \"$saw_staged\" -eq 1 ] && [ \"$last\" = '{}' ]; then exit 1; fi\n"
+                                "exec /bin/mv \"$@\"\n",
+                                pathToUtf8(cli_bin)));
+        {
+            const lr_test::EnvGuard path_guard{"PATH"};
+            const std::string cur_path = std::getenv("PATH") ? std::getenv("PATH") : "";
+            path_guard.assign(pathToUtf8(shim_dir) + ":" + cur_path);
+            const auto result_path = prefix / "lib" / ".gale-update-last.json";
+            std::filesystem::remove(result_path, ec);
+            const pid_t child = ::fork();
+            LR_CHECK(child >= 0);
+            if (child == 0) {
+                const auto res = applyDesktopUpdate(valid_tar, desktop_launcher, {"--quiet"}, true);
+                ::_exit(res && res->applied && res->restart_required ? 0 : 2);
+            }
+            int st = 0;
+            ::waitpid(child, &st, 0);
+            LR_CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+            bool saw_result = false;
+            for (int i = 0; i < 150; ++i) {
+                if (std::filesystem::exists(result_path, ec)) {
+                    saw_result = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            LR_CHECK_MSG(saw_result, "detached update helper did not write result file");
+            if (saw_result) {
+                std::ifstream in{result_path};
+                const std::string body{std::istreambuf_iterator<char>{in},
+                                       std::istreambuf_iterator<char>{}};
+                LR_CHECK_MSG(body.find("\"phase\":\"cli_publish\"") != std::string::npos &&
+                                 body.find("\"rolled_back\":true") != std::string::npos,
+                             body);
+            }
+            LR_CHECK(std::filesystem::exists(app_dir / "old-marker"));
+            LR_CHECK(!std::filesystem::exists(app_dir / "new-marker"));
+            std::ifstream cli_in{cli_bin};
+            const std::string cli_txt{std::istreambuf_iterator<char>{cli_in},
+                                      std::istreambuf_iterator<char>{}};
+            LR_CHECK(cli_txt.find("old-cli") != std::string::npos);
+        }
+
+        // Clean paired update succeeds for both app tree and sibling CLI.
+        const auto result_path = prefix / "lib" / ".gale-update-last.json";
+        std::filesystem::remove(result_path, ec);
+        std::filesystem::remove(dir / "relaunch.log", ec);
+        const pid_t ok_child = ::fork();
+        LR_CHECK(ok_child >= 0);
+        if (ok_child == 0) {
+            const auto res = applyDesktopUpdate(valid_tar, desktop_launcher, {"--quiet"}, true);
+            ::_exit(res && res->applied && res->restart_required ? 0 : 2);
+        }
+        int ok_st = 0;
+        ::waitpid(ok_child, &ok_st, 0);
+        LR_CHECK(WIFEXITED(ok_st) && WEXITSTATUS(ok_st) == 0);
+        bool ok_done = false;
+        for (int i = 0; i < 150; ++i) {
+            if (std::filesystem::exists(result_path, ec)) {
+                ok_done = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        LR_CHECK_MSG(ok_done, "clean Linux update helper did not finish");
+        if (ok_done) {
+            std::ifstream in{result_path};
+            const std::string body{std::istreambuf_iterator<char>{in},
+                                   std::istreambuf_iterator<char>{}};
+            LR_CHECK_MSG(body.find("\"status\":\"ok\"") != std::string::npos, body);
+        }
+        LR_CHECK(std::filesystem::exists(app_dir / "new-marker"));
+        LR_CHECK(!std::filesystem::exists(app_dir / "old-marker"));
+        std::ifstream new_cli_in{cli_bin};
+        const std::string new_cli_txt{std::istreambuf_iterator<char>{new_cli_in},
+                                      std::istreambuf_iterator<char>{}};
+        LR_CHECK(new_cli_txt.find("new-cli") != std::string::npos);
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::filesystem::remove_all(dir, ec);
+    }
+#endif
 
     LR_GROUP("Ed25519 signed SHA256SUMS, update channels, and 504 Asset API fallback");
     {

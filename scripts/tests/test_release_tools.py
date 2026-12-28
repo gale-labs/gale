@@ -186,7 +186,7 @@ class ReleaseTools(unittest.TestCase):
             root = Path(tmp)
             dist = root / 'dist'
             dist.mkdir()
-            prefix = root / 'prefix'
+            prefix = root / 'prefix with spaces'
             bin_dir = prefix / 'bin'
             app_dir = prefix / 'lib' / 'gale'
             bin_dir.mkdir(parents=True)
@@ -195,10 +195,13 @@ class ReleaseTools(unittest.TestCase):
             (bin_dir / 'gale').chmod(0o755)
             (app_dir / 'gale-desktop').write_text('#!/bin/sh\necho old-desktop\n', encoding='utf-8')
             (app_dir / 'gale-desktop').chmod(0o755)
+            (app_dir / 'lib' / 'desktop').mkdir(parents=True)
+            (app_dir / 'lib' / 'desktop' / 'gale-desktop.bin').write_text('#!/bin/sh\necho old-bin\n', encoding='utf-8')
+            (app_dir / 'lib' / 'desktop' / 'gale-desktop.bin').chmod(0o755)
             (app_dir / 'keep-marker').write_text('previous-install', encoding='utf-8')
 
-            def write_tarball(desktop_exit_code: int, extra_file: str):
-                pkg = root / f'pkg-{desktop_exit_code}'
+            def write_tarball(desktop_exit_code: int, extra_file: str, include_bin: bool = True, multi_root: bool = False):
+                pkg = root / f'pkg-{desktop_exit_code}-{extra_file}'
                 pkg.mkdir(parents=True)
                 (pkg / 'gale').write_text('#!/bin/sh\necho new-cli\n', encoding='utf-8')
                 (pkg / 'gale').chmod(0o755)
@@ -206,14 +209,20 @@ class ReleaseTools(unittest.TestCase):
                     f'#!/bin/sh\necho new-desktop\nexit {desktop_exit_code}\n', encoding='utf-8'
                 )
                 (pkg / 'gale-desktop').chmod(0o755)
+                if include_bin:
+                    (pkg / 'lib' / 'desktop').mkdir(parents=True)
+                    (pkg / 'lib' / 'desktop' / 'gale-desktop.bin').write_text('elf-stub', encoding='utf-8')
+                    (pkg / 'lib' / 'desktop' / 'gale-desktop.bin').chmod(0o755)
                 (pkg / 'gale.desktop.in').write_text('[Desktop Entry]\nExec=@EXEC@\nIcon=@ICON@\n', encoding='utf-8')
                 (pkg / extra_file).write_text('marker', encoding='utf-8')
                 arch = os.uname().machine
                 platform = 'linux-x86_64' if arch in ('x86_64', 'amd64') else f'linux-{arch}'
                 tar_path = dist / f'gale-{platform}.tar.gz'
                 with tarfile.open(tar_path, 'w:gz') as tar:
-                    for item in pkg.iterdir():
-                        tar.add(item, arcname=f'gale/{item.name}')
+                    for item in pkg.rglob('*'):
+                        tar.add(item, arcname=f'gale/{item.relative_to(pkg).as_posix()}')
+                        if multi_root:
+                            tar.add(item, arcname=f'gale-dup/{item.relative_to(pkg).as_posix()}')
                 (dist / f'gale-{platform}.tar.gz.sha256').write_text(
                     hashlib.sha256(tar_path.read_bytes()).hexdigest() + f'  {tar_path.name}\n',
                     encoding='utf-8',
@@ -236,7 +245,42 @@ class ReleaseTools(unittest.TestCase):
             self.assertFalse(list((prefix / 'lib').glob('gale.new.*')))
             self.assertFalse((root / 'xdg/applications/gale.desktop').exists())
 
-            # 2. A healthy archive replaces cleanly and drops dropped legacy files.
+            # 2. Ambiguous multi-root package must be rejected cleanly.
+            write_tarball(0, 'dup-marker', multi_root=True)
+            dup_run = subprocess.run(
+                ['bash', str(ROOT / 'scripts/install.sh'), '--prefix', str(prefix)],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(dup_run.returncode, 0)
+            self.assertTrue((app_dir / 'keep-marker').is_file())
+
+            # 3. CLI rename failure after app move rolls back both app and CLI, leaving clean state.
+            write_tarball(0, 'mv-fail-marker')
+            shim_dir = root / 'shim'
+            shim_dir.mkdir()
+            (shim_dir / 'mv').write_text(
+                f'#!/bin/sh\nsaw_staged=0\nlast=""\n'
+                f'for arg in "$@"; do\n'
+                f'  last="$arg"\n'
+                f'  case "$arg" in *.new.*) saw_staged=1 ;; esac\n'
+                f'done\n'
+                f'if [ "$saw_staged" -eq 1 ] && [ "$last" = "{bin_dir / "gale"}" ]; then exit 1; fi\n'
+                f'exec /bin/mv "$@"\n',
+                encoding='utf-8',
+            )
+            (shim_dir / 'mv').chmod(0o755)
+            shim_env = env | {'PATH': f"{shim_dir}:{env['PATH']}"}
+            mv_fail = subprocess.run(
+                ['bash', str(ROOT / 'scripts/install.sh'), '--prefix', str(prefix)],
+                env=shim_env, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(mv_fail.returncode, 0)
+            self.assertTrue((app_dir / 'keep-marker').is_file())
+            self.assertFalse((app_dir / 'mv-fail-marker').exists())
+            self.assertIn('old-cli', (bin_dir / 'gale').read_text(encoding='utf-8'))
+            self.assertFalse((prefix / 'lib' / 'gale.txn.d').exists())
+
+            # 4. A healthy archive replaces cleanly (including spaced prefix) and drops legacy markers.
             write_tarball(0, 'healthy-marker')
             ok_run = subprocess.run(
                 ['bash', str(ROOT / 'scripts/install.sh'), '--prefix', str(prefix)],
@@ -247,6 +291,49 @@ class ReleaseTools(unittest.TestCase):
             self.assertFalse((app_dir / 'keep-marker').exists())
             self.assertIn('new-cli', (bin_dir / 'gale').read_text(encoding='utf-8'))
             self.assertTrue((root / 'xdg/applications/gale.desktop').is_file())
+
+            # 5. Directory or dangling symlink at CLI destination must fail BEFORE touching app/dest.
+            bad_prefix = root / 'bad-cli-dest'
+            (bad_prefix / 'bin' / 'gale').mkdir(parents=True)
+            (bad_prefix / 'bin' / 'gale' / 'sentinel').write_text('keep', encoding='utf-8')
+            dir_fail = subprocess.run(
+                ['bash', str(ROOT / 'scripts/install.sh'), '--prefix', str(bad_prefix)],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(dir_fail.returncode, 0)
+            self.assertTrue((bad_prefix / 'bin' / 'gale' / 'sentinel').is_file())
+            self.assertFalse((bad_prefix / 'lib' / 'gale').exists())
+
+            sym_prefix = root / 'sym-cli-dest'
+            (sym_prefix / 'bin').mkdir(parents=True)
+            (sym_prefix / 'bin' / 'gale').symlink_to('/nonexistent/target')
+            sym_fail = subprocess.run(
+                ['bash', str(ROOT / 'scripts/install.sh'), '--cli-only', '--prefix', str(sym_prefix)],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(sym_fail.returncode, 0)
+            self.assertTrue((sym_prefix / 'bin' / 'gale').is_symlink())
+
+            # 6. Prior uncommitted TXN directory is automatically rolled back on next run.
+            txn = prefix / 'lib' / 'gale.txn.d'
+            txn.mkdir()
+            (app_dir / 'partial-crash').write_text('bad', encoding='utf-8')
+            backup_app = prefix / 'lib' / 'gale.bak.999999'
+            backup_app.mkdir()
+            (backup_app / 'gale-desktop').write_text('#!/bin/sh\necho old\n', encoding='utf-8')
+            (backup_app / 'gale-desktop').chmod(0o755)
+            (txn / 'app_target').write_text(str(app_dir), encoding='utf-8')
+            (txn / 'app_backup').write_text(str(backup_app), encoding='utf-8')
+            (txn / 'had_app').write_text('1', encoding='utf-8')
+            (txn / 'had_bin').write_text('0', encoding='utf-8')
+            recovered_run = subprocess.run(
+                ['bash', str(ROOT / 'scripts/install.sh'), '--prefix', str(prefix)],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(recovered_run.returncode, 0, recovered_run.stderr)
+            self.assertTrue((app_dir / 'healthy-marker').is_file())
+            self.assertFalse((app_dir / 'partial-crash').exists())
+            self.assertFalse(txn.exists())
 
 
 if __name__ == '__main__':

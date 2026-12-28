@@ -1666,6 +1666,22 @@ std::expected<UpdateApplyResult, std::string> applyCliUpdate(
         return std::unexpected("cannot determine target installation directory");
     }
 
+#if !defined(_WIN32)
+    {
+        const auto dst_st = std::filesystem::symlink_status(current_executable, ec);
+        if (ec && ec != std::errc::no_such_file_or_directory) {
+            return std::unexpected(std::format("cannot inspect `{}` ({})",
+                                               pathToUtf8(current_executable), ec.message()));
+        }
+        if (dst_st.type() != std::filesystem::file_type::not_found &&
+            !std::filesystem::is_regular_file(dst_st)) {
+            return std::unexpected(std::format(
+                "refusing to replace non-regular CLI destination `{}`",
+                pathToUtf8(current_executable)));
+        }
+    }
+#endif
+
     const std::filesystem::path staged = dir / (".gale.update." + hexId(6));
     std::filesystem::copy_file(verified_binary, staged,
                                std::filesystem::copy_options::overwrite_existing, ec);
@@ -2004,47 +2020,87 @@ std::expected<UpdateApplyResult, std::string> applyDesktopUpdate(
     }
 
     std::filesystem::path extracted_root;
-    if (std::filesystem::is_regular_file(staging / "gale-desktop", ec) &&
-        std::filesystem::is_regular_file(staging / "lib" / "desktop" / "gale-desktop.bin",
-                                         ec)) {
+    std::size_t valid_roots = 0;
+    const auto is_valid_linux_pkg = [&](const std::filesystem::path &root) {
+        std::error_code check_ec;
+        return std::filesystem::is_regular_file(root / "gale-desktop", check_ec) &&
+               std::filesystem::is_regular_file(root / "lib" / "desktop" / "gale-desktop.bin",
+                                                check_ec) &&
+               std::filesystem::is_regular_file(root / "gale", check_ec);
+    };
+    if (is_valid_linux_pkg(staging)) {
         extracted_root = staging;
+        valid_roots = 1;
     } else {
         for (const auto &entry : std::filesystem::directory_iterator(staging, ec)) {
             if (!entry.is_directory(ec)) {
                 continue;
             }
-            if (std::filesystem::is_regular_file(entry.path() / "gale-desktop", ec) &&
-                std::filesystem::is_regular_file(
-                    entry.path() / "lib" / "desktop" / "gale-desktop.bin", ec)) {
-                extracted_root = entry.path();
-                break;
+            if (is_valid_linux_pkg(entry.path())) {
+                if (extracted_root.empty()) {
+                    extracted_root = entry.path();
+                }
+                ++valid_roots;
             }
         }
     }
-    if (extracted_root.empty()) {
+    if (valid_roots != 1 || extracted_root.empty()) {
         std::filesystem::remove_all(staging, ec);
         return std::unexpected(
-            "extracted archive does not contain a valid gale-desktop package");
+            "extracted archive must contain exactly one valid Linux gale package");
     }
 
-    // If installed under <prefix>/lib/gale, also update sibling <prefix>/bin/gale
-    // when that directory is writable.
+    ::chmod((extracted_root / "gale-desktop").c_str(), 0755);
+    ::chmod((extracted_root / "lib" / "desktop" / "gale-desktop.bin").c_str(), 0755);
+    ::chmod((extracted_root / "gale").c_str(), 0755);
+    if (!runCommandSync({pathToUtf8(extracted_root / "gale-desktop"), "--help"}) ||
+        !runCommandSync({pathToUtf8(extracted_root / "gale"), "--version"})) {
+        std::filesystem::remove_all(staging, ec);
+        return std::unexpected("staged Linux update executables failed smoke verification");
+    }
+
+    // If installed under <prefix>/lib/gale, also update sibling <prefix>/bin/gale.
+    // Validate its file type and stage beside it before asking desktop to exit,
+    // so non-regular destinations or unwritable prefixes fail cleanly upfront.
     std::string cli_target;
+    std::filesystem::path cli_staged;
     if (app_dir.filename() == "gale" && parent.filename() == "lib") {
         const auto bin_dir = parent.parent_path() / "bin";
         const auto candidate = bin_dir / "gale";
-        if (std::filesystem::exists(candidate, ec) && ::access(bin_dir.c_str(), W_OK) == 0) {
+        std::error_code st_ec;
+        const auto st = std::filesystem::symlink_status(candidate, st_ec);
+        if (st_ec && st_ec != std::errc::no_such_file_or_directory) {
+            std::filesystem::remove_all(staging, ec);
+            return std::unexpected(std::format("cannot inspect CLI destination `{}` ({})",
+                                               pathToUtf8(candidate), st_ec.message()));
+        }
+        if (st.type() != std::filesystem::file_type::not_found) {
+            if (!std::filesystem::is_regular_file(st)) {
+                std::filesystem::remove_all(staging, ec);
+                return std::unexpected(std::format(
+                    "refusing to replace non-regular CLI destination `{}`",
+                    pathToUtf8(candidate)));
+            }
             cli_target = pathToUtf8(candidate);
+            cli_staged = bin_dir / (".gale.cli." + hexId(6));
+            std::filesystem::copy_file(extracted_root / "gale", cli_staged,
+                                       std::filesystem::copy_options::overwrite_existing, st_ec);
+            if (st_ec) {
+                std::filesystem::remove(cli_staged, st_ec);
+                std::filesystem::remove_all(staging, ec);
+                return std::unexpected(std::format(
+                    "cannot stage CLI binary next to `{}` ({}); verified archive saved at `{}`",
+                    cli_target, st_ec.message(), pathToUtf8(verified_artifact)));
+            }
+            ::chmod(cli_staged.c_str(), 0755);
         }
     }
 
+    const std::filesystem::path ready_file = staging / ".helper-ready";
+    const std::filesystem::path result_file = parent / ".gale-update-last.json";
     const std::filesystem::path helper = parent / (".gale-apply-" + hexId(6) + ".sh");
     {
         std::ofstream out{helper, std::ios::binary | std::ios::trunc};
-        if (!out) {
-            std::filesystem::remove_all(staging, ec);
-            return std::unexpected("cannot write Linux update helper script");
-        }
         out << "#!/bin/sh\n"
             << "set -eu\n"
             << "pid=\"$1\"\n"
@@ -2052,33 +2108,114 @@ std::expected<UpdateApplyResult, std::string> applyDesktopUpdate(
             << "incoming=\"$3\"\n"
             << "staging=\"$4\"\n"
             << "cli_target=\"$5\"\n"
-            << "relaunch=\"$6\"\n"
-            << "shift 6\n"
+            << "cli_staged=\"$6\"\n"
+            << "ready_file=\"$7\"\n"
+            << "result_file=\"$8\"\n"
+            << "relaunch=\"$9\"\n"
+            << "shift 9\n"
             << "self=\"$0\"\n"
+            << "write_result() {\n"
+            << "  printf '{\"status\":\"%s\",\"phase\":\"%s\",\"rolled_back\":%s}\\n' \"$1\" \"$2\" \"$3\" > \"${result_file}.tmp.$$\" && mv -Tf \"${result_file}.tmp.$$\" \"$result_file\" || true\n"
+            << "}\n"
+            << "lock_file=\"${target}.update.lock\"\n"
+            << "if command -v flock >/dev/null 2>&1; then\n"
+            << "  exec 9>\"$lock_file\" || true\n"
+            << "  flock 9 2>/dev/null || true\n"
+            << "fi\n"
+            << ": > \"$ready_file\" || exit 1\n"
             << "i=0\n"
             << "while kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 150 ]; do\n"
             << "  sleep 0.2\n"
             << "  i=$((i + 1))\n"
             << "done\n"
-            << "backup=\"${target}.prev.${pid}\"\n"
-            << "rm -rf \"$backup\"\n"
-            << "mv \"$target\" \"$backup\"\n"
-            << "if ! mv \"$incoming\" \"$target\"; then\n"
-            << "  mv \"$backup\" \"$target\" 2>/dev/null || true\n"
+            << "if kill -0 \"$pid\" 2>/dev/null; then\n"
+            << "  write_result \"failed\" \"wait_parent_timeout\" \"false\"\n"
+            << "  [ -n \"$cli_staged\" ] && rm -f \"$cli_staged\" || true\n"
             << "  rm -rf \"$staging\" \"$self\"\n"
             << "  exit 1\n"
             << "fi\n"
-            << "if [ -n \"$cli_target\" ] && [ -f \"$target/gale\" ]; then\n"
-            << "  tmp_cli=\"${cli_target}.new.${pid}\"\n"
-            << "  if cp \"$target/gale\" \"$tmp_cli\" 2>/dev/null; then\n"
-            << "    chmod 0755 \"$tmp_cli\" 2>/dev/null || true\n"
-            << "    mv \"$tmp_cli\" \"$cli_target\" 2>/dev/null || rm -f \"$tmp_cli\"\n"
+            << "if [ -L \"$target\" ] || [ ! -d \"$target\" ]; then\n"
+            << "  write_result \"failed\" \"app_target_invalid\" \"false\"\n"
+            << "  [ -n \"$cli_staged\" ] && rm -f \"$cli_staged\" || true\n"
+            << "  rm -rf \"$staging\" \"$self\"\n"
+            << "  exit 1\n"
+            << "fi\n"
+            << "if [ -n \"$cli_target\" ] && { [ -L \"$cli_target\" ] || [ ! -f \"$cli_target\" ]; }; then\n"
+            << "  write_result \"failed\" \"cli_target_invalid\" \"false\"\n"
+            << "  [ -n \"$cli_staged\" ] && rm -f \"$cli_staged\" || true\n"
+            << "  rm -rf \"$staging\" \"$self\"\n"
+            << "  exit 1\n"
+            << "fi\n"
+            << "cli_backup=\"\"\n"
+            << "if [ -n \"$cli_target\" ]; then\n"
+            << "  cli_backup=\"${cli_target}.prev.${pid}\"\n"
+            << "  if ! cp -p \"$cli_target\" \"$cli_backup\"; then\n"
+            << "    write_result \"failed\" \"cli_backup\" \"false\"\n"
+            << "    [ -n \"$cli_staged\" ] && rm -f \"$cli_staged\" || true\n"
+            << "    rm -rf \"$staging\" \"$self\"\n"
+            << "    exit 1\n"
+            << "  fi\n"
+            << "fi\n"
+            << "backup=\"${target}.prev.${pid}\"\n"
+            << "rm -rf \"$backup\"\n"
+            << "if ! mv -T \"$target\" \"$backup\"; then\n"
+            << "  write_result \"failed\" \"app_backup\" \"false\"\n"
+            << "  [ -n \"$cli_backup\" ] && rm -f \"$cli_backup\" || true\n"
+            << "  [ -n \"$cli_staged\" ] && rm -f \"$cli_staged\" || true\n"
+            << "  rm -rf \"$staging\" \"$self\"\n"
+            << "  exit 1\n"
+            << "fi\n"
+            << "if ! mv -T \"$incoming\" \"$target\"; then\n"
+            << "  rolled=false\n"
+            << "  if mv -T \"$backup\" \"$target\" 2>/dev/null; then\n"
+            << "    rolled=true\n"
+            << "    [ -n \"$cli_backup\" ] && rm -f \"$cli_backup\" || true\n"
+            << "  fi\n"
+            << "  write_result \"failed\" \"app_publish\" \"$rolled\"\n"
+            << "  [ -n \"$cli_staged\" ] && rm -f \"$cli_staged\" || true\n"
+            << "  rm -rf \"$staging\" \"$self\"\n"
+            << "  if [ \"$rolled\" = \"true\" ] && [ \"$relaunch\" = \"1\" ] && [ \"$#\" -gt 0 ]; then\n"
+            << "    \"$@\" >/dev/null 2>&1 &\n"
+            << "  fi\n"
+            << "  exit 1\n"
+            << "fi\n"
+            << "if [ -n \"$cli_target\" ]; then\n"
+            << "  if ! mv -Tf \"$cli_staged\" \"$cli_target\"; then\n"
+            << "    rolled=true\n"
+            << "    if ! mv -Tf \"$cli_backup\" \"$cli_target\" 2>/dev/null; then rolled=false; fi\n"
+            << "    rm -rf \"$target\" 2>/dev/null || true\n"
+            << "    if ! mv -T \"$backup\" \"$target\" 2>/dev/null; then rolled=false; fi\n"
+            << "    write_result \"failed\" \"cli_publish\" \"$rolled\"\n"
+            << "    rm -f \"$cli_staged\" 2>/dev/null || true\n"
+            << "    if [ \"$rolled\" = \"true\" ]; then rm -rf \"$staging\"; fi\n"
+            << "    rm -f \"$self\"\n"
+            << "    if [ \"$rolled\" = \"true\" ] && [ \"$relaunch\" = \"1\" ] && [ \"$#\" -gt 0 ]; then\n"
+            << "      \"$@\" >/dev/null 2>&1 &\n"
+            << "    fi\n"
+            << "    exit 1\n"
             << "  fi\n"
             << "fi\n"
             << "rm -rf \"$backup\" \"$staging\" \"$self\"\n"
+            << "[ -n \"$cli_backup\" ] && rm -f \"$cli_backup\" || true\n"
+            << "write_result \"ok\" \"committed\" \"false\"\n"
             << "if [ \"$relaunch\" = \"1\" ] && [ \"$#\" -gt 0 ]; then\n"
             << "  \"$@\" >/dev/null 2>&1 &\n"
             << "fi\n";
+        out.flush();
+        if (!out) {
+            out.close();
+            std::filesystem::remove(helper, ec);
+            if (!cli_staged.empty()) std::filesystem::remove(cli_staged, ec);
+            std::filesystem::remove_all(staging, ec);
+            return std::unexpected("cannot write Linux update helper script");
+        }
+        out.close();
+        if (!out) {
+            std::filesystem::remove(helper, ec);
+            if (!cli_staged.empty()) std::filesystem::remove(cli_staged, ec);
+            std::filesystem::remove_all(staging, ec);
+            return std::unexpected("cannot close Linux update helper script");
+        }
     }
     ::chmod(helper.c_str(), 0700);
 
@@ -2088,6 +2225,9 @@ std::expected<UpdateApplyResult, std::string> applyDesktopUpdate(
         pathToUtf8(extracted_root),
         pathToUtf8(staging),
         cli_target,
+        cli_staged.empty() ? std::string{} : pathToUtf8(cli_staged),
+        pathToUtf8(ready_file),
+        pathToUtf8(result_file),
         relaunch ? "1" : "0",
     };
     if (relaunch) {
@@ -2099,8 +2239,23 @@ std::expected<UpdateApplyResult, std::string> applyDesktopUpdate(
 
     if (!spawnDetachedSh(helper, helper_args)) {
         std::filesystem::remove(helper, ec);
+        if (!cli_staged.empty()) std::filesystem::remove(cli_staged, ec);
         std::filesystem::remove_all(staging, ec);
         return std::unexpected("failed to launch Linux update helper");
+    }
+
+    bool helper_ready = false;
+    for (int tick = 0; tick < 200; ++tick) {
+        if (std::filesystem::exists(ready_file, ec)) {
+            helper_ready = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (!helper_ready) {
+        return std::unexpected(
+            std::format("Linux update helper failed readiness handshake; last status at `{}`",
+                        pathToUtf8(result_file)));
     }
 
     return UpdateApplyResult{
@@ -2108,7 +2263,8 @@ std::expected<UpdateApplyResult, std::string> applyDesktopUpdate(
         .restart_required = true,
         .launched_installer = false,
         .staged_path = verified_artifact,
-        .message = "Update staged; restarting gale-desktop",
+        .message = std::format("Update staged; restarting gale-desktop (status at `{}`)",
+                               pathToUtf8(result_file)),
     };
 #endif
 }

@@ -92,16 +92,100 @@ if [ "$UNINSTALL" -eq 1 ]; then
     exit 0
 fi
 
+check_cli_target() {
+    if [ -L "$TARGET" ] || { [ -e "$TARGET" ] && [ ! -f "$TARGET" ]; }; then
+        die "refusing to replace non-regular CLI destination $TARGET"
+    fi
+}
+
+check_app_target() {
+    if [ -L "$APP_DIR" ] || { [ -e "$APP_DIR" ] && [ ! -d "$APP_DIR" ]; }; then
+        die "refusing to replace non-directory desktop app destination $APP_DIR"
+    fi
+}
+
+move_replace() {
+    if [ "$OS" = "Linux" ]; then
+        mv -Tf "$1" "$2"
+    else
+        mv -f "$1" "$2"
+    fi
+}
+
 TMP_DIR="$(mktemp -d)"
 APP_STAGING=""
 APP_BACKUP=""
 BIN_STAGING=""
+BIN_BACKUP=""
+TXN_DIR=""
+TXN_ACTIVE=0
+
+restore_txn_dir() {
+    txn="$1"
+    [ -d "$txn" ] || return 0
+    if [ -f "$txn/committed" ]; then
+        [ -f "$txn/app_backup" ] && rm -rf "$(cat "$txn/app_backup")" 2>/dev/null || true
+        [ -f "$txn/bin_backup" ] && rm -f "$(cat "$txn/bin_backup")" 2>/dev/null || true
+        rm -rf "$txn"
+        return 0
+    fi
+    restored=1
+    if [ -f "$txn/cli_target" ]; then
+        cli_dst="$(cat "$txn/cli_target")"
+        had_bin="$(cat "$txn/had_bin" 2>/dev/null || echo 0)"
+        bin_bak="$(cat "$txn/bin_backup" 2>/dev/null || true)"
+        if [ "$had_bin" -eq 1 ]; then
+            if [ -n "$bin_bak" ] && [ -e "$bin_bak" ]; then
+                if ! move_replace "$bin_bak" "$cli_dst"; then
+                    restored=0
+                fi
+            elif [ ! -f "$cli_dst" ] || [ -L "$cli_dst" ]; then
+                restored=0
+            fi
+        else
+            rm -f "$cli_dst" 2>/dev/null || true
+        fi
+    fi
+    if [ -f "$txn/app_target" ]; then
+        app_dst="$(cat "$txn/app_target")"
+        had_app="$(cat "$txn/had_app" 2>/dev/null || echo 0)"
+        app_bak="$(cat "$txn/app_backup" 2>/dev/null || true)"
+        if [ "$had_app" -eq 1 ]; then
+            if [ -n "$app_bak" ] && [ -e "$app_bak" ]; then
+                if [ -e "$app_dst" ] || [ -L "$app_dst" ]; then
+                    rm -rf "$app_dst" 2>/dev/null || true
+                fi
+                if ! move_replace "$app_bak" "$app_dst"; then
+                    restored=0
+                fi
+            elif [ ! -d "$app_dst" ] || [ -L "$app_dst" ]; then
+                restored=0
+            fi
+        else
+            rm -rf "$app_dst" 2>/dev/null || true
+        fi
+    fi
+    if [ "$restored" -eq 1 ]; then
+        rm -rf "$txn"
+        return 0
+    fi
+    echo "warning: update rollback left recovery state at $txn" >&2
+    return 1
+}
+
 cleanup() {
+    rc=$?
+    trap - EXIT HUP INT TERM
+    if [ "$TXN_ACTIVE" -eq 1 ] && [ -n "$TXN_DIR" ]; then
+        restore_txn_dir "$TXN_DIR" || true
+        TXN_ACTIVE=0
+    fi
     rm -rf "$TMP_DIR"
     [ -n "$APP_STAGING" ] && rm -rf "$APP_STAGING" || true
     [ -n "$BIN_STAGING" ] && rm -rf "$BIN_STAGING" || true
+    exit "$rc"
 }
-trap cleanup EXIT
+trap cleanup EXIT HUP INT TERM
 
 # The Linux archive is the unit of distribution: it carries the CLI, the
 # desktop app, its private loader/libc closure and the menu-entry template.
@@ -160,9 +244,22 @@ else
         fetch "$URL.sha256" "$ARCHIVE.sha256" 2>/dev/null || true
         verify "$ARCHIVE" "$ARCHIVE.sha256"
         tar -xzf "$ARCHIVE" -C "$TMP_DIR" || die "the archive is not readable"
-        SOURCE_BINARY="$(find "$TMP_DIR" -maxdepth 2 -type f -name gale -perm -u+x | head -n 1)"
-        [ -n "$SOURCE_BINARY" ] || die "the archive has no gale binary"
-        PACKAGE_ROOT="$(dirname "$SOURCE_BINARY")"
+        PACKAGE_ROOT=""
+        pkg_matches=0
+        if [ -f "$TMP_DIR/gale-desktop" ] && [ -f "$TMP_DIR/lib/desktop/gale-desktop.bin" ] && [ -f "$TMP_DIR/gale" ]; then
+            PACKAGE_ROOT="$TMP_DIR"
+            pkg_matches=1
+        else
+            for candidate in "$TMP_DIR"/*; do
+                [ -d "$candidate" ] || continue
+                if [ -f "$candidate/gale-desktop" ] && [ -f "$candidate/lib/desktop/gale-desktop.bin" ] && [ -f "$candidate/gale" ]; then
+                    PACKAGE_ROOT="$candidate"
+                    pkg_matches=$((pkg_matches + 1))
+                fi
+            done
+        fi
+        [ "$pkg_matches" -eq 1 ] || die "archive must contain exactly one valid Linux gale package (gale, gale-desktop, lib/desktop/gale-desktop.bin)"
+        SOURCE_BINARY="$PACKAGE_ROOT/gale"
     else
         SOURCE_BINARY="$TMP_DIR/gale"
         URL="${BASE}/gale-${PLATFORM}"
@@ -184,42 +281,90 @@ if [ ! -w "$PREFIX" ] 2>/dev/null && [ ! -w "$parent" ] 2>/dev/null; then
     need_root "installing into $PREFIX"
 fi
 mkdir -p "$BIN_DIR"
+check_cli_target
 if [ "$INSTALL_DESKTOP" -eq 1 ] && [ "$OS" = "Linux" ]; then
     # The whole package moves: the launcher finds its private loader, libc and
     # resources relative to itself, so the desktop binary alone would not run.
-    # Stage beside the destination and verify it launches before replacing an
-    # existing install, rolling back if either move fails.
+    # Stage beside both destinations, verify both executables, and commit under
+    # a lock + recovery record so failures or interruptions restore both live paths.
     [ -n "$PACKAGE_ROOT" ] || die "internal: no package root to install from"
+    check_app_target
     APP_PARENT="$(dirname "$APP_DIR")"
     mkdir -p "$APP_PARENT"
+
+    LOCK_FILE="${APP_DIR}.update.lock"
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"$LOCK_FILE"
+        flock 9 || die "cannot acquire install lock $LOCK_FILE"
+    fi
+
+    TXN_PATH="${APP_DIR}.txn.d"
+    if [ -d "$TXN_PATH" ]; then
+        restore_txn_dir "$TXN_PATH" || die "pending update recovery at $TXN_PATH could not complete"
+        check_cli_target
+        check_app_target
+    fi
+
     APP_STAGING="${APP_DIR}.new.$$"
     APP_BACKUP="${APP_DIR}.bak.$$"
     BIN_STAGING="${TARGET}.new.$$"
-    rm -rf "$APP_STAGING" "$APP_BACKUP" "$BIN_STAGING"
+    BIN_BACKUP="${TARGET}.bak.$$"
+    rm -rf "$APP_STAGING" "$APP_BACKUP" "$BIN_STAGING" "$BIN_BACKUP"
     cp -a "$PACKAGE_ROOT" "$APP_STAGING" || die "cannot stage desktop app into $APP_STAGING"
+    chmod +x "$APP_STAGING/gale-desktop" "$APP_STAGING/lib/desktop/gale-desktop.bin" "$APP_STAGING/gale" 2>/dev/null || true
     if [ ! -x "$APP_STAGING/gale-desktop" ] || ! "$APP_STAGING/gale-desktop" --help >/dev/null 2>&1; then
         die "staged desktop app at $APP_STAGING/gale-desktop failed smoke check"
     fi
     install -m 0755 "$SOURCE_BINARY" "$BIN_STAGING" || die "cannot stage CLI binary"
+    if ! "$BIN_STAGING" --version >/dev/null 2>&1; then
+        die "staged CLI binary at $BIN_STAGING failed smoke check"
+    fi
+
+    rm -rf "$TXN_PATH"
+    mkdir -p "$TXN_PATH" || die "cannot create recovery directory $TXN_PATH"
+    TXN_DIR="$TXN_PATH"
+    printf '%s' "$APP_DIR" > "$TXN_DIR/app_target"
+    printf '%s' "$APP_BACKUP" > "$TXN_DIR/app_backup"
+    printf '%s' "$TARGET" > "$TXN_DIR/cli_target"
+    printf '%s' "$BIN_BACKUP" > "$TXN_DIR/cli_backup"
 
     had_existing=0
     if [ -e "$APP_DIR" ]; then
-        mv "$APP_DIR" "$APP_BACKUP" || die "cannot move existing desktop app aside"
         had_existing=1
     fi
-    if ! mv "$APP_STAGING" "$APP_DIR"; then
-        [ "$had_existing" -eq 1 ] && mv "$APP_BACKUP" "$APP_DIR" 2>/dev/null || true
+    printf '%s' "$had_existing" > "$TXN_DIR/had_app"
+
+    had_bin=0
+    if [ -f "$TARGET" ] && [ ! -L "$TARGET" ]; then
+        cp -p "$TARGET" "$BIN_BACKUP" || die "cannot back up existing CLI binary"
+        had_bin=1
+    fi
+    printf '%s' "$had_bin" > "$TXN_DIR/had_bin"
+    TXN_ACTIVE=1
+
+    if [ "$had_existing" -eq 1 ]; then
+        move_replace "$APP_DIR" "$APP_BACKUP" || die "cannot move existing desktop app aside"
+    fi
+    if ! move_replace "$APP_STAGING" "$APP_DIR"; then
+        restore_txn_dir "$TXN_DIR" || true
+        TXN_ACTIVE=0
         die "cannot publish desktop app to $APP_DIR"
     fi
     APP_STAGING=""
-    if ! mv -f "$BIN_STAGING" "$TARGET"; then
-        rm -rf "$APP_DIR" 2>/dev/null || true
-        [ "$had_existing" -eq 1 ] && mv "$APP_BACKUP" "$APP_DIR" 2>/dev/null || true
+    if ! move_replace "$BIN_STAGING" "$TARGET"; then
+        restore_txn_dir "$TXN_DIR" || true
+        TXN_ACTIVE=0
         die "cannot publish CLI binary to $TARGET"
     fi
     BIN_STAGING=""
+    : > "$TXN_DIR/committed"
+    TXN_ACTIVE=0
     [ "$had_existing" -eq 1 ] && rm -rf "$APP_BACKUP" || true
+    [ "$had_bin" -eq 1 ] && rm -f "$BIN_BACKUP" || true
+    rm -rf "$TXN_DIR"
+    TXN_DIR=""
     APP_BACKUP=""
+    BIN_BACKUP=""
     echo "Installed $TARGET"
     echo "Installed desktop app in $APP_DIR"
 
@@ -238,8 +383,9 @@ if [ "$INSTALL_DESKTOP" -eq 1 ] && [ "$OS" = "Linux" ]; then
     fi
 else
     BIN_STAGING="${TARGET}.new.$$"
-    install -m 0755 "$SOURCE_BINARY" "$BIN_STAGING"
-    mv -f "$BIN_STAGING" "$TARGET"
+    install -m 0755 "$SOURCE_BINARY" "$BIN_STAGING" || die "cannot stage CLI binary"
+    "$BIN_STAGING" --version >/dev/null 2>&1 || die "staged CLI binary failed smoke check"
+    move_replace "$BIN_STAGING" "$TARGET" || die "cannot publish CLI binary to $TARGET"
     BIN_STAGING=""
     echo "Installed $TARGET"
 fi
