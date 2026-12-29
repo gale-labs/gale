@@ -397,7 +397,8 @@ jobs:
           for english in \
             "Override server.host for this run only" \
             "Model to benchmark (required)" \
-            "Request body to replay (OpenAI chat JSON)" \
+            "Request body to replay (JSON)" \
+            "Request protocol: auto, chat, responses, anthropic, or gemini" \
             "Print the resolved config path" \
             "Maximum entries to fetch (default 50)" \
             "Ask every relay that serves a model the same question"; do

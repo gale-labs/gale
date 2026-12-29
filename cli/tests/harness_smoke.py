@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Verify persistent harness merging against isolated user configuration."""
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
 
 
@@ -101,7 +103,86 @@ def main():
         assert malformed_jsonc.read_text() == '{"providers":{},"bad":[,]}'
         run("pi", extra=("--file", str(config)), expected=3)
         assert config.read_bytes() == before
-    print("PASS: persistent Pi, Codex, Claude Code and OpenCode configuration merge")
+
+        seen_paths = []
+        seen_bodies = []
+
+        class MockRelay(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode("utf-8")
+                seen_paths.append(self.path)
+                seen_bodies.append(json.loads(raw))
+                if ":generateContent" in self.path:
+                    resp = {"candidates": [{"content": {"role": "model", "parts": [{"text": "gemini-ok"}]}, "finishReason": "STOP"}],
+                            "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 2, "totalTokenCount": 7}}
+                elif self.path.endswith("/v1/messages"):
+                    resp = {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-sonnet-4-6",
+                            "content": [{"type": "text", "text": "anthropic-ok"}], "stop_reason": "end_turn",
+                            "usage": {"input_tokens": 6, "output_tokens": 3}}
+                else:
+                    resp = {"id": "chatcmpl-1", "object": "chat.completion", "model": "gpt-4o",
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": "chat-ok"}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}}
+                encoded = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def log_message(self, *_args):
+                pass
+
+        relay = HTTPServer(("127.0.0.1", 0), MockRelay)
+        thread = threading.Thread(target=relay.serve_forever, daemon=True)
+        thread.start()
+        try:
+            relay_url = f"http://127.0.0.1:{relay.server_port}/v1"
+            replay_cfg = root / "replay-gale.json"
+            replay_cfg.write_text(json.dumps({
+                "server": {"host": "127.0.0.1", "port": 8766},
+                "providers": [
+                    {"id": "openai-stub", "base_url": relay_url, "protocol": "openai", "models": ["gpt-4o"]},
+                    {"id": "anthropic-stub", "base_url": relay_url, "protocol": "anthropic", "models": ["claude-sonnet-4-6"]},
+                    {"id": "gemini-stub", "base_url": relay_url, "protocol": "gemini", "models": ["gemini-2.5-flash"]},
+                ],
+                "routes": [],
+            }))
+            anthropic_req = root / "anthropic.json"
+            anthropic_req.write_text(json.dumps({"model": "claude-sonnet-4-6", "max_tokens": 64,
+                                                 "system": "Be terse", "messages": [{"role": "user", "content": "hi"}]}))
+            out = subprocess.run([str(gale), "--config", str(replay_cfg), "replay", "--file", str(anthropic_req),
+                                  "--provider", "openai-stub", "--show", "--json"],
+                                 env=env, capture_output=True, text=True, check=True)
+            parsed = json.loads(out.stdout)
+            assert parsed["protocol"] == "anthropic" and parsed["status"] == 200
+            assert json.loads(parsed["body"])["type"] == "message"
+            assert seen_paths[-1].endswith("/chat/completions") and seen_bodies[-1]["messages"][0]["role"] == "system"
+
+            # OpenAI Chat payload carrying `max_tokens` (without `system`) must still auto-detect as `chat`.
+            chat_with_max = root / "chat-max.json"
+            chat_with_max.write_text(json.dumps({"model": "gpt-4o", "max_tokens": 32,
+                                                 "messages": [{"role": "user", "content": "hi"}]}))
+            out_chat = subprocess.run([str(gale), "--config", str(replay_cfg), "replay", "--file", str(chat_with_max),
+                                       "--provider", "openai-stub", "--show", "--json"],
+                                      env=env, capture_output=True, text=True, check=True)
+            assert json.loads(out_chat.stdout)["protocol"] == "chat"
+
+            gemini_req = root / "gemini.json"
+            gemini_req.write_text(json.dumps({"contents": [{"role": "user", "parts": [{"text": "ping"}]}]}))
+            out_gem = subprocess.run([str(gale), "--config", str(replay_cfg), "replay", "--file", str(gemini_req),
+                                      "--provider", "gemini-stub", "--model", "gemini-2.5-flash", "--show", "--json"],
+                                     env=env, capture_output=True, text=True, check=True)
+            parsed_gem = json.loads(out_gem.stdout)
+            assert parsed_gem["protocol"] == "gemini" and parsed_gem["status"] == 200
+            assert seen_paths[-1].endswith("/v1beta/models/gemini-2.5-flash:generateContent")
+            assert "model" not in seen_bodies[-1]
+        finally:
+            relay.shutdown()
+            relay.server_close()
+
+    print("PASS: persistent Pi, Codex, Claude Code, OpenCode merge and multi-protocol replay")
 
 
 if __name__ == "__main__":

@@ -30,13 +30,61 @@ struct ReplayOptions {
     std::string file;
     std::string provider;
     std::string model;
+    std::string protocol = "auto";
     int timeout = 0;
     bool show = false;
     bool json = false;
 };
 
+std::optional<std::string> normalizeReplayProtocol(std::string_view raw) {
+    const std::string lower = gale::toLower(gale::trim(raw));
+    if (lower.empty() || lower == "auto") return std::string{"auto"};
+    if (lower == "chat" || lower == "openai") return std::string{"chat"};
+    if (lower == "responses" || lower == "openai_responses") return std::string{"responses"};
+    if (lower == "anthropic" || lower == "claude") return std::string{"anthropic"};
+    if (lower == "gemini" || lower == "vertex") return std::string{"gemini"};
+    return std::nullopt;
+}
+
+std::string detectReplayProtocol(const json &body) {
+    if (body.contains("input") || body.contains("instructions")) return "responses";
+    if (body.contains("contents") || body.contains("generationConfig") ||
+        body.contains("systemInstruction")) return "gemini";
+    if (body.contains("messages")) {
+        if (body.contains("system") || body.contains("anthropic_version") ||
+            body.contains("thinking") || body.contains("stop_sequences")) {
+            return "anthropic";
+        }
+        if (const auto tools = body.find("tools"); tools != body.end() && tools->is_array()) {
+            const bool anthropic_tools = std::ranges::any_of(*tools, [](const json &tool) {
+                return tool.is_object() && tool.contains("input_schema");
+            });
+            if (anthropic_tools) return "anthropic";
+        }
+    }
+    return "chat";
+}
+
+std::string providerIngressWire(std::string_view protocol) {
+    const std::string lower = gale::toLower(protocol);
+    if (lower == "anthropic") return "anthropic";
+    if (lower == "openai_responses") return "responses";
+    if (lower == "gemini" || lower == "vertex") return "gemini";
+    if (lower.empty() || lower == "openai" || lower == "azure") return "chat";
+    return {};
+}
+
 void runReplay(Context &ctx, const ReplayOptions &opts) {
     configureColor(ctx.noColor);
+    const auto requested_protocol = normalizeReplayProtocol(opts.protocol);
+    if (!requested_protocol) {
+        printError(std::format("{}: `{}` — {}",
+                               gale::i18n::tr("unknown protocol"), opts.protocol,
+                               gale::i18n::tr("expected auto, chat, responses, anthropic, or gemini")));
+        ctx.exitCode = kExitConfig;
+        return;
+    }
+
     auto store = loadStore(ctx);
     if (!store) {
         ctx.exitCode = kExitConfig;
@@ -45,8 +93,8 @@ void runReplay(Context &ctx, const ReplayOptions &opts) {
     const gale::AppConfig &config = store->config();
 
     if (opts.file.empty()) {
-        printError("replay needs a request body: pass --file request.json");
-        printHint("the body is an OpenAI chat request, exactly as the client would send it");
+        printError(tr("replay needs a request body: pass --file request.json"));
+        printHint(tr("the body is a chat, responses, anthropic, or gemini JSON request"));
         ctx.exitCode = kExitConfig;
         return;
     }
@@ -66,6 +114,8 @@ void runReplay(Context &ctx, const ReplayOptions &opts) {
         return;
     }
 
+    const std::string protocol =
+        *requested_protocol == "auto" ? detectReplayProtocol(body) : *requested_protocol;
     const std::string model = opts.model.empty() ? body.value("model", std::string{}) : opts.model;
     if (model.empty()) {
         printError("no model to replay: pass --model, or put one in the body");
@@ -106,20 +156,46 @@ void runReplay(Context &ctx, const ReplayOptions &opts) {
         return;
     }
 
-    // The same two steps the proxy takes: translate into the relay's protocol
-    // (a no-op for an OpenAI-compatible one) and pick its path.
-    json upstream_body = body;
-    upstream_body["model"] = upstream_model;
-    const std::string payload =
-        gale::adaptChatRequest(*provider, upstream_model, dumpJson(upstream_body),
-                                     /*stream=*/false);
-    const std::string path = gale::resolveChatPath(*provider, upstream_model,
-                                                        /*stream=*/false);
+    // Preserve same-wire requests verbatim (except model aliasing); otherwise
+    // normalize through OpenAI Chat and translate to the chosen relay's format.
+    const bool same_wire = providerIngressWire(provider->protocol) == protocol;
+    std::string payload;
+    if (same_wire) {
+        json upstream_body = body;
+        if (protocol != "gemini") {
+            upstream_body["model"] = upstream_model;
+        }
+        payload = dumpJson(upstream_body);
+    } else {
+        std::string chat_json;
+        if (protocol == "responses") {
+            chat_json = gale::adaptResponsesToChat(body_text);
+        } else if (protocol == "anthropic") {
+            chat_json = gale::adaptAnthropicToChat(body_text);
+        } else if (protocol == "gemini") {
+            chat_json = gale::adaptGeminiToChat(body_text, upstream_model);
+        } else {
+            chat_json = body_text;
+        }
+        json normalized_chat = json::parse(chat_json, nullptr, false);
+        if (!normalized_chat.is_object()) {
+            normalized_chat = body;
+        }
+        normalized_chat["model"] = upstream_model;
+        payload = gale::adaptChatRequest(*provider, upstream_model, dumpJson(normalized_chat),
+                                         /*stream=*/false);
+    }
+    const std::string path = gale::resolveChatPath(*provider, upstream_model, /*stream=*/false);
 
-    printNote(std::format("replaying against {} ({})", provider->id, provider->base_url), ctx.quiet);
+    const bool emit_json = opts.json || ctx.json;
+    const bool quiet_notes = ctx.quiet || emit_json;
+
+    printNote(std::format("replaying {} request against {} ({})", protocol, provider->id,
+                          provider->base_url),
+              quiet_notes);
     if (upstream_model != model) {
         printNote(std::format("  the route renames `{}` to `{}` upstream", model, upstream_model),
-                  ctx.quiet);
+                  quiet_notes);
     }
 
     const gale::UpstreamResult result =
@@ -136,17 +212,27 @@ void runReplay(Context &ctx, const ReplayOptions &opts) {
     const double cost = gale::estimateCost(p_in, p_out,
                                                  usage.tokens_prompt, usage.tokens_completion);
 
-    if (opts.json) {
-        const json payload{{"provider", provider->id},
-                            {"upstream_model", upstream_model},
-                            {"status", result.status},
-                            {"latency_ms", result.latency_ms},
-                            {"bytes", result.body.size()},
-                            {"prompt_tokens", usage.tokens_prompt},
-                            {"completion_tokens", usage.tokens_completion},
-                            {"cost_usd", cost},
-                            {"body", opts.show ? json(result.body) : json()}};
-        std::println("{}", dumpJson(payload, 2));
+    const auto reshapeResponse = [&]() -> std::string {
+        if (same_wire) return result.body;
+        const std::string chat_answer = gale::adaptChatResponse(*provider, result.body, model);
+        if (protocol == "responses") return gale::adaptChatToResponses(chat_answer, model);
+        if (protocol == "anthropic") return gale::adaptChatToAnthropic(chat_answer, model);
+        if (protocol == "gemini") return gale::adaptChatToGemini(chat_answer, model);
+        return chat_answer;
+    };
+
+    if (emit_json) {
+        const json payload_json{{"protocol", protocol},
+                                {"provider", provider->id},
+                                {"upstream_model", upstream_model},
+                                {"status", result.status},
+                                {"latency_ms", result.latency_ms},
+                                {"bytes", result.body.size()},
+                                {"prompt_tokens", usage.tokens_prompt},
+                                {"completion_tokens", usage.tokens_completion},
+                                {"cost_usd", cost},
+                                {"body", opts.show ? json(reshapeResponse()) : json()}};
+        std::println("{}", dumpJson(payload_json, 2));
         if (result.status < 200 || result.status >= 300) {
             ctx.exitCode = kExitFail;
         }
@@ -154,6 +240,7 @@ void runReplay(Context &ctx, const ReplayOptions &opts) {
     }
 
     KeyValues info;
+    info.add(gale::i18n::tr("PROTOCOL"), protocol);
     info.add(gale::i18n::tr("RELAY"), provider->id);
     info.add(gale::i18n::tr("STATUS"),
              colorStatus(result.status, std::to_string(result.status)));
@@ -167,9 +254,7 @@ void runReplay(Context &ctx, const ReplayOptions &opts) {
     }
     info.print();
 
-    // A relay that speaks another protocol answered in that protocol; showing
-    // the Chat form keeps one shape on screen whatever the relay is.
-    const std::string shown = gale::adaptChatResponse(*provider, result.body, model);
+    const std::string shown = reshapeResponse();
     if (opts.show) {
         std::println("{}", shown);
     } else {
@@ -186,7 +271,9 @@ void register_replay(CLI::App &root, Context &ctx) {
     auto opts = std::make_shared<ReplayOptions>();
     CLI::App *sub = root.add_subcommand(
         "replay", std::string(gale::i18n::tr("Send a saved request body to one relay")));
-    sub->add_option("--file", opts->file, lrcli::tr("Request body to replay (OpenAI chat JSON)"));
+    sub->add_option("--file", opts->file, lrcli::tr("Request body to replay (JSON)"));
+    sub->add_option("--protocol", opts->protocol,
+                    lrcli::tr("Request protocol: auto, chat, responses, anthropic, or gemini"));
     sub->add_option("--provider", opts->provider,
                     lrcli::tr("Relay to send it to (default: the first the policy would try)"));
     sub->add_option("--model", opts->model,

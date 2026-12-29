@@ -358,11 +358,12 @@ one that was logged — worse than not replaying it at all.
 
 | Option | Meaning |
 |---|---|
-| `--file` | Request body (OpenAI chat shape, required) |
+| `--file` | Request body JSON (`chat`, `responses`, `anthropic`, or `gemini`, required) |
+| `--protocol` | Request protocol: `auto`, `chat`, `responses`, `anthropic`, or `gemini` (default `auto`) |
 | `--provider` | Send it to this relay instead of the policy's first choice |
 | `--model` | Override the model in the body |
 | `--timeout` | Per-request timeout (default: the relay's own) |
-| `--show` | Print the answer body (converted back to chat shape if the relay speaks another protocol) |
+| `--show` | Print the answer body (kept in `--protocol` format) |
 | `--json` | Machine-readable output (global flag) |
 
 

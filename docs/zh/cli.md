@@ -348,11 +348,12 @@ gale replay --file request.json --provider openai-official --show
 
 | 选项 | 说明 |
 |---|---|
-| `--file` | 请求体文件（OpenAI Chat 形状，必填） |
+| `--file` | 请求体文件（`chat` / `responses` / `anthropic` / `gemini` JSON，必填） |
+| `--protocol` | 请求协议：`auto`、`chat`、`responses`、`anthropic` 或 `gemini`（默认 `auto`） |
 | `--provider` | 指定中转站；省略则用路由策略的首选 |
 | `--model` | 覆盖请求体里的模型名 |
 | `--timeout` | 单次超时（秒，默认用中转站自己的配置） |
-| `--show` | 打印回答正文（若上游是别的协议，会先转回 Chat 形状） |
+| `--show` | 打印回答正文（保留或转换回 `--protocol` 形状） |
 | `--json` | 以 JSON 输出（全局标志） |
 
 
