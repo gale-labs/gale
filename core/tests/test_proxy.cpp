@@ -2441,6 +2441,71 @@ void group23RequestDeadline(StubRelay &relay_b) {
     patient.server.request_deadline_sec = 0;
     proxy.updateConfig(patient);
     proxy.stop();
+
+    // Streaming header-gate deadline cancellation with nearly-spent budget (< 500ms floor):
+    // candidate 1 fails after burning most of the budget, then candidate 2 stalls on SSE headers;
+    // the 500ms gate floor must cancel the hung reader cleanly without waiting for upstream timeout.
+    {
+        std::mutex hang_mu;
+        std::condition_variable hang_cv;
+        bool release_hang = false;
+        httplib::Server slow_then_hang;
+        slow_then_hang.Post("/first/v1/chat/completions", [](const httplib::Request &, httplib::Response &res) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1700));
+            res.status = 503;
+            res.set_content(R"({"error":{"message":"slow-503"}})", "application/json");
+        });
+        slow_then_hang.Post("/second/v1/chat/completions", [&](const httplib::Request &, httplib::Response &res) {
+            {
+                std::unique_lock lock{hang_mu};
+                hang_cv.wait_for(lock, std::chrono::seconds(5), [&] { return release_hang; });
+            }
+            res.status = 200;
+            res.set_content("data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\ndata: [DONE]\n\n",
+                            "text/event-stream");
+        });
+        const int sse_port = slow_then_hang.bind_to_any_port("127.0.0.1");
+        LR_CHECK(sse_port > 0);
+        if (sse_port > 0) {
+            std::thread sse_thread([&] { slow_then_hang.listen_after_bind(); });
+            slow_then_hang.wait_until_ready();
+            gale::AppConfig sse_cfg;
+            sse_cfg.server.host = "127.0.0.1";
+            sse_cfg.server.port = 0;
+            sse_cfg.server.persist_telemetry = false;
+            sse_cfg.server.pass_through_unknown = false;
+            sse_cfg.server.request_deadline_sec = 2;
+            sse_cfg.server.max_attempts = 2;
+            const std::string base = std::format("http://127.0.0.1:{}", sse_port);
+            sse_cfg.providers = {
+                {.id = "sse-slow", .base_url = base + "/first/v1", .timeout_sec = 10, .connect_timeout_sec = 5},
+                {.id = "sse-hang", .base_url = base + "/second/v1", .timeout_sec = 10, .connect_timeout_sec = 5},
+            };
+            sse_cfg.routes = {{.model = "deadline-sse",
+                               .targets = {{.provider = "sse-slow"}, {.provider = "sse-hang"}}}};
+            gale::ProxyServer sse_proxy;
+            const auto sse_ok = sse_proxy.start(sse_cfg);
+            LR_CHECK_MSG(sse_ok.has_value(), sse_ok ? "" : sse_ok.error());
+            if (sse_ok && waitForHealth(sse_proxy.boundPort())) {
+                const auto t0 = std::chrono::steady_clock::now();
+                const Hit sse_hit =
+                    postJson(sse_proxy.boundPort(), "/v1/chat/completions", chatRequest("deadline-sse", true));
+                const double sse_elapsed =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                LR_CHECK_EQ(sse_hit.status, 504);
+                LR_CHECK_MSG(sse_elapsed >= 1.7 && sse_elapsed < 3.6,
+                             std::format("stream deadline took {:.2f}s (expected ~2.2s)", sse_elapsed));
+                sse_proxy.stop();
+            }
+            {
+                std::scoped_lock lock{hang_mu};
+                release_hang = true;
+            }
+            hang_cv.notify_all();
+            slow_then_hang.stop();
+            if (sse_thread.joinable()) sse_thread.join();
+        }
+    }
 }
 
 void group10Restart(gale::ProxyServer &proxy, const gale::AppConfig &config) {

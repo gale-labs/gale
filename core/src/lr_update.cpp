@@ -18,11 +18,15 @@ module;
 #    pragma comment(lib, "shell32.lib")
 #  endif
 #elif defined(__APPLE__)
+#  include <cerrno>
+#  include <cstring>
 #  include <mach-o/dyld.h>
 #  include <sys/stat.h>
 #  include <sys/wait.h>
 #  include <unistd.h>
 #else
+#  include <cerrno>
+#  include <cstring>
 #  include <sys/stat.h>
 #  include <sys/wait.h>
 #  include <unistd.h>
@@ -1279,13 +1283,29 @@ std::expected<UpdateApplyResult, std::string> applyCliUpdate(
     if (ec) {
         std::error_code rollback_ec;
         std::filesystem::rename(backup, current_executable, rollback_ec);
-        std::filesystem::remove(staged, rollback_ec);
+        std::error_code rm_ec;
+        std::filesystem::remove(staged, rm_ec);
+        if (rollback_ec) {
+            return std::unexpected(std::format(
+                "failed moving new binary into place: {}; rollback also failed: {}",
+                ec.message(), rollback_ec.message()));
+        }
         return std::unexpected(
             std::format("failed moving new binary into place: {}", ec.message()));
     }
     std::error_code clean_ec;
     std::filesystem::remove(backup, clean_ec);
 #else
+    // Apply the mode before the rename so a strict umask never exposes a
+    // non-executable replacement binary and chmod failures fail before swap.
+    if (::chmod(staged.c_str(), 0755) != 0) {
+        const int chmod_errno = errno;
+        std::error_code rm_ec;
+        std::filesystem::remove(staged, rm_ec);
+        return std::unexpected(std::format(
+            "cannot set executable permissions on `{}` ({}); verified binary saved at `{}`",
+            pathToUtf8(staged), std::strerror(chmod_errno), pathToUtf8(verified_binary)));
+    }
     std::filesystem::rename(staged, current_executable, ec);
     if (ec) {
         std::error_code rm_ec;
@@ -1300,9 +1320,6 @@ std::expected<UpdateApplyResult, std::string> applyCliUpdate(
                 pathToUtf8(current_executable), ec.message(), pathToUtf8(verified_binary)),
         };
     }
-    // Apply the mode after the rename: a strict umask (e.g. 077) can strip the
-    // execute bits from the newly created destination.
-    ::chmod(current_executable.c_str(), 0755);
 #endif
 
     return UpdateApplyResult{

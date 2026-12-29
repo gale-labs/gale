@@ -497,7 +497,13 @@ std::expected<void, std::string> JsPlugins::edit(std::string_view id, const json
     if (!isPluginProtocolName(id) || !std::ranges::any_of(snapshot(), [&](const auto &p) { return p->id == id; })) {
         return std::unexpected("Unknown plugin");
     }
-    const auto path = pluginManifestPath(directory_ / pathFromUtf8(id));
+    const auto dir = directory_ / pathFromUtf8(id);
+    const auto path = pluginManifestPath(dir);
+    std::string previous_manifest;
+    {
+        std::ifstream prev{path, std::ios::binary};
+        if (prev) previous_manifest.assign(std::istreambuf_iterator<char>{prev}, {});
+    }
     auto doc = readObject(path);
     if (!doc.is_object()) return std::unexpected("Cannot read plugin settings");
     // auto_update is provenance, not plugin settings: it lives in the meta file
@@ -510,15 +516,6 @@ std::expected<void, std::string> JsPlugins::edit(std::string_view id, const json
             auto_update = it->get<std::string>();
         } else if (it.key() != "id") return std::unexpected("Invalid plugin settings");
     }
-    if (auto_update) {
-        const auto dir = directory_ / pathFromUtf8(id);
-        auto meta = readPluginMeta(dir);
-        meta["auto_update"] = *auto_update;
-        meta["enabled"] = change.value("enabled", doc.value("enabled", false));
-        if (!writePluginMeta(dir, meta)) {
-            return std::unexpected("Cannot save plugin settings");
-        }
-    }
     if (const auto options = change.find("options"); options != change.end()) {
         const auto ui = pluginUi(doc, id);
         if (!ui) return std::unexpected(ui.error());
@@ -526,16 +523,34 @@ std::expected<void, std::string> JsPlugins::edit(std::string_view id, const json
     }
     const auto text = dumpJson(doc, 2);
     if (text.size() > kMaxSource) return std::unexpected("Plugin settings are too large");
-    auto temp = path;
-    temp += ".tmp-" + hexId(6);
-    std::ofstream file(temp, std::ios::binary);
-    file << text << '\n';
-    file.close();
-    std::error_code ec;
-    if (file) std::filesystem::rename(temp, path, ec);
-    if (!file || ec) {
-        std::filesystem::remove(temp, ec);
+    const auto writeAtomic = [](const std::filesystem::path &target, std::string_view payload) {
+        auto temp = target;
+        temp += ".tmp-" + hexId(6);
+        std::ofstream file(temp, std::ios::binary);
+        file.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        file.close();
+        std::error_code ec;
+        if (file) std::filesystem::rename(temp, target, ec);
+        if (!file || ec) {
+            std::filesystem::remove(temp, ec);
+            return false;
+        }
+        return true;
+    };
+    const std::string next_manifest = text + '\n';
+    if (!writeAtomic(path, next_manifest)) {
         return std::unexpected("Cannot save plugin settings");
+    }
+    if (auto_update) {
+        auto meta = readPluginMeta(dir);
+        meta["auto_update"] = *auto_update;
+        meta["enabled"] = change.value("enabled", doc.value("enabled", false));
+        if (!writePluginMeta(dir, meta)) {
+            if (!previous_manifest.empty() && !writeAtomic(path, previous_manifest)) {
+                reloadLocked();
+            }
+            return std::unexpected("Cannot save plugin settings");
+        }
     }
     reloadLocked();
     return {};

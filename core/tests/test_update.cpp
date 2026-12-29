@@ -309,8 +309,13 @@ int main() {
             std::ofstream out{new_bin, std::ios::binary};
             out << "new-binary-v9.9.9";
         }
-
+#if !defined(_WIN32)
+        const ::mode_t previous_umask = ::umask(0077);
+#endif
         const auto applied = applyCliUpdate(new_bin, target_bin);
+#if !defined(_WIN32)
+        ::umask(previous_umask);
+#endif
         LR_CHECK_MSG(applied.has_value(), applied ? "" : applied.error());
         if (applied) {
             LR_CHECK(applied->applied);
@@ -318,6 +323,10 @@ int main() {
             std::string content{std::istreambuf_iterator<char>{in},
                                 std::istreambuf_iterator<char>{}};
             LR_CHECK_EQ(content, std::string{"new-binary-v9.9.9"});
+#if !defined(_WIN32)
+            struct stat st{};
+            LR_CHECK(::stat(target_bin.c_str(), &st) == 0 && (st.st_mode & 0777) == 0755);
+#endif
         }
 
         // Calling applyDesktopUpdate on a non-installed binary must not destroy it.

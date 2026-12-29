@@ -382,6 +382,38 @@ int main() {
         LR_CHECK_MSG(empty && empty->status == 200, desc(empty));
     }
 
+    // ── 10. JsPlugins::edit atomicity across manifest + meta ─────────────────
+    LR_GROUP("plugin edit keeps meta and manifest synchronized on option validation errors");
+    {
+        const auto guarded_dir = temp.dir / "plugins" / "atomic-edit";
+        std::filesystem::create_directories(guarded_dir);
+        const std::string initial_manifest = json{
+            {"enabled", true},
+            {"entry", "index.mjs"},
+            {"options", {{"mode", "fast"}}},
+            {"ui", {{"fields", json::array({{{"key", "mode"}, {"kind", "text"}, {"label", "Mode"}}})}}}
+        }.dump(2) + "\n";
+        std::ofstream(guarded_dir / "index.mjs") << "export function onRequest(body) { return body; }\n";
+        std::ofstream(guarded_dir / "gale.json") << initial_manifest;
+        const std::string initial_meta = R"({"auto_update":"off","enabled":true})" "\n";
+        std::ofstream(guarded_dir / ".gale-meta.json") << initial_meta;
+
+        LR_CHECK(post("/__gale/plugins/reload", json::object())->status == 200);
+        const auto bad = post("/__gale/plugins", {
+            {"id", "atomic-edit"},
+            {"auto_update", "on"},
+            {"enabled", false},
+            {"options", {{"mode", 42}}}
+        });
+        LR_CHECK_MSG(bad && bad->status == 422, desc(bad));
+        std::ifstream m_in(guarded_dir / "gale.json", std::ios::binary);
+        const std::string after_manifest((std::istreambuf_iterator<char>(m_in)), {});
+        std::ifstream meta_in(guarded_dir / ".gale-meta.json", std::ios::binary);
+        const std::string after_meta((std::istreambuf_iterator<char>(meta_in)), {});
+        LR_CHECK_EQ(after_manifest, initial_manifest);
+        LR_CHECK_EQ(after_meta, initial_meta);
+    }
+
     proxy.stop();
     return LR_SUMMARY("plugin market");
 }
