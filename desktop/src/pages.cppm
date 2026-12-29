@@ -29,22 +29,9 @@ View KeyPrompt(State<std::string> key, std::function<void()> on_connected, std::
         Spacer(),
         Row {
             Spacer(),
-            AccentCard(Column {
-                Row {
-                    Row {
-                        glyph(Ico::Logo, 22.0F, theme.colors.on_primary),
-                    }
-                        .With(Frame{.width = 36.0F, .height = 36.0F},
-                              MainAlign(MainAxisAlignment::Center),
-                              CrossAlign(CrossAxisAlignment::Center),
-                              Background(theme.colors.primary),
-                              CornerRadius(theme.shapes.medium)),
-                    Spacer().With(Grow()),
-                },
-                Text(tr({"Connect to Gale gateway", "连接到 Gale 网关"}), TextRole::Title)
-                    .Style(TextStyle{.font = Font::System(20.0F).WithWeight(FontWeight::SemiBold),
-                                     .foreground = theme.colors.on_surface}),
-                Caption(std::string{message}),
+            Card(Column {
+                SectionTitle(tr({"Connect to Gale gateway", "连接到 Gale 网关"}),
+                             std::string{message}),
                 TextField(input)
                     .Secure(!reveal.Get())
                     .Label(tr({"Gateway API key", "网关密钥"}))
@@ -53,17 +40,17 @@ View KeyPrompt(State<std::string> key, std::function<void()> on_connected, std::
                                                : tr({"Show key", "显示密钥"}))
                     .OnTrailingIconClick([reveal] { reveal = !reveal.Get(); })
                     .OnChanged([input](const TextEditingValue &value) { input = value; }),
-                Button(tr({"Connect", "连接"}))
+                Button(tr({"Connect gateway", "连接网关"}))
                     .With(Enabled(!input->text.empty()), Align(HorizontalAlignment::Stretch))
                     .OnClick([=] {
                         key = input->text;
                         input = TextEditingValue::FromText("");
                         on_connected();
                     }),
-                Caption(tr({"Check or reset server.api_key in your config file if needed.",
+                Caption(tr({"Set or check server.api_key in config.json.",
                             "可在配置文件 server.api_key 中查看或修改密钥。"})),
             }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch)))
-                .With(Frame{.width = 460.0F, .max_width = 460.0F}),
+                .With(Frame{.width = 440.0F, .max_width = 440.0F}),
             Spacer(),
         }.With(CrossAlign(CrossAxisAlignment::Center)),
         Spacer(),
@@ -330,7 +317,9 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
     };
 
     const bool initial_loading = busy.Get() && !data->valid && data->error.empty() && data->status == 0;
-    View body = Busy(tr({"Loading...", "加载中…"}));
+    View body = StyledScroll(
+                    PageSkeleton(index).With(Padding(EdgeInsets{.right = 10.0F})))
+                    .With(Grow());
     if (!initial_loading && !data->error.empty()) {
         body = ErrorText(std::format("{} · {}", tr({"Gateway unavailable", "无法连接网关"}),
                                      data->error));
@@ -413,11 +402,10 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                                     edit = ProviderEditor{.open = true, .creating = true};
                                 })}
                               : View{})}
-                    : ScrollView {
+                    : StyledScroll(
                           Column { std::move(wall) }.With(
-                              Spacing(14.0F), CrossAlign(CrossAxisAlignment::Stretch),
-                              Padding(EdgeInsets{.right = 14.0F})),
-                      }.With(ScrollBar(), Grow()),
+                              Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch),
+                              Padding(EdgeInsets{.right = 10.0F}))).With(Grow()),
             }.With(Spacing(12.0F), Grow(), CrossAlign(CrossAxisAlignment::Stretch));
         } else if (index == 2) {
             const std::string needle = route_query.Get();
@@ -464,33 +452,18 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                     Button(tr({"Add route", "新增路由"}))
                         .With(Enabled(!data->providers.empty()))
                         .OnClick([=] { route_edit = RouteEditor{.open = true, .creating = true}; }),
-                }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
-                TonalCard(Row {
-                    glyph(Ico::Routes, 15.0F, toneOf(UseTheme(), ToneRole::Info).fg),
-                    Column {
-                        Text(tr({"Model routing & automatic failover",
-                                 "模型路由与自动故障转移"}),
-                             TextRole::Body)
-                            .Style(TextStyle{
-                                .font = Font::System(13.5F).WithWeight(FontWeight::Medium),
-                                .foreground = UseTheme().colors.on_surface}),
-                        Caption(tr({"Requests try each hop top-to-bottom until one answers. Each route "
-                                    "inherits the global policy unless overridden.",
-                                    "请求按顺序自上而下尝试目标中转站；每条路由默认继承全局策略，也可单独覆盖。"})),
-                    }.With(Grow(), Spacing(2.0F), CrossAlign(CrossAxisAlignment::Stretch)),
-                    BadgePill(std::format("{} · {}", tr({"Policy", "策略"}), policy),
-                              ToneRole::Info),
-                    TextBtn(Button(tr({"Adjust policy", "调整策略"}))
+                }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
+                Row {
+                    Caption(std::format("{}  {}", tr({"Default policy", "默认策略"}), policy)),
+                    TextBtn(Button(tr({"Change policy", "调整策略"}))
                                 .OnClick([=] {
                                     settings_section =
                                         static_cast<std::size_t>(SettingsSection::Routing);
                                     on_navigate(5);
                                 })),
-                }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center))),
-                Row {
+                    Spacer().With(Grow()),
                     Caption(std::format("{} / {} {}", visible_routes.size(), data->routes.size(),
-                                        tr({"routes shown", "条路由"})))
-                        .With(Grow()),
+                                        tr({"routes", "条路由"}))),
                     data->routes.size() == visible_routes.size()
                         ? View{}
                         : View{TextBtn(Button(tr({"Clear filter", "清除筛选"})).OnClick([=] {
@@ -498,19 +471,18 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                               route_query = std::string{};
                               route_status = std::string{};
                           }))},
-                }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
+                }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
                 PluginPanelRows("routes", data.Get(), key, options_edit),
                 visible_routes.empty()
                     ? View{EmptyState(
                           Ico::Routes,
-                          data->routes.empty() ? std::string{tr({"No routes yet", "还没有路由"})}
-                                               : std::string{tr({"Nothing matches", "没有匹配项"})},
+                          data->routes.empty() ? std::string{tr({"No routes", "暂无路由"})}
+                                               : std::string{tr({"No matching routes", "没有匹配的路由"})},
                           data->routes.empty()
-                              ? std::string{tr({"A route names a model and lists the relays that "
-                                                "answer it.",
-                                                "路由把一个模型名映射到若干中转站。"})}
-                              : std::string{tr({"Clear the search or pick another status.",
-                                                "清空搜索或换一个状态。"})},
+                              ? std::string{tr({"Map a model name to one or more relays.",
+                                                "将模型名指向一个或多个中转站。"})}
+                              : std::string{tr({"Clear search or status filter.",
+                                                "清空搜索或切换状态筛选。"})},
                           data->routes.empty()
                               ? View{Button(tr({"Add route", "新增路由"}))
                                          .With(Enabled(!data->providers.empty()))
@@ -519,11 +491,10 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                                                  RouteEditor{.open = true, .creating = true};
                                          })}
                               : View{})}
-                    : View{ScrollView {
+                    : View{StyledScroll(
                           Column { std::move(wall) }.With(
-                              Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch),
-                              Padding(EdgeInsets{.right = 14.0F})),
-                      }.With(ScrollBar(), Grow())},
+                              Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch),
+                              Padding(EdgeInsets{.right = 10.0F}))).With(Grow())},
             }.With(Spacing(12.0F), Grow(), CrossAlign(CrossAxisAlignment::Stretch));
         } else if (index == 3) {
             const std::vector<LogLine> visible =
@@ -565,8 +536,8 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                             }),
                             true),
                         OutlinedBtn(
-                            Button(logs_paused.Get() ? tr({"Resume", "继续刷新"})
-                                                     : tr({"Pause", "暂停刷新"}))
+                            Button(logs_paused.Get() ? tr({"Resume refresh", "继续刷新"})
+                                                     : tr({"Pause refresh", "暂停刷新"}))
                                 .OnClick([=] { logs_paused = !logs_paused.Get(); }),
                             true),
                         Spacer().With(Grow()),
@@ -582,15 +553,14 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                 visible.empty()
                     ? View{EmptyState(
                           Ico::Logs,
-                          data->logs.empty() ? std::string{tr({"No requests yet", "还没有请求"})}
-                                             : std::string{tr({"Nothing matches", "没有匹配项"})},
+                          data->logs.empty() ? std::string{tr({"No requests yet", "暂无请求"})}
+                                             : std::string{tr({"No matching logs", "没有匹配的日志"})},
                           data->logs.empty()
-                              ? std::string{tr({"Point a client at this gateway and its traffic "
-                                                "appears here as it happens.",
-                                                "把客户端指向这个网关，流量会实时出现在这里。"})}
-                              : std::string{tr({"Clear the search or pick another outcome.",
-                                                "清空搜索或换一个结果筛选。"})})}
-                    : View{ScrollView {
+                              ? std::string{tr({"Traffic appears here once a client calls the gateway.",
+                                                "客户端向网关发请求后，记录会显示在这里。"})}
+                              : std::string{tr({"Clear search or status filters.",
+                                                "清空搜索或切换筛选条件。"})})}
+                    : View{StyledScroll(
                           Column {
                               ForEach(visible, [=](const LogLine &line) {
                                   const bool selected = log_detail->open &&
@@ -599,9 +569,8 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                                       log_detail = LogDetail{.open = true, .seq = line.seq};
                                   });
                               }),
-                          }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch),
-                                 Padding(EdgeInsets{.right = 14.0F})),
-                      }.With(ScrollBar(), Grow())},
+                          }.With(Spacing(2.0F), CrossAlign(CrossAxisAlignment::Stretch),
+                                 Padding(EdgeInsets{.right = 10.0F}))).With(Grow())},
             }.With(Spacing(12.0F), Grow(), CrossAlign(CrossAxisAlignment::Stretch));
         } else if (index == 4) {
             const std::size_t active_tab = plugin_tab.Get();
@@ -697,11 +666,10 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
             }
             body = Column {
                 Row {
-                    Text(std::format("{} {}", data->plugins.size(),
-                                     tr({"plugins", "个插件"})),
-                         TextRole::Label)
+                    Caption(std::format("{} {}", data->plugins.size(),
+                                        tr({"installed", "个已安装"})))
                         .With(Grow()),
-                    OutlinedBtn(Button(tr({"Check updates", "检查更新"})).OnClick([=] {
+                    OutlinedBtn(Button(tr({"Check plugin updates", "检查插件更新"})).OnClick([=] {
                         if (busy) {
                             return;
                         }
@@ -712,15 +680,12 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                                                         pluginCheckUpdatesRequest(false));
                             busy = false;
                             toast.Show(reply.reachable() && reply.ok()
-                                           ? tr({"Update check finished", "更新检查完成"})
-                                           : tr({"Update check failed", "更新检查失败"}));
+                                           ? tr({"Plugin updates checked", "插件更新检查完成"})
+                                           : tr({"Plugin update check failed", "检查插件更新失败"}));
                             saved();
                         });
                     })),
-                    Button(tr({"Install plugin", "安装插件"})).OnClick([=] {
-                        install = PluginInstall{.open = true};
-                    }),
-                    OutlinedBtn(Button(tr({"Reload", "重新加载"})).OnClick([=] {
+                    OutlinedBtn(Button(tr({"Reload plugins", "重载插件"})).OnClick([=] {
                         if (busy) {
                             return;
                         }
@@ -732,14 +697,17 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                             saved();
                         });
                     })),
-                }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
+                    Button(tr({"Install plugin", "安装插件"})).OnClick([=] {
+                        install = PluginInstall{.open = true};
+                    }),
+                }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
                 Tabs(std::move(tab_labels), plugin_tab)
                     .OnChanged([=](std::size_t position) { plugin_tab = position; }),
-                ScrollView {
-                    Column { std::move(tab_body) }.With(Padding(EdgeInsets{.right = 14.0F}),
-                                                       CrossAlign(CrossAxisAlignment::Stretch)),
-                }.With(ScrollBar(), Grow()),
-            }.With(Spacing(14.0F), Grow(), CrossAlign(CrossAxisAlignment::Stretch));
+                StyledScroll(
+                    Column { std::move(tab_body) }.With(Padding(EdgeInsets{.right = 10.0F}),
+                                                       CrossAlign(CrossAxisAlignment::Stretch)))
+                    .With(Grow()),
+            }.With(Spacing(12.0F), Grow(), CrossAlign(CrossAxisAlignment::Stretch));
         } else if (index >= 6) {
             // Everything past the fixed six is a plugin's own page. Managed
             // pages share the options editor with the ordinary plugin forms.
@@ -780,22 +748,23 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
 
             Views banner;
             if (!data->issues.empty()) {
-                banner.Add(BadgePill(
-                    std::format("{} {}", data->issues.size(),
-                                tr({"validation issues", "配置校验问题"})),
-                    ToneRole::Warn, true));
+                banner.Add(Row {
+                    StatusTag(std::format("{} {}", data->issues.size(),
+                                          tr({"validation issues", "项配置问题"})),
+                              ToneRole::Warn),
+                });
                 for (const auto &issue : data->issues) {
                     const SettingsSection section = settingsSectionForIssue(issue.path);
                     const std::size_t index = static_cast<std::size_t>(section);
                     const std::string text =
-                        std::format("{} · {}", issue.path, issue.message);
+                        std::format("{}: {}", issue.path, issue.message);
                     banner.Add(TextBtn(Button(text).OnClick([=] { settings_section = index; })));
                 }
             }
             if (data->config_read_only) {
-                banner.Add(BadgePill(tr({"Configuration file is read-only",
-                                          "配置文件只读"}),
-                                     ToneRole::Warn, true));
+                banner.Add(Row {
+                    StatusTag(tr({"Read-only config", "配置文件只读"}), ToneRole::Warn),
+                });
             }
 
             const auto find_setting = [&](std::string_view key) -> const Setting * {
@@ -822,17 +791,17 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                 }
                 Views conn_cards;
                 conn_cards.Add(
-                    TonalCard(Row {
-                        glyph(Ico::Info, 15.0F, toneOf(UseTheme(), ToneRole::Info).fg),
-                        Caption(std::format("{} {}",
-                                            tr({"Listening at", "监听地址"}), address)).With(Grow()),
-                        IconButton(ImageVariant{icon(Ico::Copy)},
-                                   tr({"Copy the address", "复制地址"}))
-                            .OnClick([=] {
-                                if (clipboard->WriteText(address)) {
-                                    toast.Show(tr({"Listening address copied", "已复制监听地址"}));
-                                }
-                            }),
+                    InsetSurface(Row {
+                        Caption(tr({"Listen address", "监听地址"})).With(Frame{.width = 132.0F}),
+                        Mono(address, kFontSmall).With(Grow()),
+                        CompactIconBtn(
+                            IconButton(ImageVariant{icon(Ico::Copy)},
+                                       tr({"Copy address", "复制地址"}))
+                                .OnClick([=] {
+                                    if (clipboard->WriteText(address)) {
+                                        toast.Show(tr({"Address copied", "已复制地址"}));
+                                    }
+                                })),
                     }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)))
                         .Key("conn-listen"));
                 if (const Setting *admin_key = find_setting("api_key")) {
@@ -866,9 +835,9 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                              TextRole::Label),
                         cache_confirm.Get()
                             ? View{Row {
-                                  Caption(tr({"Clear the response cache now?", "现在清空响应缓存？"})),
+                                  Caption(tr({"Clear all cached responses?", "确认清空所有缓存响应？"})),
                                   DangerBtn(
-                                      Button(tr({"Confirm", "确认"})).With(Enabled(!busy)).OnClick([=] {
+                                      Button(tr({"Clear cache", "清空缓存"})).With(Enabled(!busy)).OnClick([=] {
                                           cache_confirm = false;
                                           busy = true;
                                           cache_report = std::string{};
@@ -896,7 +865,7 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                               }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center))}
                             : View{Row {
                                   DangerBtn(
-                                      Button(tr({"Clear cache", "清空缓存"})).OnClick([=] {
+                                      Button(tr({"Clear response cache", "清空响应缓存"})).OnClick([=] {
                                           cache_confirm = true;
                                       }),
                                       true),
@@ -920,9 +889,9 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                         SectionTitle(tr({"Configuration file", "配置文件"})),
                         FactRow(tr({"Path", "路径"}), data->config_path),
                         data->config_read_only
-                            ? BadgePill(tr({"Read-only deployment", "只读部署"}),
-                                        ToneRole::Warn, true)
-                            : BadgePill(tr({"Writable", "可写"}), ToneRole::Ok, true),
+                            ? View{Row { StatusTag(tr({"Read-only deployment", "只读部署"}),
+                                                   ToneRole::Warn) }}
+                            : View{FactRow(tr({"Status", "状态"}), tr({"Writable", "可写"}))},
                     }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch))),
                     PluginPanelRows("settings", data.Get(), key, options_edit),
                     ConfigDocumentCard(data->config_json, key, config_open, saved, false, refresh),
@@ -931,28 +900,34 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
 
             const ThemeSpec &settings_theme = UseTheme();
             NavigationPaneStyle rail_style = NavigationPaneStyle::Default();
-            rail_style.surface = {.background = settings_theme.colors.surface_container_low};
+            rail_style.surface = {.background = Color::Transparent()};
             rail_style.label_style = TextStyle{
-                Font::FromFamily(settings_theme.typography.family, 13.5F),
+                Font::FromFamily(settings_theme.typography.family, kFontBody),
                 settings_theme.colors.on_surface_variant};
-            rail_style.selected_content = settings_theme.colors.on_secondary_container;
+            rail_style.selected_content = settings_theme.colors.on_surface;
             rail_style.disabled_content = withAlpha(settings_theme.colors.on_surface, 0.38F);
-            rail_style.indicator = settings_theme.colors.secondary_container;
-            rail_style.expanded_min_width = 180.0F;
-            rail_style.item_height = 40.0F;
-            rail_style.icon_size = 24.0F;
-            rail_style.item_margin = EdgeInsets::Symmetric(0.0F, 2.0F);
-            rail_style.item_padding = EdgeInsets::Symmetric(12.0F, 0.0F);
+            rail_style.indicator = withAlpha(settings_theme.colors.on_surface,
+                                             settings_theme.brightness == ThemeBrightness::Dark
+                                                 ? 0.08F
+                                                 : 0.06F);
+            rail_style.expanded_min_width = 168.0F;
+            rail_style.item_height = 36.0F;
+            rail_style.icon_size = 18.0F;
+            rail_style.item_margin = EdgeInsets::Symmetric(0.0F, 1.5F);
+            rail_style.item_padding = EdgeInsets::Symmetric(10.0F, 0.0F);
             rail_style.indicator_corner_radius = settings_theme.shapes.medium;
-            rail_style.indication = md3Indication(settings_theme.colors.on_secondary_container,
-                                                  settings_theme);
+            rail_style.indication = md3Indication(settings_theme.colors.on_surface, settings_theme);
 
             const std::size_t pending = drafts->size();
             Views settings_rows;
             if (banner.Size() > 0) {
-                settings_rows.Add(Card(Column { std::move(banner) })
-                                      .With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch))
-                                      .Key("settings-banner"));
+                settings_rows.Add(
+                    Column { InsetSurface(Column { std::move(banner) }
+                                              .With(Spacing(6.0F),
+                                                    CrossAlign(CrossAxisAlignment::Stretch))) }
+                        .With(Padding(EdgeInsets{.right = 10.0F}),
+                              CrossAlign(CrossAxisAlignment::Stretch))
+                        .Key("settings-banner"));
             }
             settings_rows.Add(
                 Row {
@@ -961,42 +936,43 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                             std::move(rail_style),
                             NavigationPane(std::move(section_items), settings_section, true)
                                 .OnChanged([=](std::size_t index) { settings_section = index; })),
-                    }
-                        .With(Frame{.width = 192.0F}, Padding(8.0F),
-                              Background(settings_theme.colors.surface_container_low),
-                              CornerRadius(settings_theme.shapes.large),
-                              Border{outlineSubtle(settings_theme), 1.0F}),
-                    ScrollView {
+                    }.With(Frame{.width = 172.0F}),
+                    StyledScroll(
                         Column {
-                            PageHeadline(tr(section_labels[settings_section.Get()]),
-                                         tr({"One section at a time; switches save immediately, "
-                                             "text waits for Save.",
-                                             "每次显示一个分区；开关即时保存，文本等待保存。"})),
+                            SectionTitle(tr(section_labels[settings_section.Get()])),
                             std::move(section_body),
-                        }.With(Spacing(14.0F), CrossAlign(CrossAxisAlignment::Stretch),
-                               Padding(EdgeInsets{.right = 14.0F})),
-                    }.With(ScrollBar(), Grow()).Key("settings-scroll"),
+                        }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch),
+                               Padding(EdgeInsets{.right = 10.0F})))
+                        .With(Grow())
+                        .Key("settings-scroll"),
                 }
-                    .With(Spacing(14.0F), Grow(), CrossAlign(CrossAxisAlignment::Stretch))
+                    .With(Spacing(16.0F), Grow(), CrossAlign(CrossAxisAlignment::Stretch))
                     .Key("settings-split"));
             settings_rows.Add(
-                TonalCard(
-                    Row {
-                        Caption(std::format("{} {}", pending,
-                                            tr({"unsaved changes", "项未保存"})))
-                            .With(Grow()),
-                        OutlinedBtn(
-                            Button(tr({"Discard", "放弃"}))
+                Column {
+                    InsetSurface(
+                        Row {
+                            pending > 0
+                                ? View{StatusTag(std::format("{} {}", pending,
+                                                             tr({"unsaved changes", "项未保存"})),
+                                                 ToneRole::Warn)}
+                                : View{Caption(tr({"No pending changes", "暂无未保存修改"}))},
+                            Spacer().With(Grow()),
+                            OutlinedBtn(
+                                Button(tr({"Discard changes", "放弃修改"}))
+                                    .With(Enabled(!saving && pending > 0))
+                                    .OnClick([=] {
+                                        drafts = SettingDrafts{};
+                                        ++revision;
+                                    })),
+                            Button(saving ? tr({"Saving...", "保存中…"})
+                                          : tr({"Save settings", "保存设置"}))
                                 .With(Enabled(!saving && pending > 0))
-                                .OnClick([=] {
-                                    drafts = SettingDrafts{};
-                                    ++revision;
-                                })),
-                        Button(saving ? tr({"Saving...", "保存中…"}) : tr({"Save", "保存"}))
-                            .With(Enabled(!saving && pending > 0))
-                            .OnClick(saveDrafts),
-                    }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
-                    pending > 0)
+                                .OnClick(saveDrafts),
+                        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)))
+                }
+                    .With(Padding(EdgeInsets{.right = 10.0F}),
+                          CrossAlign(CrossAxisAlignment::Stretch))
                     .Key("settings-draft-bar"));
             body = Column { std::move(settings_rows) }
                        .With(Spacing(12.0F), Grow(), CrossAlign(CrossAxisAlignment::Stretch));
@@ -1017,13 +993,22 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
     }
     header_row.Add(OutlinedBtn(Button(tr({"Refresh", "刷新"})).With(Enabled(!busy)).OnClick(refresh)));
 
+    const float avail_w = std::max(360.0F, UseWindow().ClientSize().width - 229.0F - 48.0F);
+    const float page_w = std::min(kPageMaxWidth, avail_w);
+
     return Column {
-        Row { std::move(header_row) }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
-        Divider(),
-        body,
+        Column {
+            Row { std::move(header_row) }
+                .With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center),
+                      Padding(EdgeInsets{.right = 10.0F})),
+            Column { Hairline() }.With(Padding(EdgeInsets{.right = 10.0F}),
+                                       CrossAlign(CrossAxisAlignment::Stretch)),
+            body,
+        }.With(Frame{.width = page_w, .max_width = kPageMaxWidth}, Spacing(14.0F), Grow(),
+               CrossAlign(CrossAxisAlignment::Stretch)),
     }
-        .With(Padding(EdgeInsets{24.0F, 20.0F, 24.0F, 24.0F}), Spacing(16.0F), Grow(),
-              CrossAlign(CrossAxisAlignment::Stretch))
+        .With(Padding(EdgeInsets{24.0F, 20.0F, 14.0F, 20.0F}), Grow(),
+              CrossAlign(CrossAxisAlignment::Center))
         .With(Dialog{
             .visible = harness_open.Get(),
             .content = [=]() -> View { return HarnessConfigCard(data->overview, key, harness_open); },

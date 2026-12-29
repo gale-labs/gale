@@ -183,18 +183,11 @@ View Sidebar(State<std::size_t> selected, State<bool> dark, State<bool> chinese,
                                    Ico::Plugins, Ico::Settings};
     for (std::size_t i = 0; i < pages.size(); ++i) {
         std::string label = tr(pages[i]);
-        // Only the three pages that hold a counted thing carry a number; a
-        // count on Settings would be noise.
         const int slot = i == 1 ? 0 : i == 2 ? 1 : i == 4 ? 2 : -1;
         if (slot >= 0 && counts->at(static_cast<std::size_t>(slot)) > 0) {
-            label += std::format("   {}", counts->at(static_cast<std::size_t>(slot)));
-        }
-        // Validation issues and open breakers are reported on the page that
-        // fixes them. Appended to the label rather than drawn as a row of its
-        // own: a fixed sidebar that grows when the config is unhealthy moves
-        // every destination under the pointer.
-        if (i == 5 && warnings.Get() > 0) {
-            label += std::format("   \u26a0 {}", warnings.Get());
+            label += std::format("  {}", counts->at(static_cast<std::size_t>(slot)));
+        } else if (i == 5 && warnings.Get() > 0) {
+            label += std::format("  ({})", warnings.Get());
         }
         items.emplace_back(ImageVariant{icon(icons[i])}, label);
     }
@@ -205,50 +198,40 @@ View Sidebar(State<std::size_t> selected, State<bool> dark, State<bool> chinese,
     }
 
     const std::string endpoint = consoleUrl(options.https, options.port, "/v1");
-    const Label role = options.serving ? Label{"hosting the gateway", "正在托管网关"}
-                                       : Label{"attached to a gateway", "连接到已有网关"};
 
     View brand = Row {
-        Row {
-            glyph(Ico::Logo, 22.0F, theme.colors.on_primary),
-        }
-            .With(Frame{.width = 36.0F, .height = 36.0F},
-                  MainAlign(MainAxisAlignment::Center),
-                  CrossAlign(CrossAxisAlignment::Center),
-                  Background(theme.colors.primary),
-                  CornerRadius(theme.shapes.medium)),
-        Text("gale", TextRole::Body)
-            .Style(TextStyle{.font = Font::Monospace(15.5F).WithWeight(FontWeight::SemiBold),
-                             .foreground = theme.colors.on_surface})
-            .With(Grow()),
-        BadgePill(std::format("v{}", gale::kVersion), ToneRole::Neutral),
-    }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center));
+        glyph(Ico::Logo, 18.0F, theme.colors.on_surface),
+        BodyStrong("gale").With(Grow()),
+        Caption(std::format("v{}", gale::kVersion)),
+    }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center),
+           Padding(EdgeInsets::Symmetric(4.0F, 2.0F)));
 
-    // The badge reports what the last read actually found. It is the card's
-    // whole job: an "Online" beside a page that says "Gateway unavailable" is
-    // worse than no card at all.
+    // Keep sidebar status height identical across Online / AuthRequired / Offline
+    // so NavigationPane destinations never shift downward while connecting.
     const GatewayState reach = gateway.Get();
-    const ToneRole reach_role = reach == GatewayState::Online    ? ToneRole::Ok
-                                : reach == GatewayState::Offline ? ToneRole::Error
-                                                                 : ToneRole::Warn;
+    const ToneRole reach_role =
+        reach == GatewayState::Offline ? ToneRole::Error : ToneRole::Warn;
 
-    View status = Column {
-        Row {
-            BadgePill(std::string{tr(gatewayLabel(reach))}, reach_role, true),
-            Spacer().With(Grow(1.0F)),
-            IconButton(ImageVariant{icon(Ico::Copy)},
-                       tr({"Copy endpoint URL", "复制本地接口地址"}))
-                .With(Tooltip(tr({"Copy endpoint URL", "复制本地接口地址"})))
-                .OnClick([=] {
-                    clipboard->WriteText(endpoint);
-                    toast.Show(tr({"Endpoint copied", "已复制本地接口地址"}));
-                }),
-        }.With(CrossAlign(CrossAxisAlignment::Center)),
-        Mono(endpoint, 11.5F, theme.colors.on_surface),
-        Caption(tr(role)),
-    }.With(Spacing(5.0F), CrossAlign(CrossAxisAlignment::Stretch), Padding(12.0F),
-           Background(theme.colors.surface_container), CornerRadius(theme.shapes.medium),
-           Border{outlineSubtle(theme), 1.0F});
+    View status = InsetSurface(
+        Column {
+            Row {
+                reach != GatewayState::Online
+                    ? View{StatusTag(std::string{tr(gatewayLabel(reach))}, reach_role)}
+                    : View{Caption(options.serving ? tr({"Local endpoint", "本地接口"})
+                                                   : tr({"Attached endpoint", "外部接口"}))},
+                Spacer().With(Grow(1.0F)),
+                CompactIconBtn(
+                    IconButton(ImageVariant{icon(Ico::Copy)},
+                               tr({"Copy endpoint URL", "复制本地接口地址"}))
+                        .With(Tooltip(tr({"Copy endpoint URL", "复制本地接口地址"})))
+                        .OnClick([=] {
+                            clipboard->WriteText(endpoint);
+                            toast.Show(tr({"Endpoint copied", "已复制本地接口地址"}));
+                        })),
+            }.With(Frame{.min_height = 24.0F}, Spacing(6.0F),
+                   CrossAlign(CrossAxisAlignment::Center)),
+            MonoLine(endpoint, kFontSmall, theme.colors.on_surface),
+        }.With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Stretch)));
 
     View dock = Row {
         IconButton(ImageVariant{icon(dark.Get() ? Ico::Sun : Ico::Moon)},
@@ -278,17 +261,16 @@ View Sidebar(State<std::size_t> selected, State<bool> dark, State<bool> chinese,
     sidebar.Add(Spacer().With(Grow(1.0F)));
     if (const UpdateSnapshot &up = update_state.Get(); up.checked && up.info.update_available) {
         sidebar.Add(
-            TonalCard(
+            InsetSurface(
                 Row {
-                    glyph(Ico::Download, 15.0F, theme.colors.on_primary_container),
-                    Caption(std::format("{} {}", tr({"Update", "发现新版"}), up.info.tag))
+                    glyph(Ico::Download, 14.0F, theme.colors.primary),
+                    Caption(std::format("{} {}", tr({"Update", "新版"}), up.info.tag))
                         .With(Grow()),
-                    TextBtn(Button(tr({"View", "查看"})).OnClick(on_open_updates)),
-                }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)),
-                true)
+                    TextBtn(Button(tr({"Inspect", "查看"})).OnClick(on_open_updates)),
+                }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)))
                 .Key("sidebar-update-banner"));
     }
-    sidebar.Add(Divider());
+    sidebar.Add(Hairline());
     sidebar.Add(Row {
         Caption(tr({"Start at login", "开机自启"})).With(Grow()),
         Switch(autostart_state == AutostartState::Enabled)
@@ -299,10 +281,11 @@ View Sidebar(State<std::size_t> selected, State<bool> dark, State<bool> chinese,
                                       ? enableAutostart(autostartArguments(last_args)).state
                                       : disableAutostart().state;
             }),
-    }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)));
+    }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center),
+           Padding(EdgeInsets::Symmetric(2.0F, 0.0F))));
     sidebar.Add(dock);
 
-    return Column { std::move(sidebar) }.With(Frame{.width = 232.0F}, Padding(14.0F), Spacing(12.0F),
+    return Column { std::move(sidebar) }.With(Frame{.width = 228.0F}, Padding(12.0F), Spacing(10.0F),
            Background(theme.colors.surface_container_low));
 }
 
@@ -359,19 +342,18 @@ View ServiceCard(State<bool> open, State<std::string> key, std::function<void()>
 
     return DialogCard(Column {
         SectionTitle(tr({"Service control", "服务控制"}),
-                     tr({"Actions on the running gateway, not on the file",
-                         "这些操作作用于运行中的网关，而不是配置文件"})),
+                     tr({"Applies to the running gateway without editing config.json",
+                         "作用于运行中的网关，不修改配置文件"})),
         Row {
-            TonalBtn(Button(tr({"Reload config", "重新加载配置"})).With(Enabled(!busy)).OnClick([=] {
-                post("/reload", tr({"Reload", "重新加载"}));
+            OutlinedBtn(Button(tr({"Reload config", "重新加载配置"})).With(Enabled(!busy)).OnClick([=] {
+                post("/reload", tr({"Reload config", "重新加载配置"}));
             })),
             armed("reset", tr({"Reset statistics", "重置统计"}), "/reset-stats"),
-        }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
+        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
         options.serving ? armed("stop", tr({"Shut down gateway", "关闭网关"}), "/shutdown")
-                        : View{Caption(tr({"This window attached to a gateway it did not start, "
-                                           "so it will not stop it.",
-                                           "本窗口连接的是别处启动的网关，因此不会关闭它。"}))},
-        Divider(),
+                        : View{Caption(tr({"Attached to an external gateway; shutdown is disabled here.",
+                                           "当前连接的是外部网关，不在此处关闭。"}))},
+        Hairline(),
         TextField(draft)
             .Secure(true)
             .Label(tr({"Gateway API key", "网关密钥"}))
@@ -383,7 +365,7 @@ View ServiceCard(State<bool> open, State<std::string> key, std::function<void()>
                     key = draft->text;
                     draft = TextEditingValue::FromText("");
                 }),
-            DangerBtn(Button(tr({"Forget", "清除"})).With(Enabled(!key->empty())).OnClick([key] {
+            DangerBtn(Button(tr({"Clear key", "清除密钥"})).With(Enabled(!key->empty())).OnClick([key] {
                 key = std::string{};
             }), false),
             Spacer().With(Grow(1.0F)),

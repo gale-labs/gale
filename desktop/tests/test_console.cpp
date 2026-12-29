@@ -1208,6 +1208,14 @@ int main() {
         LR_CHECK_EQ(humanTokens(999'500'000ull), std::string{"1.0B"});
         LR_CHECK_EQ(humanMillis(9.87), std::string{"9.87 ms"});
         LR_CHECK_EQ(humanMillis(123.4), std::string{"123 ms"});
+        LR_CHECK_EQ(formatCalendarDate("2026-12-29T14:22:01Z"), std::string{"2026-12-29"});
+        LR_CHECK_EQ(formatCalendarDate(""), std::string{"—"});
+        LR_CHECK_EQ(formatLogTimestamp("14:22:01", "2026-12-29T14:22:01Z", false),
+                    std::string{"14:22:01"});
+        LR_CHECK_EQ(formatLogTimestamp("14:22:01", "2026-12-29T14:22:01Z", true),
+                    std::string{"12/29 14:22:01"});
+        LR_CHECK_EQ(formatLogTimestamp("09:10:00", "", false), std::string{"09:10:00"});
+        LR_CHECK_EQ(formatLogTimestamp("", "", true), std::string{"—"});
     }
 
     // ── 22. command line ───────────────────────────────────────────────────

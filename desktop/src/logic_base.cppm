@@ -39,6 +39,8 @@ using lrdesktop::chinese;
 using lrdesktop::configRevisionOf;
 using lrdesktop::consoleUrl;
 using lrdesktop::exactTokenString;
+using lrdesktop::formatCalendarDate;
+using lrdesktop::formatLogTimestamp;
 using lrdesktop::formatProbe;
 using lrdesktop::formatSaveReply;
 using lrdesktop::formatUpdateProgress;

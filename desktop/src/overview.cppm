@@ -52,8 +52,8 @@ View TrafficPanel(const Overview &overview, std::function<void()> on_details = {
         if (size.width < 60.0F || size.height < 40.0F) {
             return;
         }
-        constexpr float kFoot = 18.0F;
-        constexpr float kGutter = 34.0F;
+        constexpr float kFoot = 20.0F;
+        constexpr float kGutter = 42.0F;
         const float plot_w = std::max(20.0F, size.width - kGutter);
         const float plot_h = size.height - kFoot;
         for (int i = 0; i <= 4; ++i) {
@@ -67,9 +67,9 @@ View TrafficPanel(const Overview &overview, std::function<void()> on_details = {
         // Y scale: the peak at the top gridline, zero at the baseline. Only two
         // labels, for the same reason the time axis carries only two.
         const auto axis = [&](float y, std::uint64_t value) {
-            paint.DrawText({plot_w + 4.0F, y - 7.0F, kGutter - 4.0F, 14.0F},
+            paint.DrawText({plot_w + 4.0F, y - 8.0F, kGutter - 4.0F, 16.0F},
                            humanCount(value),
-                           TextStyle{.font = Font::System(10.0F), .foreground = label});
+                           TextStyle{.font = Font::System(kFontSmall), .foreground = label});
         };
         axis(0.0F, peak);
         axis(plot_h, 0);
@@ -130,8 +130,8 @@ View TrafficPanel(const Overview &overview, std::function<void()> on_details = {
             const float x = right_aligned
                                 ? plot_w - kWidth
                                 : std::min(slot * static_cast<float>(index), plot_w - kWidth);
-            paint.DrawText({x, plot_h + 3.0F, kWidth, kFoot}, text,
-                           TextStyle{.font = Font::System(11.0F), .foreground = label});
+            paint.DrawText({x, plot_h + 2.0F, kWidth, kFoot}, text,
+                           TextStyle{.font = Font::System(kFontSmall), .foreground = label});
         };
         tick(0, false);
         tick(buckets.size() - 1, true);
@@ -154,75 +154,65 @@ View TrafficPanel(const Overview &overview, std::function<void()> on_details = {
                     .Key(static_cast<std::uint64_t>(bucket.hour_unix));
             }),
         }.With(Spacing(0.0F), CrossAlign(CrossAxisAlignment::Stretch),
-               Padding(EdgeInsets{.right = 34.0F, .bottom = 18.0F})),
+               Padding(EdgeInsets{.right = 42.0F, .bottom = 20.0F})),
     }.With(Frame{.height = 150.0F},
            Align(HorizontalAlignment::Stretch, VerticalAlignment::Stretch));
 
-    View readout = TonalCard(Row {
+    View readout = InsetSurface(Row {
         hovered.Get() < overview.hourly.size()
-            ? View{Mono(bucketDetail(overview.hourly[hovered.Get()]), 12.0F,
+            ? View{Mono(bucketDetail(overview.hourly[hovered.Get()]), kFontSmall,
                         theme.colors.on_surface)}
-            : View{Caption(tr({"Hover over bars to inspect requests, latency, and cost.",
-                               "悬停柱条查看该时段的请求量、延迟与花费。"}))},
+            : View{Caption(tr({"Hover over a bar to see requests, latency, and cost.",
+                               "将鼠标移到柱条上查看该时段请求量、延迟与花费。"}))},
     }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)));
 
     return Card(Column {
         Row {
             SectionTitle(tr({"Traffic", "流量趋势"}),
-                         std::format("{} {}", tr({"Per interval", "每组"}),
+                         std::format("{} {}", tr({"Interval", "每格"}),
                                      trendWindow(1, overview.traffic_bucket_sec)))
                 .With(Grow()),
-            BadgePill(std::format("{} {}", humanCount(requests), tr({"requests", "请求"})),
-                      ToneRole::Neutral),
-            BadgePill(std::format("{} {}", humanCount(failures), tr({"failed", "失败"})),
-                      failures > 0 ? ToneRole::Warn : ToneRole::Ok, failures > 0),
+            Caption(std::format("{} {}", humanCount(requests), tr({"requests", "请求"}))),
+            failures > 0
+                ? View{StatusTag(std::format("{} {}", humanCount(failures), tr({"failed", "失败"})),
+                                 ToneRole::Warn)}
+                : View{Caption(std::format("{} {}", humanCount(failures), tr({"failed", "失败"})))},
         }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
         overview.hourly.empty()
-            ? EmptyState(Ico::Activity, tr({"Ready for the first request", "等待第一个请求"}),
-                         tr({"Send one request and this chart starts recording.",
-                             "发送一个请求，这张图就开始记录。"}))
-                  .With(Frame{.height = 160.0F}, Grow())
+            ? EmptyState(Ico::Activity, tr({"No traffic yet", "暂无流量"}),
+                         tr({"Requests appear here once a client calls the gateway.",
+                             "客户端发起请求后会在这里记录。"}))
+                  .With(Frame{.height = 156.0F}, Grow())
             : std::move(interactive_chart),
         readout,
         on_details
             ? View{Row {
-                  TextBtn(Button(std::format("{} ›", tr({"Monitoring", "运行详情"})))
+                  TextBtn(Button(tr({"Open monitoring", "查看运行监控"}))
                               .OnClick(on_details)),
               }.With(MainAlign(MainAxisAlignment::End))}
             : View{},
     }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)));
 }
 
-// The numbers that only matter once a row looks wrong: tail latency, the byte
-// volumes behind a slow request, and what the relay has billed. Folded away by
-// default so the health list stays one line per relay.
 [[huxerui::composable]]
 View RelayMetricsDrawer(const RelayStat &stat) {
-    const ThemeSpec &theme = UseTheme();
     const auto cell = [&](std::string label, std::string value) {
         return Column {
             Caption(std::move(label)),
-            Text(std::move(value), TextRole::Label)
-                .Style(TextStyle{.font = Font::Monospace(12.5F),
-                                 .foreground = theme.colors.on_surface}),
+            Mono(std::move(value), kFontSmall),
         }.With(Spacing(2.0F), CrossAlign(CrossAxisAlignment::Stretch), Grow());
     };
-    return Column {
-        Row {
-            cell(tr({"P95 latency", "P95 延迟"}),
-                 stat.latency_ms_p95 > 0.0 ? humanMillis(stat.latency_ms_p95)
-                                           : std::string{"—"}),
-            cell(tr({"Tokens", "令牌"}),
-                 humanTokens(stat.tokens_prompt + stat.tokens_completion)),
-            cell(tr({"Bytes in", "入站字节"}), humanBytes(stat.bytes_in)),
-            cell(tr({"Bytes out", "出站字节"}), humanBytes(stat.bytes_out)),
-            cell(tr({"Cost", "花费"}), usd(stat.cost_usd)),
-            cell(tr({"Retries in", "入站重试"}), humanCount(stat.retries_in)),
-            cell(tr({"Failed", "失败"}), humanCount(stat.failures)),
-        }.With(Spacing(14.0F), CrossAlign(CrossAxisAlignment::Stretch)),
-    }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch), Padding(10.0F),
-           Background(theme.colors.surface_container_high),
-           CornerRadius(theme.shapes.small));
+    return InsetSurface(Row {
+        cell(tr({"P95 latency", "P95 延迟"}),
+             stat.latency_ms_p95 > 0.0 ? humanMillis(stat.latency_ms_p95) : std::string{"—"}),
+        cell(tr({"Tokens", "令牌"}),
+             humanTokens(stat.tokens_prompt + stat.tokens_completion)),
+        cell(tr({"Bytes in", "入站字节"}), humanBytes(stat.bytes_in)),
+        cell(tr({"Bytes out", "出站字节"}), humanBytes(stat.bytes_out)),
+        cell(tr({"Cost", "花费"}), usd(stat.cost_usd)),
+        cell(tr({"Retries in", "入站重试"}), humanCount(stat.retries_in)),
+        cell(tr({"Failed", "失败"}), humanCount(stat.failures)),
+    }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch)));
 }
 
 // One relay's breaker state and counters, with the two things an operator
@@ -255,104 +245,117 @@ View RelayHealthPanel(const Overview &overview, State<std::string> key,
     if (overview.relays.empty()) {
         return Card(Column {
             SectionTitle(tr({"Relay health", "中转站健康"}), {}),
-            EmptyState(Ico::Shield, tr({"Nothing to watch yet", "暂无可监控对象"}),
-                       tr({"Add a relay on the Providers page. Its breaker shows up here after "
-                           "the first request.",
-                           "在「中转站」页添加一个中转站，它的熔断状态会在第一次请求后出现在这里。"})),
+            EmptyState(Ico::Shield, tr({"No relays configured", "暂无中转站"}),
+                       tr({"Add a relay on the Providers page.",
+                           "请在「中转站」页添加上游中转站。"})),
         }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)));
     }
     return Card(Column {
         SectionTitle(tr({"Relay health", "中转站健康"}),
                      std::format("{} {}", overview.relays.size(),
                                  tr({"relays", "个中转站"}))),
+        Hairline(),
+        Row {
+            Caption(tr({"Relay", "中转站"})).With(Grow()),
+            Caption(tr({"Breaker", "熔断"})).With(Frame{.width = 84.0F}),
+            Caption(tr({"Req", "请求"})).With(Frame{.width = 64.0F}),
+            Caption(tr({"Success", "成功率"})).With(Frame{.width = 64.0F}),
+            Caption(tr({"Avg", "平均延迟"})).With(Frame{.width = 72.0F}),
+            Spacer().With(Frame{.width = 148.0F}),
+        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center),
+               Padding(EdgeInsets::Symmetric(8.0F, 2.0F))),
         Column {
             ForEach(overview.relays, [&](const RelayStat &stat) {
                 const RelayHealth *health = healthOf(stat.provider);
                 const std::string state = health != nullptr ? health->state : "unknown";
-                const ToneRole role = state == "open"       ? ToneRole::Error
-                                      : state == "degraded" ? ToneRole::Warn
-                                      : state == "healthy" && stat.requests > 0 ? ToneRole::Ok
-                                                                                : ToneRole::Neutral;
+                const bool abnormal = (state == "open" || state == "degraded");
+                const ToneRole role = state == "open" ? ToneRole::Error : ToneRole::Warn;
                 const bool busy = probing.Get() == stat.provider;
+                const bool is_expanded = expanded.Get() == stat.provider;
                 return Column {
-                    Row {
-                        Row {
-                            Text(stat.provider, TextRole::Body)
-                                .Style(TextStyle{.font = Font::Monospace(13.0F),
-                                                 .foreground = theme.colors.on_surface})
-                                .LineLimit(1)
-                                .Overflow(TextOverflow::Ellipsis),
-                            health != nullptr && health->cooldown_remaining > 0.0
-                                ? Caption(std::format("{} {}", tr({"cooldown", "冷却"}),
-                                                      humanUptime(health->cooldown_remaining)))
-                                : View{},
-                        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center), Grow()),
-                        BadgePill(std::string{healthLabel(state, stat.requests)}, role,
-                                  state == "open" || state == "degraded"),
-                        Mono(humanCount(stat.requests), 12.0F, theme.colors.on_surface_variant)
-                            .With(Frame{.width = 70.0F}),
+                    InteractiveRow(
                         Column {
-                            Mono(percentOf(stat.successes, stat.requests), 12.0F,
-                                 theme.colors.on_surface_variant),
-                            // A bar reads faster than the percentage it encodes:
-                            // one glance shows which relay is slipping.
-                            ProgressBar(stat.requests == 0
-                                            ? 0.0F
-                                            : static_cast<float>(
-                                                  static_cast<double>(stat.successes) /
-                                                  static_cast<double>(stat.requests)))
-                                .With(Frame{.width = 56.0F, .height = 4.0F}),
-                        }.With(Frame{.width = 56.0F}, Spacing(3.0F),
-                               CrossAlign(CrossAxisAlignment::Stretch)),
-                        Mono(stat.requests == 0 ? std::string{"—"}
-                                                : humanMillis(stat.latency_ms_avg),
-                             12.0F, theme.colors.on_surface_variant)
-                            .With(Frame{.width = 72.0F}),
-                        TonalBtn(
-                            Button(busy ? tr({"Probing...", "探测中…"}) : tr({"Probe", "探测"}))
-                                .With(Enabled(!busy))
-                                .OnClick([=] {
-                                    if (busy) {
-                                        return;
-                                    }
-                                    probing = stat.provider;
-                                    report = std::string{};
-                                    const std::string id = stat.provider;
-                                    tasks.Launch([=]() -> Task<void> {
-                                        Reply reply = co_await probeProvider(*http, credential, id);
-                                        probing = std::string{};
-                                        report = reply.reachable()
-                                                     ? std::format("{} · {}", id,
-                                                                   formatProbe(reply.status,
-                                                                               reply.body))
-                                                     : std::format("{} · {}", id,
-                                                                   reply.transport_error);
-                                    });
-                                }),
-                            true),
-                        IconButton(ImageVariant{icon(Ico::Logs)},
-                                   tr({"Open the log for this relay", "查看此中转站的日志"}))
-                            .OnClick([=] { on_logs(stat.provider); }),
-                        IconButton(ImageVariant{icon(expanded.Get() == stat.provider
-                                                         ? Ico::ChevronDown
-                                                         : Ico::ChevronRight)},
-                                   tr({"More metrics for this relay", "展开此中转站的更多指标"}))
-                            .OnClick([=] {
-                                expanded = expanded.Get() == stat.provider ? std::string{}
-                                                                           : stat.provider;
-                            }),
-                    }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
-                    health != nullptr && !health->last_error.empty()
-                        ? Caption(health->last_error).With(Foreground(theme.colors.error))
-                        : View{},
-                    expanded.Get() == stat.provider ? RelayMetricsDrawer(stat) : View{},
-                }.With(Spacing(3.0F), CrossAlign(CrossAxisAlignment::Stretch), Padding(10.0F),
-                       Background(theme.colors.surface_container),
-                       CornerRadius(theme.shapes.medium));
+                            Row {
+                                Row {
+                                    MonoLine(stat.provider, kFontBody, theme.colors.on_surface),
+                                    health != nullptr && health->cooldown_remaining > 0.0
+                                        ? Caption(std::format("{} {}", tr({"cooldown", "冷却"}),
+                                                              humanUptime(health->cooldown_remaining)))
+                                        : View{},
+                                }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center), Grow()),
+                                Row {
+                                    abnormal ? View{StatusTag(std::string{healthLabel(state, stat.requests)},
+                                                              role)}
+                                             : View{Caption(std::string{healthLabel(state, stat.requests)})},
+                                }.With(Frame{.width = 84.0F}),
+                                Mono(humanCount(stat.requests), kFontSmall,
+                                     theme.colors.on_surface_variant)
+                                    .With(Frame{.width = 64.0F}),
+                                Column {
+                                    Mono(percentOf(stat.successes, stat.requests), kFontSmall,
+                                         theme.colors.on_surface_variant),
+                                    ProgressBar(stat.requests == 0
+                                                    ? 0.0F
+                                                    : static_cast<float>(
+                                                          static_cast<double>(stat.successes) /
+                                                          static_cast<double>(stat.requests)))
+                                        .With(Frame{.width = 56.0F, .height = 3.0F}),
+                                }.With(Frame{.width = 64.0F}, Spacing(3.0F),
+                                       CrossAlign(CrossAxisAlignment::Start)),
+                                Mono(stat.requests == 0 ? std::string{"—"}
+                                                        : humanMillis(stat.latency_ms_avg),
+                                     kFontSmall, theme.colors.on_surface_variant)
+                                    .With(Frame{.width = 72.0F}),
+                                Row {
+                                    OutlinedBtn(
+                                        Button(busy ? tr({"Probing...", "探测中…"})
+                                                    : tr({"Probe relay", "探测"}))
+                                            .With(Enabled(!busy))
+                                            .OnClick([=] {
+                                                if (busy) {
+                                                    return;
+                                                }
+                                                probing = stat.provider;
+                                                report = std::string{};
+                                                const std::string id = stat.provider;
+                                                tasks.Launch([=]() -> Task<void> {
+                                                    Reply reply = co_await probeProvider(*http, credential, id);
+                                                    probing = std::string{};
+                                                    report = reply.reachable()
+                                                                 ? std::format("{} · {}", id,
+                                                                               formatProbe(reply.status,
+                                                                                           reply.body))
+                                                                 : std::format("{} · {}", id,
+                                                                               reply.transport_error);
+                                                });
+                                            }),
+                                        true),
+                                    CompactIconBtn(
+                                        IconButton(ImageVariant{icon(Ico::Logs)},
+                                                   tr({"Open relay logs", "查看此中转站日志"}))
+                                            .With(Tooltip(tr({"Open relay logs", "查看此中转站日志"})))
+                                            .OnClick([=] { on_logs(stat.provider); })),
+                                    glyph(is_expanded ? Ico::ChevronDown : Ico::ChevronRight,
+                                          14.0F, theme.colors.on_surface_variant),
+                                }.With(Frame{.width = 148.0F}, Spacing(8.0F),
+                                       MainAlign(MainAxisAlignment::End),
+                                       CrossAlign(CrossAxisAlignment::Center)),
+                            }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
+                            health != nullptr && !health->last_error.empty()
+                                ? ErrorText(health->last_error)
+                                : View{},
+                        }.With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Stretch),
+                               Padding(EdgeInsets::Symmetric(8.0F, 8.0F))),
+                        [=] {
+                            expanded = expanded.Get() == stat.provider ? std::string{} : stat.provider;
+                        },
+                        is_expanded),
+                    is_expanded ? RelayMetricsDrawer(stat) : View{},
+                }.With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Stretch));
             }),
-        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)),
+        }.With(Spacing(2.0F), CrossAlign(CrossAxisAlignment::Stretch)),
         report->empty() ? View{} : Caption(report.Get()),
-    }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)));
+    }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)));
 }
 
 // Per-model usage, busiest first.
@@ -362,7 +365,7 @@ View ModelUsagePanel(const Overview &overview) {
     if (overview.models.empty()) {
         return Card(Column {
             SectionTitle(tr({"Model usage", "模型用量"}),
-                         tr({"No model has been used yet", "还没有模型被使用"})),
+                         tr({"No model requests recorded yet", "暂无模型调用记录"})),
         }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch)));
     }
     const double now = static_cast<double>(std::time(nullptr));
@@ -379,56 +382,48 @@ View ModelUsagePanel(const Overview &overview) {
     return Card(Column {
         SectionTitle(tr({"Model usage", "模型用量"}),
                      std::format("{} {}", overview.models.size(), tr({"models", "个模型"}))),
-        Divider(),
+        Hairline(),
         Row {
-            Text(tr({"Model", "模型"}), TextRole::Label)
-                .With(Foreground(theme.colors.on_surface_variant),
-                      Frame{.min_width = 140.0F}, Grow()),
-            Text(tr({"Req", "请求"}), TextRole::Label)
-                .With(Foreground(theme.colors.on_surface_variant), Frame{.width = 54.0F}),
-            Text(tr({"OK / fail", "成功 / 失败"}), TextRole::Label)
-                .With(Foreground(theme.colors.on_surface_variant), Frame{.width = 72.0F}),
-            Text(tr({"Tokens", "令牌 (入/出)"}), TextRole::Label)
-                .With(Foreground(theme.colors.on_surface_variant), Frame{.width = 96.0F}),
-            Text(tr({"Cost", "花费"}), TextRole::Label)
-                .With(Foreground(theme.colors.on_surface_variant), Frame{.width = 70.0F}),
-            Text(tr({"Avg latency", "平均延迟"}), TextRole::Label)
-                .With(Foreground(theme.colors.on_surface_variant), Frame{.width = 74.0F}),
-            Text(tr({"Last used", "最近使用"}), TextRole::Label)
-                .With(Foreground(theme.colors.on_surface_variant), Frame{.width = 68.0F}),
-        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
+            Caption(tr({"Model", "模型"})).With(Frame{.min_width = 140.0F}, Grow()),
+            Caption(tr({"Req", "请求"})).With(Frame{.width = 56.0F}),
+            Caption(tr({"OK / fail", "成功 / 失败"})).With(Frame{.width = 76.0F}),
+            Caption(tr({"Tokens", "令牌 (入/出)"})).With(Frame{.width = 96.0F}),
+            Caption(tr({"Cost", "花费"})).With(Frame{.width = 70.0F}),
+            Caption(tr({"Avg", "平均延迟"})).With(Frame{.width = 74.0F}),
+            Caption(tr({"Last", "最近使用"})).With(Frame{.width = 68.0F}),
+        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center),
+               Padding(EdgeInsets::Symmetric(8.0F, 2.0F))),
         Column {
             ForEach(overview.models, [&](const ModelStat &stat) {
-                return Row {
-                    Text(stat.model, TextRole::Body)
-                        .Style(TextStyle{.font = Font::Monospace(12.5F),
-                                         .foreground = theme.colors.on_surface})
-                        .LineLimit(1)
-                        .Overflow(TextOverflow::Ellipsis)
-                        .With(Frame{.min_width = 140.0F}, Grow()),
-                    Mono(humanCount(stat.requests), 12.5F).With(Frame{.width = 54.0F}),
-                    Text(std::format("{} / {}", humanCount(stat.successes),
-                                     humanCount(stat.failures)),
-                         TextRole::Label)
-                        .With(Frame{.width = 72.0F},
-                              Foreground(stat.failures > 0 ? theme.colors.error
-                                                           : theme.colors.on_surface_variant)),
-                    Mono(std::format("{} / {}", humanTokens(stat.tokens_prompt),
-                                     humanTokens(stat.tokens_completion)),
-                         12.0F, theme.colors.on_surface_variant)
-                        .With(Frame{.width = 96.0F}),
-                    Mono(usd(stat.cost_usd), 12.0F).With(Frame{.width = 70.0F}),
-                    Mono(stat.latency_ms_avg > 0.0 ? humanMillis(stat.latency_ms_avg)
-                                                   : std::string{"—"},
-                         12.0F, theme.colors.on_surface_variant)
-                        .With(Frame{.width = 74.0F}),
-                    Mono(ageOf(stat.last_used_unix), 12.0F, theme.colors.on_surface_variant)
-                        .With(Frame{.width = 68.0F}),
-                }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center),
-                       Padding(EdgeInsets::Symmetric(0.0F, 4.0F)));
+                return InteractiveRow(
+                    Row {
+                        MonoLine(stat.model, kFontSmall, theme.colors.on_surface)
+                            .With(Frame{.min_width = 140.0F}, Grow()),
+                        Mono(humanCount(stat.requests), kFontSmall).With(Frame{.width = 56.0F}),
+                        Mono(std::format("{} / {}", humanCount(stat.successes),
+                                         humanCount(stat.failures)),
+                             kFontSmall,
+                             stat.failures > 0 ? theme.colors.error
+                                               : theme.colors.on_surface_variant)
+                            .With(Frame{.width = 76.0F}),
+                        Mono(std::format("{} / {}", humanTokens(stat.tokens_prompt),
+                                         humanTokens(stat.tokens_completion)),
+                             kFontSmall, theme.colors.on_surface_variant)
+                            .With(Frame{.width = 96.0F}),
+                        Mono(usd(stat.cost_usd), kFontSmall).With(Frame{.width = 70.0F}),
+                        Mono(stat.latency_ms_avg > 0.0 ? humanMillis(stat.latency_ms_avg)
+                                                       : std::string{"—"},
+                             kFontSmall, theme.colors.on_surface_variant)
+                            .With(Frame{.width = 74.0F}),
+                        Mono(ageOf(stat.last_used_unix), kFontSmall,
+                             theme.colors.on_surface_variant)
+                            .With(Frame{.width = 68.0F}),
+                    }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center),
+                           Padding(EdgeInsets::Symmetric(8.0F, 6.0F))),
+                    {});
             }),
         }.With(Spacing(2.0F), CrossAlign(CrossAxisAlignment::Stretch)),
-    }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)));
+    }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch)));
 }
 } // namespace
 
@@ -489,10 +484,9 @@ View AvailableModelsPanel(const Overview &overview, std::function<void()> on_rou
     if (overview.models_available.empty()) {
         return Card(Column {
             std::move(header),
-            EmptyState(Ico::Sparkles, tr({"No model is routed yet", "还没有路由任何模型"}),
-                       tr({"Add a route on the Routes page; its model name appears here and "
-                           "at /v1/models.",
-                           "在「路由」页添加一条规则，它的模型名会出现在这里和 /v1/models。"})),
+            EmptyState(Ico::Layers, tr({"No routed models", "暂无可用模型"}),
+                       tr({"Add a route on the Routes page to expose models at /v1/models.",
+                           "在「路由」页配置规则后，模型会出现在这里和 /v1/models。"})),
         }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)));
     }
 
@@ -505,38 +499,16 @@ View AvailableModelsPanel(const Overview &overview, std::function<void()> on_rou
     const auto modelTile = [&](const AvailableModel &model) -> View {
         std::string chain;
         for (const auto &hop : model.targets) {
-            chain += chain.empty() ? hop : " → " + hop;
+            chain += chain.empty() ? hop : ", " + hop;
         }
         const std::string id = model.id;
-        const Color dot_color =
-            model.enabled ? toneOf(theme, ToneRole::Ok).fg : theme.colors.on_surface_variant;
-        std::string tag;
-        if (!model.enabled) {
-            tag = tr({"disabled", "停用"});
-        } else if (!model.policy.empty()) {
-            tag = model.policy;
-        }
         return Column {
             Row {
-                Canvas([dot_color](PaintContext &paint, Size size) {
-                    paint.DrawCircle({size.width / 2.0F, size.height / 2.0F}, size.width / 2.0F,
-                                     dot_color);
-                }).With(Frame{.width = 7.0F, .height = 7.0F}),
-                Text(model.id, TextRole::Body)
-                    .Style(TextStyle{.font = Font::Monospace(13.0F).WithWeight(FontWeight::Medium),
-                                     .foreground = theme.colors.on_surface})
-                    .LineLimit(1)
-                    .Overflow(TextOverflow::Ellipsis)
+                MonoLine(model.id, kFontBody, theme.colors.on_surface)
                     .With(Grow()),
-                tag.empty()
-                    ? View{}
-                    : Row {
-                          Text(tag, TextRole::Label)
-                              .Style(TextStyle{.font = Font::System(11.0F),
-                                               .foreground = theme.colors.on_surface_variant}),
-                      }.With(Padding(EdgeInsets::Symmetric(7.0F, 1.5F)),
-                             Background(theme.colors.surface_container_high),
-                             CornerRadius(theme.shapes.full)),
+                !model.enabled
+                    ? View{StatusTag(tr({"disabled", "停用"}), ToneRole::Warn)}
+                    : (!model.policy.empty() ? View{Caption(model.policy)} : View{}),
                 CompactIconBtn(
                     IconButton(ImageVariant{icon(Ico::Copy)}, tr({"Copy model name", "复制模型名"}))
                         .With(Tooltip(tr({"Copy model name", "复制模型名"})))
@@ -545,18 +517,13 @@ View AvailableModelsPanel(const Overview &overview, std::function<void()> on_rou
                             toast.Show(tr({"Model name copied", "已复制模型名"}));
                         })),
             }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)),
-            Text(chain.empty() ? std::string{tr({"Default route", "默认路由"})} : chain,
-                 TextRole::Label)
-                .Style(TextStyle{.font = chain.empty() ? Font::System(11.5F) : Font::Monospace(11.5F),
-                                 .foreground = theme.colors.on_surface_variant})
-                .LineLimit(1)
-                .Overflow(TextOverflow::Ellipsis),
+            CaptionLine(chain.empty() ? std::string{tr({"Default route", "默认路由"})} : chain),
         }
             .Key(model.id)
-            .With(Spacing(5.0F), CrossAlign(CrossAxisAlignment::Stretch),
+            .With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Stretch),
                   Padding(EdgeInsets::Symmetric(12.0F, 9.0F)),
                   Background(theme.colors.surface_container), CornerRadius(theme.shapes.medium),
-                  Border{outlineSubtle(theme), 1.0F}, Grow());
+                  Grow());
     };
 
     Views rows;
@@ -569,7 +536,7 @@ View AvailableModelsPanel(const Overview &overview, std::function<void()> on_rou
         for (std::size_t pad = row_end - start; pad < plan.columns; ++pad) {
             row_cells.Add(Spacer().With(Grow()));
         }
-        rows.Add(Row { std::move(row_cells) }.With(Spacing(10.0F),
+        rows.Add(Row { std::move(row_cells) }.With(Spacing(8.0F),
                                                      CrossAlign(CrossAxisAlignment::Stretch)));
     }
 
@@ -580,15 +547,17 @@ View AvailableModelsPanel(const Overview &overview, std::function<void()> on_rou
                           ? std::format("{} {} / {} {}", tr({"Showing", "已显示"}),
                                         plan.visible_count, overview.models_available.size(),
                                         tr({"models", "个模型"}))
-                          : std::format("{} {} {}", tr({"Showing all", "已显示全部"}),
+                          : std::format("{} {} {}", tr({"All", "全部"}),
                                         overview.models_available.size(), tr({"models", "个模型"})))
                   .With(Grow()),
               TextBtn(Button(plan.truncated
-                                 ? std::format("{} ({}) ▾", tr({"Show all", "展开全部"}),
+                                 ? std::format("{} ({})", tr({"Show all models", "展开全部"}),
                                                overview.models_available.size())
-                                 : std::format("{} ▴", tr({"Collapse", "收起"})))
+                                 : std::string{tr({"Collapse list", "收起列表"})})
                           .OnClick([expanded] { expanded = !expanded.Get(); })),
-          }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center))};
+              glyph(plan.truncated ? Ico::ChevronDown : Ico::ChevronUp,
+                    14.0F, theme.colors.primary),
+          }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center))};
 
     return Card(Column {
         std::move(header),
@@ -597,46 +566,25 @@ View AvailableModelsPanel(const Overview &overview, std::function<void()> on_rou
     }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)));
 }
 
-// The one card an operator copies out of this window. It shows the bound
-// address rather than the configured port, so `--port 0` reports the kernel's
-// choice, and the config path because "which file am I editing" is the next
-// question after "where do I point my client".
 [[huxerui::composable]]
 View EndpointCard(std::string config_path) {
-    const ThemeSpec &theme = UseTheme();
     const auto clipboard = UseApplication().Clipboard();
     auto toast = UseToast();
     const std::string url = consoleUrl(options.https, options.port, "/v1");
     const std::string models = consoleUrl(options.https, options.port, "/v1/models");
     return Card(Column {
         Row {
-            SectionTitle(tr({"Client endpoint", "客户端端点"}),
-                         tr({"Point any OpenAI-compatible client here",
-                             "把任何兼容 OpenAI 的客户端指向这里"}))
-                .With(Grow()),
-            IconButton(ImageVariant{icon(Ico::Copy)}, tr({"Copy the base URL", "复制基础地址"}))
-                .With(Tooltip(tr({"Copy the base URL", "复制基础地址"})))
-                .OnClick([clipboard, toast, url] {
-                    clipboard->WriteText(url);
-                    toast.Show(tr({"Endpoint copied", "已复制本地接口地址"}));
-                }),
+            SectionTitle(tr({"Local endpoint", "本地端点"})).With(Grow()),
+            OutlinedBtn(Button(tr({"Copy URL", "复制地址"}))
+                            .OnClick([clipboard, toast, url] {
+                                clipboard->WriteText(url);
+                                toast.Show(tr({"Endpoint copied", "已复制本地接口地址"}));
+                            }),
+                        true),
         }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
-        Row {
-            glyph(Ico::ExternalLink, 15.0F, theme.colors.on_primary_container),
-            Mono(url, 13.0F, theme.colors.on_primary_container).With(Grow()),
-        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center), Padding(12.0F),
-               Background(theme.colors.primary_container),
-               CornerRadius(theme.shapes.medium)),
-        Column {
-            Caption(tr({"Models endpoint", "模型列表"})),
-            Mono(models, 12.0F, theme.colors.on_surface),
-        }.With(Spacing(2.0F), CrossAlign(CrossAxisAlignment::Stretch)),
-        config_path.empty()
-            ? View{}
-            : Column {
-                  Caption(tr({"Config file", "配置文件"})),
-                  Mono(std::move(config_path), 12.0F, theme.colors.on_surface),
-              }.With(Spacing(2.0F), CrossAlign(CrossAxisAlignment::Stretch)),
+        InsetSurface(Mono(url, kFontBody)),
+        FactRow(tr({"Models", "模型列表"}), models),
+        config_path.empty() ? View{} : FactRow(tr({"Config file", "配置文件"}), std::move(config_path)),
     }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)));
 }
 
@@ -829,25 +777,19 @@ View QuickConnectCard(const Overview &overview, State<bool> harness_open) {
     const std::string snippet = clientConnectSnippet(kind, url, model);
     return Card(Column {
         Row {
-            SectionTitle(tr({"Quick connect", "快速接入"}),
-                         tr({"Use this local URL in any OpenAI-compatible or Anthropic client",
-                             "在任意 OpenAI 兼容或 Anthropic 客户端中填入下方本地地址"})).With(Grow()),
-            OutlinedBtn(Button(tr({"Configure clients", "配置客户端"}))
-                .OnClick([=] { harness_open = true; })),
-        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Start)),
-        Row {
-            Row {
-                glyph(Ico::ExternalLink, 15.0F, theme.colors.on_primary_container),
-                Text(url, TextRole::Body)
-                    .Style(TextStyle{.font = Font::Monospace(12.0F),
-                                     .foreground = theme.colors.on_primary_container})
-                    .LineLimit(1)
-                    .Overflow(TextOverflow::Ellipsis)
-                    .With(Grow()),
-            }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center), Padding(11.0F),
-                   Background(theme.colors.primary_container), CornerRadius(theme.shapes.medium))
+            SectionTitle(tr({"Client setup", "客户端接入"}),
+                         tr({"Local OpenAI and Anthropic compatible base URL",
+                             "本地 OpenAI 与 Anthropic 兼容接口地址"}))
                 .With(Grow()),
-            TonalBtn(Button(tr({"Copy URL", "复制地址"})).OnClick([clipboard, toast, url] {
+            OutlinedBtn(Button(tr({"Configure CLI clients", "配置编程客户端"}))
+                            .OnClick([=] { harness_open = true; })),
+        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
+        Row {
+            InsetSurface(Row {
+                Mono(url, kFontBody, theme.colors.on_surface).With(Grow()),
+            }.With(CrossAlign(CrossAxisAlignment::Center)))
+                .With(Grow()),
+            OutlinedBtn(Button(tr({"Copy address", "复制地址"})).OnClick([clipboard, toast, url] {
                 clipboard->WriteText(url);
                 toast.Show(tr({"Endpoint copied", "已复制本地接口地址"}));
             }), true),
@@ -855,28 +797,24 @@ View QuickConnectCard(const Overview &overview, State<bool> harness_open) {
         SegmentedButton({"OpenAI", "Claude Code", "cURL"}, client_kind.Get())
             .OnChanged([client_kind](std::size_t choice) { client_kind = choice; }),
         Row {
-            Caption(tr({"Configuration / command example", "配置与调用示例"})).With(Grow()),
+            Caption(tr({"Snippet", "调用示例"})).With(Grow()),
             OutlinedBtn(Button(tr({"Copy snippet", "复制示例"})).OnClick([clipboard, toast, snippet] {
                 clipboard->WriteText(snippet);
                 toast.Show(tr({"Snippet copied", "已复制示例代码"}));
             }), true),
         }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
-        SelectionArea { Mono(snippet, 11.5F, theme.colors.on_surface) }
-            .With(Padding(12.0F), Background(theme.colors.surface_container),
-                  CornerRadius(theme.shapes.medium)),
+        InsetSurface(SelectionArea { Mono(snippet, kFontSmall, theme.colors.on_surface) }),
     }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)));
 }
 
-// Compact runtime pulse card beside the quick-connect card in simple overview.
 [[huxerui::composable]]
-View GatewayPulseCard(const Overview &overview, double uptime_boost) {
-    const ThemeSpec &theme = UseTheme();
+View GatewayStatusCard(const Overview &overview, double uptime_boost) {
     return Card(Column {
         Row {
-            SectionTitle(tr({"Gateway pulse", "网关脉搏"})).With(Grow()),
-            BadgePill(overview.running ? std::string{tr({"Running", "运行中"})}
-                                       : std::string{tr({"Stopped", "已停止"})},
-                      overview.running ? ToneRole::Ok : ToneRole::Error, true),
+            SectionTitle(tr({"Gateway status", "运行状态"})).With(Grow()),
+            overview.running
+                ? View{Caption(tr({"Running", "运行中"}))}
+                : View{StatusTag(tr({"Stopped", "已停止"}), ToneRole::Error)},
         }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
         FactRow(tr({"Uptime", "运行时长"}),
                 overview.running ? humanUptime(overview.uptime_sec + uptime_boost)
@@ -891,7 +829,6 @@ View GatewayPulseCard(const Overview &overview, double uptime_boost) {
     }.With(Spacing(9.0F), CrossAlign(CrossAxisAlignment::Stretch)));
 }
 
-// Three-step onboarding checklist derived from `/status` and `/v1/models`.
 [[huxerui::composable]]
 View OnboardingCard(const Overview &overview, std::function<void(std::size_t)> navigate) {
     const ThemeSpec &theme = UseTheme();
@@ -907,16 +844,14 @@ View OnboardingCard(const Overview &overview, std::function<void(std::size_t)> n
             const OnboardingStep &step = status.steps[i];
             const bool copy_step = step.id == "request";
             rows.Add(Row {
-                step.done ? View{BadgePill("✓", ToneRole::Ok)}
-                          : View{BadgePill(std::to_string(i + 1), ToneRole::Neutral)},
+                step.done ? glyph(Ico::Check, 14.0F, theme.colors.primary)
+                          : Caption(std::format("{}.", i + 1)).With(Frame{.width = 16.0F}),
                 Column {
-                    Text(tr(step.title), TextRole::Body)
-                        .Style(TextStyle{.font = Font::System(13.5F).WithWeight(FontWeight::Medium),
-                                         .foreground = theme.colors.on_surface}),
+                    BodyStrong(tr(step.title)),
                     Caption(tr(step.description)),
                 }.With(Grow(), Spacing(2.0F), CrossAlign(CrossAxisAlignment::Stretch)),
                 step.done
-                    ? View{BadgePill(std::string{tr({"Done", "已完成"})}, ToneRole::Ok)}
+                    ? View{Caption(tr({"Done", "已完成"}))}
                     : View{TonalBtn(Button(tr(step.action)).OnClick([=] {
                           if (copy_step) {
                               clipboard->WriteText(endpoint);
@@ -925,21 +860,20 @@ View OnboardingCard(const Overview &overview, std::function<void(std::size_t)> n
                               navigate(step.target_page);
                           }
                       }), true)},
-            }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)));
+            }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center),
+                   Padding(EdgeInsets::Symmetric(0.0F, 3.0F))));
         }
         return Column { std::move(rows) }
-            .With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch));
+            .With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch));
     };
 
     if (status.all_done) {
         View strip = Row {
-            BadgePill(std::format("{} · {}/{} {}", std::string{tr({"Ready", "已就绪"})},
-                                  status.completed, status.total,
-                                  std::string{tr({"steps completed", "步已完成"})}),
-                      ToneRole::Ok, true),
-            Spacer().With(Grow()),
-            TextBtn(Button(collapsed.Get() ? tr({"View guide", "查看向导"})
-                                           : tr({"Hide guide", "收起向导"}))
+            Caption(std::format("{} ({}/{})", tr({"Setup checklist", "配置步骤"}),
+                                status.completed, status.total))
+                .With(Grow()),
+            TextBtn(Button(collapsed.Get() ? tr({"Show checklist", "展开步骤"})
+                                           : tr({"Hide checklist", "收起步骤"}))
                         .OnClick([collapsed] { collapsed = !collapsed.Get(); })),
         }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center));
         if (collapsed.Get()) {
@@ -947,16 +881,13 @@ View OnboardingCard(const Overview &overview, std::function<void(std::size_t)> n
         }
         return Column {
             std::move(strip),
-            AccentCard(stepsView()),
-        }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch));
+            Card(stepsView()),
+        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch));
     }
-    return AccentCard(Column {
+    return Card(Column {
         Row {
-            SectionTitle(tr({"3-step quick start", "3 步快速上手"}),
-                         tr({"Get from zero to your first relayed request",
-                             "从零开始完成首次中转请求"}))
-                .With(Grow()),
-            BadgePill(std::format("{}/{}", status.completed, status.total), ToneRole::Neutral),
+            SectionTitle(tr({"Setup checklist", "配置步骤"})).With(Grow()),
+            Caption(std::format("{}/{}", status.completed, status.total)),
         }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
         ProgressBar(static_cast<float>(status.completed) /
                     static_cast<float>(status.total)),
@@ -965,7 +896,6 @@ View OnboardingCard(const Overview &overview, std::function<void(std::size_t)> n
 }
 } // namespace
 
-// Keep the monitoring dashboard available behind a single action.
 export [[huxerui::composable]]
 View OverviewPage(const PageData &data, State<std::string> key, State<bool> token_open,
                   State<bool> harness_open,
@@ -977,21 +907,19 @@ View OverviewPage(const PageData &data, State<std::string> key, State<bool> toke
     const std::string tokens = humanTokens(overview.tokens_prompt + overview.tokens_completion);
     View stale_banner = data.stale_error.empty()
                             ? View{}
-                            : View{TonalCard(
+                            : View{InsetSurface(
                                   Row {
-                                      BadgePill(tr({"Connection lost — reconnecting...",
-                                                    "与网关连接断开，正在重连…"}),
-                                                ToneRole::Error, true),
+                                      StatusTag(tr({"Gateway unreachable", "网关连接断开"}),
+                                                ToneRole::Error),
                                       Caption(std::string{data.stale_error}).With(Grow()),
-                                  }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
-                                  false)};
+                                  }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)))};
     View header = Row {
-        SectionTitle(details.Get() ? tr({"Live telemetry", "实时遥测"})
-                                   : tr({"Quick start", "快捷工作台"}),
+        SectionTitle(details.Get() ? tr({"Monitoring", "运行监控"})
+                                   : tr({"Overview", "工作台概览"}),
                      details.Get() ? tr({"Traffic, relay health, and token breakdown",
-                                         "请求趋势、节点健康与令牌开销"})
-                                   : tr({"Connect any AI client or switch to monitoring",
-                                         "接入任意 AI 客户端或切换完整运行监控"}))
+                                         "流量趋势、节点健康与令牌明细"})
+                                   : tr({"Local endpoints, models, and traffic summary",
+                                         "本地接口、可用模型与流量摘要"}))
             .With(Grow()),
         SegmentedButton({tr({"Simple overview", "简洁概览"}),
                          tr({"Full monitoring", "运行监控"})},
@@ -999,27 +927,27 @@ View OverviewPage(const PageData &data, State<std::string> key, State<bool> toke
             .OnChanged([details](std::size_t choice) { details = (choice == 1); }),
     }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center));
     if (!details.Get()) {
-        return ScrollView {
+        return StyledScroll(
             Column {
                 stale_banner,
                 std::move(header),
                 OnboardingCard(overview, navigate),
                 Row {
                     QuickConnectCard(overview, harness_open).With(Grow(3)),
-                    GatewayPulseCard(overview, uptime_boost)
+                    GatewayStatusCard(overview, uptime_boost)
                         .With(Frame{.width = 268.0F}),
-                }.With(Spacing(16.0F), CrossAlign(CrossAxisAlignment::Start)),
+                }.With(Spacing(14.0F), CrossAlign(CrossAxisAlignment::Start)),
                 TrafficPanel(overview, [details] { details = true; }),
                 AvailableModelsPanel(overview, [navigate] { navigate(2); }),
-            }.With(Spacing(16.0F), CrossAlign(CrossAxisAlignment::Stretch),
-                   Padding(EdgeInsets{.right = 14.0F})),
-        }.With(ScrollBar(), Grow());
+            }.With(Spacing(14.0F), CrossAlign(CrossAxisAlignment::Stretch),
+                   Padding(EdgeInsets{.right = 10.0F})))
+            .With(Grow());
     }
     const double share = overview.total_requests == 0
                              ? 1.0
                              : static_cast<double>(overview.total_success) /
                                    static_cast<double>(overview.total_requests);
-    return ScrollView {
+    return StyledScroll(
         Column {
             stale_banner,
             std::move(header),
@@ -1027,39 +955,34 @@ View OverviewPage(const PageData &data, State<std::string> key, State<bool> toke
                 StatTile(tr({"Total requests", "总请求数"}),
                          humanCount(overview.total_requests),
                          std::format("{} {}", overview.active_requests,
-                                     tr({"in flight", "进行中"})),
-                         Ico::Activity)
+                                     tr({"in flight", "进行中"})))
                     .With(Grow()),
                 StatTile(tr({"Success rate", "成功率"}),
                          percentOf(overview.total_success, overview.total_requests),
-                         std::format("{} {} · {} {}", humanCount(overview.total_success),
+                         std::format("{} {} / {} {}", humanCount(overview.total_success),
                                      tr({"ok", "成功"}), humanCount(overview.total_failure),
                                      tr({"failed", "失败"})),
-                         Ico::Check, overview.total_requests > 0 && share < 0.9,
+                         overview.total_requests > 0 && share < 0.9,
                          ProgressBar(static_cast<float>(share)))
                     .With(Grow()),
                 StatTile(tr({"Total tokens", "总令牌数"}), tokens,
                          std::format("{} / {}", humanTokens(overview.tokens_prompt),
-                                     humanTokens(overview.tokens_completion)),
-                         Ico::Database, false, View{})
+                                     humanTokens(overview.tokens_completion)))
                     .With(Grow())
                     .OnClick([=] { token_open = true; }),
                 StatTile(tr({"Total cost", "总花费"}), usd(overview.cost_usd),
-                         tr({"priced relays only", "仅计价中转站"}), Ico::Sparkles)
+                         tr({"priced relays only", "仅计价中转站"}))
                     .With(Grow()),
-            }.With(Spacing(16.0F), CrossAlign(CrossAxisAlignment::Stretch)),
-            // The chart takes what is left; the runtime column is a fixed 320 so
-            // the numbers line up the same at every window width.
+            }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch)),
             Row {
                 TrafficPanel(overview).With(Grow()),
                 Column {
                     Card(Column {
                         Row {
-                            BadgePill(overview.running ? std::string{tr({"Running", "运行中"})}
-                                                       : std::string{tr({"Stopped", "已停止"})},
-                                      overview.running ? ToneRole::Ok : ToneRole::Error, true),
-                            Spacer().With(Grow()),
-                            glyph(Ico::Power, 16.0F, theme.colors.on_surface_variant),
+                            SectionTitle(tr({"Gateway", "网关"})).With(Grow()),
+                            overview.running
+                                ? View{Caption(tr({"Running", "运行中"}))}
+                                : View{StatusTag(tr({"Stopped", "已停止"}), ToneRole::Error)},
                         }.With(CrossAlign(CrossAxisAlignment::Center)),
                         FactRow(tr({"Uptime", "运行时长"}),
                                 overview.running
@@ -1076,33 +999,30 @@ View OverviewPage(const PageData &data, State<std::string> key, State<bool> toke
                                             overview.relays.size()),
                                 overview.breakers_open > 0),
                     }.With(Spacing(9.0F), CrossAlign(CrossAxisAlignment::Stretch))),
-                    TonalCard(Column {
+                    Card(Column {
                         Row {
-                            glyph(Ico::Database, 15.0F, theme.colors.on_surface_variant),
                             Caption(tr({"Response cache", "响应缓存"})).With(Grow()),
-                            BadgePill(overview.cache_enabled ? std::string{tr({"on", "开启"})}
-                                                             : std::string{tr({"off", "关闭"})},
-                                      overview.cache_enabled ? ToneRole::Ok : ToneRole::Neutral),
+                            Caption(overview.cache_enabled ? tr({"Enabled", "已开启"})
+                                                           : tr({"Disabled", "已关闭"})),
                         }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
                         Row {
                             Column {
-                                Caption(tr({"hits", "命中"})),
-                                Text(humanCount(overview.cache_hits), TextRole::Title),
+                                Caption(tr({"Hits", "命中"})),
+                                BodyStrong(humanCount(overview.cache_hits)),
                             }.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch)),
                             Column {
-                                Caption(tr({"misses", "未命中"})),
-                                Text(humanCount(overview.cache_misses), TextRole::Title),
+                                Caption(tr({"Misses", "未命中"})),
+                                BodyStrong(humanCount(overview.cache_misses)),
                             }.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch)),
                             Column {
-                                Caption(tr({"entries", "条目"})),
-                                Text(humanCount(overview.cache_entries), TextRole::Title),
+                                Caption(tr({"Entries", "条目"})),
+                                BodyStrong(humanCount(overview.cache_entries)),
                             }.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch)),
                         }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch)),
-                    }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)),
-                           overview.cache_enabled),
-                }.With(Frame{.width = 320.0F}, Spacing(16.0F),
+                    }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch))),
+                }.With(Frame{.width = 304.0F}, Spacing(12.0F),
                        CrossAlign(CrossAxisAlignment::Stretch)),
-            }.With(Spacing(16.0F), CrossAlign(CrossAxisAlignment::Stretch)),
+            }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch)),
             RelayHealthPanel(overview, key, std::move(on_logs)),
             ModelUsagePanel(overview),
             UseWindow().ClientSize().width >= 1140.0F
@@ -1110,13 +1030,13 @@ View OverviewPage(const PageData &data, State<std::string> key, State<bool> toke
                       AvailableModelsPanel(overview, {}, true).With(Grow()),
                       Column {
                           EndpointCard(data.config_path),
-                      }.With(Frame{.width = 320.0F}, CrossAlign(CrossAxisAlignment::Stretch)),
-                  }.With(Spacing(16.0F), CrossAlign(CrossAxisAlignment::Start))}
+                      }.With(Frame{.width = 304.0F}, CrossAlign(CrossAxisAlignment::Stretch)),
+                  }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Start))}
                 : View{Column {
-                      AvailableModelsPanel(overview),
-                      EndpointCard(data.config_path),
-                  }.With(Spacing(16.0F), CrossAlign(CrossAxisAlignment::Stretch))},
-        }.With(Spacing(16.0F), CrossAlign(CrossAxisAlignment::Stretch),
-               Padding(EdgeInsets{.right = 14.0F})),
-    }.With(ScrollBar(), Grow());
+                    AvailableModelsPanel(overview),
+                    EndpointCard(data.config_path),
+                }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch))},
+        }.With(Spacing(14.0F), CrossAlign(CrossAxisAlignment::Stretch),
+               Padding(EdgeInsets{.right = 10.0F})))
+        .With(Grow());
 }

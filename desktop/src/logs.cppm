@@ -20,67 +20,80 @@ export struct LogDetail {
 export [[huxerui::composable]]
 View LogRow(const LogLine &line, bool selected, std::function<void()> on_open) {
     const ThemeSpec &theme = UseTheme();
-    const ToneRole role = line.level == "error"   ? ToneRole::Error
-                          : line.level == "warn"  ? ToneRole::Warn
-                                                  : ToneRole::Neutral;
+    const bool is_error = line.level == "error";
+    const bool is_warn = line.level == "warn";
     const bool failed = !line.status.empty() && line.status.front() != '2';
 
-    Views tags;
-    if (line.stream) {
-        tags.Add(BadgePill("SSE", ToneRole::Info));
-    }
-    if (line.failover) {
-        tags.Add(BadgePill(tr({"Failover", "故障转移"}), ToneRole::Warn));
-    }
-    if (line.cache_status == "hit") {
-        tags.Add(BadgePill(tr({"Cache", "缓存"}), ToneRole::Ok));
-    }
-
-    // The protocol flow is only worth a column when the two differ: printing
-    // `openai → openai` on every row is noise that hides the one row where a
-    // conversion happened.
     std::string flow = line.ingress_protocol;
     if (!line.upstream_protocol.empty() && line.upstream_protocol != line.ingress_protocol) {
-        flow = std::format("{} → {}", line.ingress_protocol, line.upstream_protocol);
+        flow = std::format("{} / {}", line.ingress_protocol, line.upstream_protocol);
     }
 
     Views meta;
-    meta.Add(Mono(line.path.empty() ? std::string{"—"} : line.path, 11.5F,
-                  theme.colors.on_surface_variant));
+    if (!line.path.empty()) {
+        meta.Add(Mono(line.path, kFontSmall, theme.colors.on_surface_variant));
+    }
     if (!flow.empty()) {
         meta.Add(Caption(flow));
     }
     if (!line.provider.empty()) {
         meta.Add(Caption(line.provider));
     }
+    if (line.stream) {
+        meta.Add(Caption("SSE"));
+    }
+    if (line.cache_status == "hit") {
+        meta.Add(Caption(tr({"Cache hit", "缓存命中"})));
+    }
     if (line.prompt_tokens + line.completion_tokens > 0) {
-        meta.Add(Caption(std::format("{} tok", humanTokens(line.prompt_tokens +
-                                                          line.completion_tokens))));
+        meta.Add(Mono(std::format("{} tok", humanTokens(line.prompt_tokens +
+                                                          line.completion_tokens)),
+                      kFontSmall, theme.colors.on_surface_variant));
     }
     if (line.cost_usd > 0.0) {
-        meta.Add(Caption(usd(line.cost_usd)));
+        meta.Add(Mono(usd(line.cost_usd), kFontSmall, theme.colors.on_surface_variant));
     }
 
-    return Column {
-        Row {
-            Text(line.time, TextRole::Label).With(Frame{.width = 70.0F}),
-            BadgePill(line.level.empty() ? std::string{"info"} : line.level, role),
-            Mono(line.model.empty() ? std::string{"—"} : line.model, 12.5F).With(Grow()),
-            std::move(tags),
-            Text(line.status.empty() ? std::string{"—"} : line.status, TextRole::Label)
-                .With(Frame{.width = 44.0F},
-                      Foreground(failed ? theme.colors.error : theme.colors.on_surface_variant)),
-            Caption(humanMillis(line.latency_ms)).With(Frame{.width = 66.0F}),
-        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
-        Row { std::move(meta) }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
+    const std::string time_text = formatLogTimestamp(line.time, line.datetime, false);
+    const std::string headline = !line.model.empty()
+                                     ? line.model
+                                     : (!line.message.empty() ? line.message : std::string{"—"});
+
+    Views main_row;
+    main_row.Add(Mono(time_text, kFontSmall, theme.colors.on_surface_variant)
+                     .With(Frame{.width = 68.0F}));
+    main_row.Add(MonoLine(headline, kFontBody, theme.colors.on_surface).With(Grow()));
+    if (is_error || is_warn) {
+        main_row.Add(StatusTag(is_error ? std::string{tr({"error", "错误"})}
+                                        : std::string{tr({"warn", "警告"})},
+                               is_error ? ToneRole::Error : ToneRole::Warn));
     }
-        .With(Padding(EdgeInsets{12.0F, 10.0F, 12.0F, 10.0F}), Spacing(4.0F),
-              CrossAlign(CrossAxisAlignment::Stretch),
-              Background(selected ? theme.colors.secondary_container
-                                  : theme.colors.surface_container_low),
-              CornerRadius(theme.shapes.medium),
-              Border{outlineSubtle(theme), 1.0F})
-        .OnClick(std::move(on_open));
+    if (line.failover) {
+        main_row.Add(StatusTag(tr({"Failover", "故障转移"}), ToneRole::Warn));
+    }
+    main_row.Add(Mono(line.status.empty() ? std::string{"—"} : line.status, kFontSmall,
+                      failed ? theme.colors.error : theme.colors.on_surface_variant)
+                     .With(Frame{.width = 44.0F}));
+    main_row.Add(Mono(humanMillis(line.latency_ms), kFontSmall,
+                      theme.colors.on_surface_variant)
+                     .With(Frame{.width = 68.0F}));
+
+    return Column {
+        InteractiveRow(
+            Column {
+                Row { std::move(main_row) }
+                    .With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
+                meta.Size() == 0
+                    ? View{}
+                    : View{Row { std::move(meta) }
+                               .With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center),
+                                     Padding(EdgeInsets{.left = 76.0F}))},
+            }.With(Padding(EdgeInsets::Symmetric(10.0F, 8.0F)), Spacing(3.0F),
+                   CrossAlign(CrossAxisAlignment::Stretch)),
+            std::move(on_open),
+            selected),
+        Hairline(),
+    }.With(CrossAlign(CrossAxisAlignment::Stretch));
 }
 
 namespace {
@@ -112,9 +125,9 @@ View TimingBar(const LogLine &line, const ThemeSpec &theme) {
     (void)share;
     return Column {
         Row {
-            segment(wait / total, theme.colors.tertiary_container),
+            segment(wait / total, theme.colors.surface_container_highest),
             segment(ttfb / total, theme.colors.primary),
-            segment(stream / total, theme.colors.primary_container),
+            segment(stream / total, withAlpha(theme.colors.primary, 0.45F)),
         }.With(Spacing(2.0F)),
         Row {
             Caption(std::format("{} {}", tr({"wait", "等待"}), humanMillis(wait))),
@@ -131,27 +144,19 @@ View LogDetailCard(const LogLine &line, std::function<void()> on_close,
     const ThemeSpec &theme = UseTheme();
     const auto clipboard = UseApplication().Clipboard();
     auto toast = UseToast();
-    const ToneRole role = line.level == "error"   ? ToneRole::Error
-                          : line.level == "warn"  ? ToneRole::Warn
-                                                  : ToneRole::Ok;
+    const bool is_error = line.level == "error";
+    const bool is_warn = line.level == "warn";
+    const bool http_bad = !line.status.empty() && line.status.front() != '2';
 
-    Views badges;
-    badges.Add(BadgePill(line.level.empty() ? std::string{"info"} : line.level, role));
-    if (!line.status.empty()) {
-        badges.Add(BadgePill(std::format("HTTP {}", line.status),
-                             line.status.front() == '2' ? ToneRole::Ok : ToneRole::Error));
+    Views flags;
+    if (is_error || is_warn) {
+        flags.Add(StatusTag(line.level, is_error ? ToneRole::Error : ToneRole::Warn));
     }
-    if (!line.kind.empty()) {
-        badges.Add(BadgePill(line.kind, ToneRole::Info));
-    }
-    if (line.stream) {
-        badges.Add(BadgePill("SSE", ToneRole::Info));
+    if (http_bad) {
+        flags.Add(StatusTag(std::format("HTTP {}", line.status), ToneRole::Error));
     }
     if (line.failover) {
-        badges.Add(BadgePill(tr({"Failover", "故障转移"}), ToneRole::Warn));
-    }
-    if (line.cache_status == "hit") {
-        badges.Add(BadgePill(tr({"Cache hit", "缓存命中"}), ToneRole::Ok));
+        flags.Add(StatusTag(tr({"Failover", "故障转移"}), ToneRole::Warn));
     }
 
     const auto orDash = [](const std::string &value) {
@@ -159,26 +164,35 @@ View LogDetailCard(const LogLine &line, std::function<void()> on_close,
     };
     const std::string model_line = line.upstream_model.empty()
                                        ? orDash(line.model)
-                                       : std::format("{} → {}", orDash(line.model),
+                                       : std::format("{} / {}", orDash(line.model),
                                                      line.upstream_model);
     const std::string protocol_line =
         line.ingress_protocol.empty() && line.upstream_protocol.empty()
             ? std::string{"—"}
-            : std::format("{} → {}", orDash(line.ingress_protocol),
+            : std::format("{} / {}", orDash(line.ingress_protocol),
                           orDash(line.upstream_protocol));
     const std::string attempt_line = line.attempts_total > 0
                                          ? std::format("{}/{}", line.attempt,
                                                        line.attempts_total)
                                          : std::string{"—"};
-
-    // A body the gateway did not keep is not the same as one that was empty.
-    // Saying which is what turns "the dialog is blank" into an actionable hint.
     const bool bodies_missing = line.request_body.empty() && line.response_body.empty();
 
+    std::string mode_line = orDash(line.kind);
+    if (line.stream) {
+        mode_line += "  SSE";
+    }
+    if (line.cache_status == "hit") {
+        mode_line += std::format("  {}", tr({"Cache hit", "缓存命中"}));
+    }
+
     Views facts;
-    facts.Add(FactRow(tr({"Datetime", "时间"}), orDash(line.datetime.empty() ? line.time
-                                                                            : line.datetime)));
-    facts.Add(FactRow(tr({"Request id", "请求 ID"}), orDash(line.request_id)));
+    facts.Add(FactRow(tr({"Time", "时间"}),
+                      formatLogTimestamp(line.time, line.datetime, true)));
+    facts.Add(FactRow(tr({"Status", "HTTP 状态"}),
+                      line.status.empty() ? std::string{"—"} : std::format("HTTP {}", line.status),
+                      http_bad));
+    facts.Add(FactRow(tr({"Mode", "请求类型"}), mode_line));
+    facts.Add(FactRow(tr({"Request ID", "请求 ID"}), orDash(line.request_id)));
     facts.Add(FactRow(tr({"Protocol", "协议"}), protocol_line));
     facts.Add(FactRow(tr({"Model", "模型"}), model_line));
     facts.Add(FactRow(tr({"Relay", "中转站"}), orDash(line.provider)));
@@ -191,14 +205,14 @@ View LogDetailCard(const LogLine &line, std::function<void()> on_close,
     return DialogCard(Column {
         Row {
             SectionTitle(tr({"Request detail", "请求详情"})).With(Grow()),
-            IconButton(ImageVariant{icon(Ico::X)},
-                       tr({"Close", "关闭"}))
-                .OnClick(on_close),
+            CompactIconBtn(
+                IconButton(ImageVariant{icon(Ico::X)}, tr({"Close", "关闭"}))
+                    .OnClick(on_close)),
         }.With(CrossAlign(CrossAxisAlignment::Center)),
-        Flow { std::move(badges) }.With(Spacing(6.0F)),
+        flags.Size() == 0 ? View{} : View{Flow { std::move(flags) }.With(Spacing(6.0F))},
         SectionTitle(tr({"Request & routing", "请求与路由"})),
         Column { std::move(facts) }.With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Stretch)),
-        SectionTitle(tr({"Where the time went", "耗时分布"}),
+        SectionTitle(tr({"Latency breakdown", "耗时分布"}),
                      humanMillis(line.latency_ms)),
         TimingBar(line, theme),
         SectionTitle(tr({"Tokens & cost", "令牌与花费"})),
@@ -208,44 +222,40 @@ View LogDetailCard(const LogLine &line, std::function<void()> on_close,
             FactRow(tr({"Cost", "花费"}), usd(line.cost_usd)),
         }.With(Spacing(20.0F)),
         SectionTitle(tr({"Message", "消息"})),
-        SelectionArea {
-            Text(orDash(line.message), TextRole::Label),
-        }.With(Padding(10.0F), Background(theme.colors.surface_container_low),
-               CornerRadius(theme.shapes.small)),
+        InsetSurface(SelectionArea { Body(orDash(line.message)) }),
         line.error.empty() ? View{} : ErrorText(line.error),
         bodies_missing
             ? View{Row {
-                  Caption(tr({"Request and response bodies were not kept for this entry.",
-                              "这条记录没有保存请求与响应正文。"})).With(Grow()),
-                  TonalBtn(Button(tr({"Turn on body logging", "开启正文日志"})).OnClick(on_settings), true),
+                  Caption(tr({"Request and response bodies were not logged.",
+                              "未保存此次请求的输入与响应正文。"})).With(Grow()),
+                  OutlinedBtn(Button(tr({"Enable body logging", "开启正文日志"})).OnClick(on_settings),
+                              true),
               }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center))}
             : Column {
                   Row {
                       SectionTitle(tr({"Request body", "请求正文"})).With(Grow()),
-                      IconButton(ImageVariant{icon(Ico::Copy)},
-                                 tr({"Copy", "复制"}))
-                          .OnClick([=] {
-                              if (clipboard->WriteText(line.request_body)) {
-                                  toast.Show(tr({"Request body copied", "已复制请求正文"}));
-                              }
-                          }),
+                      CompactIconBtn(
+                          IconButton(ImageVariant{icon(Ico::Copy)},
+                                     tr({"Copy request body", "复制请求正文"}))
+                              .OnClick([=] {
+                                  if (clipboard->WriteText(line.request_body)) {
+                                      toast.Show(tr({"Request body copied", "已复制请求正文"}));
+                                  }
+                              })),
                   }.With(CrossAlign(CrossAxisAlignment::Center)),
-                  SelectionArea { Mono(line.request_body, 11.5F) }.With(
-                      Padding(10.0F), Background(theme.colors.surface_container_low),
-                      CornerRadius(theme.shapes.small)),
+                  InsetSurface(SelectionArea { Mono(line.request_body, kFontSmall) }),
                   Row {
                       SectionTitle(tr({"Response body", "响应正文"})).With(Grow()),
-                      IconButton(ImageVariant{icon(Ico::Copy)},
-                                 tr({"Copy", "复制"}))
-                          .OnClick([=] {
-                              if (clipboard->WriteText(line.response_body)) {
-                                  toast.Show(tr({"Response body copied", "已复制响应正文"}));
-                              }
-                          }),
+                      CompactIconBtn(
+                          IconButton(ImageVariant{icon(Ico::Copy)},
+                                     tr({"Copy response body", "复制响应正文"}))
+                              .OnClick([=] {
+                                  if (clipboard->WriteText(line.response_body)) {
+                                      toast.Show(tr({"Response body copied", "已复制响应正文"}));
+                                  }
+                              })),
                   }.With(CrossAlign(CrossAxisAlignment::Center)),
-                  SelectionArea { Mono(line.response_body, 11.5F) }.With(
-                      Padding(10.0F), Background(theme.colors.surface_container_low),
-                      CornerRadius(theme.shapes.small)),
+                  InsetSurface(SelectionArea { Mono(line.response_body, kFontSmall) }),
               }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch)),
         Row {
             OutlinedBtn(Button(tr({"Close", "关闭"})).OnClick(on_close)),
@@ -337,7 +347,10 @@ View LogFilters(State<std::string> query, State<std::string> level, State<std::s
                                   }
                               }))
                 .With(Frame{.width = 132.0F}),
-            BadgePill(tr(pulse_text), pulse, true),
+            offline
+                ? View{StatusTag(tr({"Offline", "离线"}), ToneRole::Error)}
+                : (!live ? View{StatusTag(tr({"Paused", "已暂停"}), ToneRole::Warn)}
+                         : View{Caption(tr({"Live", "实时"}))}),
         }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::End)),
         Row {
             ForEach(std::vector<std::string>{"all", "cache", "failover", "errors"},
@@ -356,22 +369,23 @@ View LogFilters(State<std::string> query, State<std::string> level, State<std::s
                             });
                     }),
         }.With(Spacing(8.0F)),
-        // The totals describe what the filters currently match, not the ring:
-        // a number that disagreed with the rows below it would be worse than
-        // no number at all.
-        TonalCard(Row {
-            Caption(tr({"Matched", "匹配结果"})),
-            BadgePill(std::format("{} {}", totals.requests, tr({"requests", "请求"})),
-                      ToneRole::Neutral),
-            BadgePill(std::format("{} {}", humanTokens(totals.tokens), tr({"tokens", "令牌"})),
-                      ToneRole::Neutral),
-            BadgePill(std::format("{} {}", totals.cache_hits, tr({"cache hits", "缓存命中"})),
-                      ToneRole::Ok),
-            BadgePill(std::format("{} {}", totals.failed, tr({"failed", "失败"})),
-                      totals.failed > 0 ? ToneRole::Error : ToneRole::Neutral),
-            BadgePill(std::format("{} {}", usd(totals.cost_usd), tr({"spent", "花费"})),
-                      ToneRole::Neutral),
-        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center))),
+        InsetSurface(Row {
+            Caption(tr({"Matched", "匹配"})),
+            Mono(std::format("{} {}", humanCount(totals.requests), tr({"requests", "请求"})),
+                 kFontSmall),
+            Mono(std::format("{} {}", humanTokens(totals.tokens), tr({"tokens", "令牌"})),
+                 kFontSmall),
+            Mono(std::format("{} {}", humanCount(totals.cache_hits), tr({"cache", "缓存"})),
+                 kFontSmall),
+            totals.failed > 0
+                ? View{StatusTag(std::format("{} {}", humanCount(totals.failed),
+                                             tr({"failed", "失败"})),
+                                 ToneRole::Error)}
+                : View{Mono(std::format("{} {}", humanCount(totals.failed),
+                                        tr({"failed", "失败"})),
+                            kFontSmall)},
+            totals.cost_usd > 0.0 ? View{Mono(usd(totals.cost_usd), kFontSmall)} : View{},
+        }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Center))),
     }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch));
 }
 

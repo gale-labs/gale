@@ -1274,6 +1274,33 @@ inline std::string usd(double value) {
     return value > 0.0 ? std::format("${:.4f}", value) : std::string{"—"};
 }
 
+// Uniform YYYY-MM-DD extraction from an ISO-8601 timestamp or date string.
+inline std::string formatCalendarDate(std::string_view iso) {
+    if (iso.size() >= 10 && iso[4] == '-' && iso[7] == '-') {
+        return std::string{iso.substr(0, 10)};
+    }
+    return iso.empty() ? std::string{"—"} : std::string{iso};
+}
+
+// Uniform MM/DD HH:MM(:SS) or HH:MM:SS display matching `clockLabel`.
+inline std::string formatLogTimestamp(std::string_view time_str, std::string_view datetime_str,
+                                      bool include_date = false) {
+    if (datetime_str.size() >= 19 && datetime_str[4] == '-' && datetime_str[7] == '-' &&
+        (datetime_str[10] == 'T' || datetime_str[10] == ' ')) {
+        const std::string_view mm = datetime_str.substr(5, 2);
+        const std::string_view dd = datetime_str.substr(8, 2);
+        const std::string_view hhmmss = datetime_str.substr(11, 8);
+        if (include_date) {
+            return std::format("{}/{} {}", mm, dd, hhmmss);
+        }
+        return std::string{hhmmss};
+    }
+    if (!time_str.empty()) {
+        return std::string{time_str};
+    }
+    return datetime_str.empty() ? std::string{"—"} : std::string{datetime_str};
+}
+
 inline std::string formatUpdateProgress(std::uint64_t downloaded, std::uint64_t total) {
     if (total > 0) {
         const double pct =

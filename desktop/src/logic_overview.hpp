@@ -206,28 +206,28 @@ inline OnboardingStatus computeOnboarding(const Overview &overview) {
     status.has_traffic = overview.total_requests > 0;
     status.steps.push_back(OnboardingStep{
         "relay",
-        {"Add an AI relay", "添加 AI 中转站"},
-        {"Connect OpenAI, DeepSeek, Claude, or local Ollama.",
-         "接入 OpenAI、DeepSeek、Claude 或本地 Ollama 等服务。"},
-        {"Add relay", "去添加"},
+        {"Add a relay", "添加中转站"},
+        {"Enter an upstream base URL and API key.",
+         "填写上游地址和密钥。"},
+        {"Add relay", "添加中转站"},
         status.has_relays,
         1,
     });
     status.steps.push_back(OnboardingStep{
         "route",
-        {"Set up model routes", "配置模型路由"},
-        {"Auto-map models from relays or define failover chains.",
-         "一键自动映射模型，或配置主备容灾切换链。"},
-        {"Configure routes", "去配置"},
+        {"Add a model route", "配置模型路由"},
+        {"Map a model name to one or more relays.",
+         "把模型名指向一个或多个中转站。"},
+        {"Configure routes", "配置路由"},
         status.has_models,
         2,
     });
     status.steps.push_back(OnboardingStep{
         "request",
-        {"Send your first request", "发起首次请求"},
-        {"Copy the local endpoint below into any AI client.",
-         "复制下方本地接口地址填入任意 AI 客户端即可使用。"},
-        {"Copy endpoint", "复制地址"},
+        {"Send a test request", "发送测试请求"},
+        {"Point your client at the local URL below.",
+         "把下方本地地址填进你的客户端。"},
+        {"Copy address", "复制地址"},
         status.has_traffic,
         0,
     });

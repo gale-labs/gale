@@ -94,7 +94,7 @@ View ConfigDocumentCard(std::string document, State<std::string> key, State<bool
                     }),
                 true),
             TextBtn(
-                Button(tr({"Copy", "复制"}))
+                Button(tr({"Copy JSON", "复制 JSON"}))
                     .With(Enabled(!busy && clipboard->SupportsSynchronousText()))
                     .OnClick([=] {
                         error = clipboard->WriteText(text->text) ? std::string{}
@@ -119,7 +119,7 @@ View ConfigDocumentCard(std::string document, State<std::string> key, State<bool
                         open = false;
                     }))
                   : View{},
-            Button(tr({"Save", "保存"})).With(Enabled(!busy)).OnClick([=] {
+            Button(tr({"Save configuration", "保存配置"})).With(Enabled(!busy)).OnClick([=] {
                 std::string problem;
                 const std::string content = configImport(text->text, problem);
                 error = problem;
@@ -247,9 +247,7 @@ View SettingRow(const Setting &setting, State<PageData> data, State<SettingDraft
     // the outer label and hint.
     if (setting.kind == "choice") {
         return Column {
-            Text(setting.label, TextRole::Body)
-                .Style(TextStyle{.font = Font::System(13.5F).WithWeight(FontWeight::Medium),
-                                 .foreground = UseTheme().colors.on_surface}),
+            BodyStrong(setting.label),
             setting.hint.empty() ? View{} : Caption(setting.hint),
             std::move(control),
             error->empty() ? View{} : ErrorText(error.Get()),
@@ -264,7 +262,7 @@ View SettingRow(const Setting &setting, State<PageData> data, State<SettingDraft
             hint_row.Add(Caption(setting.hint).With(Grow()));
         }
         if (edited) {
-            hint_row.Add(BadgePill(tr({"Unsaved", "未保存"}), ToneRole::Warn));
+            hint_row.Add(StatusTag(tr({"Unsaved", "未保存"}), ToneRole::Warn));
         }
         rows.Add(Row { std::move(hint_row) }
                       .With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)));
@@ -325,16 +323,16 @@ View AdminKeyCard(const Setting &setting, State<SettingDrafts> drafts, State<boo
         }),
         Row {
             TonalBtn(
-                Button(tr({"Generate", "生成"})).OnClick([=] {
+                Button(tr({"Generate key", "生成密钥"})).OnClick([=] {
                     putDraft(generateAdminKey(), false);
                 }),
                 true),
             OutlinedBtn(
-                Button(show_key.Get() ? tr({"Hide", "隐藏"}) : tr({"Show", "显示"}))
+                Button(show_key.Get() ? tr({"Hide key", "隐藏密钥"}) : tr({"Show key", "显示密钥"}))
                     .OnClick([show_key] { show_key = !show_key.Get(); }),
                 true),
             TextBtn(
-                Button(tr({"Copy", "复制"}))
+                Button(tr({"Copy key", "复制密钥"}))
                     .With(Enabled(clipboard->SupportsSynchronousText()))
                     .OnClick([clipboard, toast, text] {
                         if (clipboard->WriteText(text->text)) {
@@ -397,7 +395,7 @@ View SettingFileRow(const Setting &setting, State<SettingDrafts> drafts) {
             });
         }),
         OutlinedBtn(
-            Button(tr({"Browse...", "浏览…"}))
+            Button(tr({"Choose file", "选择文件"}))
                 .With(Enabled(picker->CanOpenFiles()))
                 .OnClick([=] {
                     tasks.Launch([=]() -> Task<void> {
@@ -484,7 +482,7 @@ View UpdatesPanel(const UpdateSnapshot &update, const Setting *auto_check_settin
             .With(Enabled(!update.checking && !update.installing))
             .OnClick(std::move(on_check)),
         update.checked && !update.info.update_available
-            ? View{BadgePill(tr({"Up to date", "已是最新版本"}), ToneRole::Ok, true)}
+            ? View{Caption(tr({"Up to date", "已是最新版本"}))}
             : View{},
     }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)));
 
@@ -494,16 +492,16 @@ View UpdatesPanel(const UpdateSnapshot &update, const Setting *auto_check_settin
                   .Key("updates-overview"));
 
     if (update.checking) {
-        cards.Add(TonalCard(Busy(tr({"Checking GitHub Releases...", "正在检查 GitHub Releases…"})))
+        cards.Add(InsetSurface(Busy(tr({"Checking GitHub Releases...", "正在检查 GitHub Releases…"})))
                       .Key("updates-checking"));
     } else if (update.checked && update.info.update_available) {
         Views avail;
         avail.Add(Row {
-            SectionTitle(std::format("{} {} → {}", tr({"Update available", "发现新版本"}),
-                                     current_ver, update.info.tag),
-                         update.info.published_at)
+            SectionTitle(tr({"Update available", "发现新版本"}),
+                         std::format("{}  {}  ({})", current_ver, update.info.tag,
+                                     formatCalendarDate(update.info.published_at)))
                 .With(Grow()),
-            BadgePill(update.info.tag, ToneRole::Info, true),
+            StatusTag(update.info.tag, ToneRole::Info),
         }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)));
         if (update.info.asset_available) {
             avail.Add(FactRow(tr({"Package", "安装包"}),
@@ -512,11 +510,11 @@ View UpdatesPanel(const UpdateSnapshot &update, const Setting *auto_check_settin
                                                 humanBytes(update.info.asset.size))
                                   : update.info.asset.name));
         } else {
-            avail.Add(Caption(tr({"No prebuilt desktop package is published for this platform.",
+            avail.Add(Caption(tr({"No prebuilt desktop package for this platform.",
                                   "当前平台没有可用的预编译桌面安装包。"})));
         }
         if (update.installing) {
-            avail.Add(TonalCard(Row {
+            avail.Add(InsetSurface(Row {
                 Busy(std::format("{} {}",
                                  tr({"Downloading & verifying SHA-256...", "正在下载并校验 SHA-256…"}),
                                  formatUpdateProgress(update.downloaded, update.total))),
@@ -527,14 +525,10 @@ View UpdatesPanel(const UpdateSnapshot &update, const Setting *auto_check_settin
                 update.info.release_notes.size() > 1600
                     ? update.info.release_notes.substr(0, 1600) + "\n…"
                     : update.info.release_notes;
-            avail.Add(Column {
+            avail.Add(InsetSurface(Column {
                 Caption(tr({"Release notes", "更新说明"})),
-                Text(preview, TextRole::Body)
-                    .Style(TextStyle{.font = Font::System(12.5F),
-                                     .foreground = theme.colors.on_surface}),
-            }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch), Padding(10.0F),
-                   Background(theme.colors.surface_container),
-                   CornerRadius(theme.shapes.small)));
+                Caption(preview, theme.colors.on_surface),
+            }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch))));
         }
         Views actions;
         if (update.info.asset_available) {
@@ -552,28 +546,26 @@ View UpdatesPanel(const UpdateSnapshot &update, const Setting *auto_check_settin
         }
         avail.Add(Row { std::move(actions) }.With(Spacing(10.0F),
                                                   CrossAlign(CrossAxisAlignment::Center)));
-        cards.Add(TonalCard(Column { std::move(avail) }
-                                .With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)),
-                            true)
+        cards.Add(Card(Column { std::move(avail) }
+                           .With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)))
                       .Key("updates-available"));
     }
 
     if (!update.status_message.empty() || !update.error.empty()) {
         Views result_rows;
         if (!update.error.empty()) {
-            result_rows.Add(BadgePill(tr({"Update failed", "更新失败"}), ToneRole::Error, true));
+            result_rows.Add(Row { StatusTag(tr({"Update failed", "更新失败"}), ToneRole::Error) });
             result_rows.Add(ErrorText(update.error));
         } else {
-            result_rows.Add(BadgePill(
-                update.applied ? tr({"Update ready", "更新已就绪"})
-                               : tr({"Verified package ready", "安装包已校验"}),
-                update.applied ? ToneRole::Ok : ToneRole::Warn, true));
-            result_rows.Add(Body(update.status_message));
+            result_rows.Add(BodyStrong(
+                update.applied ? tr({"Restart pending to finish update", "已就绪，重启后生效"})
+                               : tr({"Package verified", "安装包校验通过"})));
+            result_rows.Add(Caption(update.status_message));
         }
         if (!update.staged_path.empty()) {
             const std::string staged = update.staged_path;
             result_rows.Add(Row {
-                Mono(staged, 12.0F, theme.colors.on_surface_variant).With(Grow()),
+                Mono(staged, kFontSmall, theme.colors.on_surface_variant).With(Grow()),
                 OutlinedBtn(Button(tr({"Copy path", "复制路径"}))
                                 .OnClick([clipboard, staged] { clipboard->WriteText(staged); })),
             }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)));

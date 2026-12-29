@@ -42,20 +42,32 @@ export struct ProviderRemoval {
 };
 
 namespace {
-// Two letters for the avatar. A relay named `openrouter` and one named `azure`
-// look the same in a list of equal-weight rows until something differs, and the
-// avatar is that difference.
-std::string initialsOf(std::string_view name) {
-    std::string out;
-    for (const char c : name) {
-        if (std::isalnum(static_cast<unsigned char>(c))) {
-            out.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
-            if (out.size() == 2) {
-                break;
-            }
-        }
+std::string summaryLine(const Provider &provider) {
+    std::string out = std::format("{}  P{}  W{}", provider.protocol, provider.priority,
+                                  provider.weight);
+    for (const auto &group : provider.groups) {
+        out += "  @" + group;
     }
-    return out.empty() ? std::string{"?"} : out;
+    return out;
+}
+
+std::string modelSummary(const std::vector<std::string> &models) {
+    if (models.empty()) {
+        return std::string{tr({"No models listed", "未配置模型列表"})};
+    }
+    constexpr std::size_t kShown = 4;
+    std::string out;
+    const std::size_t limit = std::min(models.size(), kShown);
+    for (std::size_t i = 0; i < limit; ++i) {
+        if (i > 0) {
+            out += ", ";
+        }
+        out += models[i];
+    }
+    if (models.size() > limit) {
+        out += std::format(" (+{})", models.size() - limit);
+    }
+    return out;
 }
 } // namespace
 
@@ -132,122 +144,100 @@ View ProviderCard(const Provider &provider, std::size_t index, PageData data,
         write(document, problem);
     };
 
-    Views tags;
-    tags.Add(BadgePill(provider.protocol, ToneRole::Info));
-    for (const auto &group : provider.groups) {
-        tags.Add(BadgePill("@" + group, ToneRole::Ok));
-    }
-    tags.Add(BadgePill(std::format("P{}", provider.priority), ToneRole::Neutral));
-    tags.Add(BadgePill(std::format("W{}", provider.weight), ToneRole::Neutral));
+    const auto open_edit = [=] {
+        if (!managed) {
+            editor = ProviderEditor{.open = true, .creating = false, .index = index, .id = id};
+        }
+    };
 
-    Views chips;
-    const std::size_t shown = std::min<std::size_t>(provider.models.size(), 4);
-    for (std::size_t i = 0; i < shown; ++i) {
-        chips.Add(BadgePill(provider.models[i], ToneRole::Neutral));
-    }
-    if (provider.models.size() > shown) {
-        chips.Add(BadgePill(std::format("+{}", provider.models.size() - shown),
-                            ToneRole::Neutral));
-    }
-    if (provider.models.empty()) {
-        chips.Add(Caption(tr({"no models listed", "未列出模型"})));
-    }
-
-    View avatar = Row {
-        Text(initialsOf(provider.name), TextRole::Label)
-            .Style(TextStyle{.font = Font::System(13.5F).WithWeight(FontWeight::SemiBold),
-                             .foreground = theme.colors.on_primary_container}),
-    }.With(Frame{.width = 40.0F, .height = 40.0F},
-           MainAlign(MainAxisAlignment::Center),
-           CrossAlign(CrossAxisAlignment::Center),
-           Background(theme.colors.primary_container),
-           CornerRadius(theme.shapes.medium));
+    View header_left = Column {
+        BodyStrongLine(provider.name),
+        CaptionLine(std::format("{}  {}", provider.id, summaryLine(provider))),
+    }.With(Spacing(2.0F), CrossAlign(CrossAxisAlignment::Stretch));
 
     return Card(Column {
         Row {
-            avatar,
-            Column {
-                Text(provider.name, TextRole::Title)
-                    .Style(TextStyle{.font = Font::System(15.5F).WithWeight(FontWeight::SemiBold),
-                                     .foreground = theme.colors.on_surface})
-                    .LineLimit(1),
-                Mono(provider.id, 12.0F, theme.colors.on_surface_variant),
-            }.With(Spacing(1.0F), CrossAlign(CrossAxisAlignment::Stretch), Grow()),
-            managed ? BadgePill(tr({"Managed by WorkBuddy", "WorkBuddy 托管"})) :
-                View{Switch(provider.enabled)
-                         .With(Semantics{.label = tr({"Enabled", "启用"})})
-                         .OnChanged(toggle)},
-        }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Center)),
-        Flow { std::move(tags) }.With(Spacing(6.0F)),
+            (managed ? std::move(header_left)
+                     : InteractiveRow(std::move(header_left)
+                                          .With(Padding(EdgeInsets::Symmetric(6.0F, 4.0F))),
+                                      open_edit))
+                .With(Grow()),
+            managed ? View{Caption(tr({"Managed", "托管中"}))}
+                    : View{Switch(provider.enabled)
+                               .With(Semantics{.label = tr({"Enabled", "启用"})})
+                               .OnChanged(toggle)},
+        }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
+        InsetSurface(Row {
+            Mono(provider.base_url, kFontSmall, theme.colors.on_surface).With(Grow()),
+            CompactIconBtn(
+                IconButton(ImageVariant{icon(Ico::Copy)}, tr({"Copy base URL", "复制基础地址"}))
+                    .With(Tooltip(tr({"Copy base URL", "复制基础地址"})))
+                    .OnClick([clipboard, toast, url = provider.base_url] {
+                        clipboard->WriteText(url);
+                        toast.Show(tr({"Base URL copied", "已复制中转站地址"}));
+                    })),
+        }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center))),
         Row {
-            Mono(provider.base_url, 12.0F, theme.colors.on_surface_variant)
-                .With(Grow(), Padding(EdgeInsets{9.0F, 7.0F, 9.0F, 7.0F}),
-                      Background(theme.colors.surface_container),
-                      CornerRadius(theme.shapes.small)),
-            IconButton(ImageVariant{icon(Ico::Copy)}, tr({"Copy the base URL", "复制基础地址"}))
-                .With(Tooltip(tr({"Copy the base URL", "复制基础地址"})))
-                .OnClick([clipboard, toast, url = provider.base_url] {
-                    clipboard->WriteText(url);
-                    toast.Show(tr({"Base URL copied", "已复制中转站地址"}));
-                }),
-        }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)),
-        Row {
-            glyph(credential_warning ? Ico::Alert : Ico::Key, 13.0F,
-                  credential_warning ? toneOf(theme, ToneRole::Warn).fg
-                                                  : theme.colors.on_surface_variant),
-            Caption(secret),
+            credential_warning
+                ? View{StatusTag(secret, ToneRole::Warn)}
+                : Row {
+                      glyph(Ico::Key, 13.0F, theme.colors.on_surface_variant),
+                      Caption(secret),
+                  }.With(Spacing(5.0F), CrossAlign(CrossAxisAlignment::Center)),
             provider.note.empty()
                 ? View{}
-                : Text(provider.note, TextRole::Label)
-                      .With(Foreground(theme.colors.on_surface_variant), Grow()),
-        }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)),
-        Flow { std::move(chips) }.With(Spacing(6.0F)),
-        Divider(),
+                : CaptionLine(provider.note).With(Grow()),
+        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
+        MonoLine(modelSummary(provider.models), kFontSmall, theme.colors.on_surface_variant),
+        Hairline(),
         Row {
-            // A relay that signs in through its plugin gets its own button here:
-            // one plugin can hold a token per relay, so the relay is the thing
-            // being signed in, not the plugin.
             !managed && !provider.managed_login && provider.protocol.starts_with("plugin:js-") && on_login
-                ? TonalBtn(Button(signed_in ? tr({"Reconnect", "重新登录"}) : tr({"Sign in", "登录"})).OnClick([=] {
-                      on_login(provider.protocol.substr(10), id);
-                  }), true)
+                ? TonalBtn(Button(signed_in ? tr({"Reconnect relay", "重新登录"})
+                                            : tr({"Sign in relay", "登录站点"}))
+                               .OnClick([=] { on_login(provider.protocol.substr(10), id); }),
+                           true)
                 : View{},
             TonalBtn(
-                Button(tr({"Probe", "探测"})).With(Enabled(!busy)).OnClick([=] {
-                    if (busy) {
-                        return;
-                    }
-                    busy = true;
-                    probe = std::string{};
-                    tasks.Launch([=]() -> Task<void> {
-                        Reply reply = co_await probeProvider(*http, credential, id);
-                        busy = false;
-                        probe = reply.reachable() ? formatProbe(reply.status, reply.body)
-                                                  : reply.transport_error;
-                    });
-                }),
+                Button(busy ? tr({"Probing...", "探测中…"}) : tr({"Probe relay", "探测"}))
+                    .With(Enabled(!busy))
+                    .OnClick([=] {
+                        if (busy) {
+                            return;
+                        }
+                        busy = true;
+                        probe = std::string{};
+                        tasks.Launch([=]() -> Task<void> {
+                            Reply reply = co_await probeProvider(*http, credential, id);
+                            busy = false;
+                            probe = reply.reachable() ? formatProbe(reply.status, reply.body)
+                                                      : reply.transport_error;
+                        });
+                    }),
                 true),
-            managed ? View{} : TextBtn(Button(tr({"Duplicate", "克隆"})).With(Enabled(!busy)).OnClick(duplicate), true),
-            managed ? View{} : OutlinedBtn(
-                Button(tr({"Edit", "编辑"})).OnClick([=] {
-                    editor = ProviderEditor{.open = true, .creating = false, .index = index, .id = id};
-                }),
-                true),
+            managed ? View{}
+                    : TextBtn(Button(tr({"Duplicate relay", "复制"}))
+                                  .With(Enabled(!busy))
+                                  .OnClick(duplicate),
+                              true),
+            managed ? View{}
+                    : OutlinedBtn(
+                          Button(tr({"Edit relay", "编辑"})).OnClick(open_edit), true),
             Spacer().With(Grow()),
-            managed ? View{} : DangerBtn(
-                Button(tr({"Remove", "删除"})).With(Enabled(!busy)).OnClick([=] {
-                    removal = ProviderRemoval{.open = true, .id = id, .name = provider.name};
-                }),
-                false),
+            managed ? View{}
+                    : DangerBtn(
+                          Button(tr({"Remove", "删除"}))
+                              .With(Enabled(!busy))
+                              .OnClick([=] {
+                                  removal = ProviderRemoval{.open = true,
+                                                            .id = id,
+                                                            .name = provider.name};
+                              }),
+                          false),
         }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)),
         probe->empty() ? View{} : Caption(probe.Get()),
-    }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)))
-        .With(Frame{.min_height = 252.0F});
+    }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)));
 }
 
-// Removing a relay takes its route targets with it, so the confirmation names
-// them. A count alone ("3 route targets") does not tell an operator which
-// models stop answering.
 export [[huxerui::composable]]
 View RemoveProviderCard(ProviderRemoval target, PageData data, State<std::string> key,
                         State<ProviderRemoval> removal, std::function<void()> on_removed,
@@ -260,15 +250,14 @@ View RemoveProviderCard(ProviderRemoval target, PageData data, State<std::string
     const ProviderImpact impact = providerRemovalImpact(data.config_json, target.id);
 
     return DialogCard(Column {
-        SectionTitle(std::format("{} {}", tr({"Remove", "删除"}), target.name), target.id),
+        SectionTitle(std::format("{} {}", tr({"Remove relay", "删除中转站"}), target.name), target.id),
         impact.targets == 0
-            ? View{Caption(tr({"No route uses this relay.", "没有路由引用这个中转站。"}))}
+            ? View{Caption(tr({"No route references this relay.", "没有路由引用这个中转站。"}))}
             : Column {
-                  Caption(std::format("{} {}", tr({"These routes lose a target:", "这些路由会失去一个目标："}),
-                                      "")),
+                  Caption(tr({"Affected routes losing a target:", "将失去目标的路由："})),
                   Flow {
                       ForEach(impact.routes, [](const std::string &route) {
-                          return BadgePill(route, ToneRole::Warn);
+                          return StatusTag(route, ToneRole::Warn);
                       }),
                   }.With(Spacing(6.0F)),
               }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch)),
@@ -278,7 +267,7 @@ View RemoveProviderCard(ProviderRemoval target, PageData data, State<std::string
                 removal = ProviderRemoval{};
             })),
             DangerBtn(
-                Button(busy ? tr({"Removing...", "删除中…"}) : tr({"Remove", "删除"}))
+                Button(busy ? tr({"Removing...", "删除中…"}) : tr({"Remove relay", "删除中转站"}))
                     .With(Enabled(!busy))
                     .OnClick([=] {
                         if (busy) {
@@ -565,11 +554,10 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                     }),
                     true));
             }
-            connection.Add(TonalCard(Column {
-                Caption(tr({"Quick template (optional) — pick a provider to prefill URL & protocol:",
-                            "快速模板（可选）— 点击自动填充地址与协议："})),
+            connection.Add(InsetSurface(Column {
+                Caption(tr({"Preset (optional)", "快速模板（可选）"})),
                 Flow { std::move(preset_buttons) }.With(Spacing(6.0F)),
-            }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch))));
+            }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch))));
         }
         connection.Add(Row {
             TextField(name)
@@ -821,7 +809,7 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                 if (compact) models = TextEditingValue::FromText(joinStringList(picked.Get()));
             }));
         }
-        discovery_section.Add(TonalCard(Column {
+        discovery_section.Add(InsetSurface(Column {
             Row {
                 Caption(std::format("{} {}", discovery->models.size(),
                                     tr({"models found", "个模型"})))
@@ -830,20 +818,19 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                     picked = discovery->models;
                     if (compact) models = TextEditingValue::FromText(joinStringList(picked.Get()));
                 })),
-                TextBtn(Button(tr({"Clear", "清空"})).OnClick([=] {
+                TextBtn(Button(tr({"Clear selection", "清空选择"})).OnClick([=] {
                     picked = std::vector<std::string>{};
                     if (compact) models = TextEditingValue::FromText("");
                 }), true),
             }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
-            ScrollView {
+            StyledScroll(
                 Column { std::move(options) }.With(Spacing(2.0F),
-                                                   CrossAlign(CrossAxisAlignment::Stretch),
-                                                   Padding(EdgeInsets{.right = 10.0F})),
-            }.With(Frame{.max_height = 150.0F}, ScrollBar()),
+                                                   CrossAlign(CrossAxisAlignment::Stretch)))
+                .With(Frame{.max_height = 160.0F}),
             compact ? View{} : View{TonalBtn(
                 Button(picked->empty()
-                           ? tr({"Add selected", "导入所选"})
-                           : StringVariant(std::format("{} ({})", tr({"Add selected", "导入所选"}),
+                           ? tr({"Import models", "导入所选"})
+                           : StringVariant(std::format("{} ({})", tr({"Import models", "导入所选"}),
                                                        picked->size())))
                     .With(Enabled(!picked->empty()))
                     .OnClick([=] {
@@ -978,15 +965,13 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                  tab)
                 .OnChanged([tab](std::size_t position) { tab = position; })
         },
-        compact ? View{ScrollView { Column { std::move(body) }.With(Spacing(10.0F),
-                                                       CrossAlign(CrossAxisAlignment::Stretch))
-                                  }.With(Frame{.max_height = 408.0F}, ScrollBar(),
-                                         Enabled(!busy && !discovery->busy))}
-                : View{ScrollView {
-                    Column { std::move(body) }.With(Spacing(10.0F),
-                                                    CrossAlign(CrossAxisAlignment::Stretch),
-                                                    Padding(EdgeInsets{.right = 12.0F})),
-                }.With(Frame{.height = 408.0F}, ScrollBar(), Enabled(!busy && !discovery->busy))},
+        compact ? View{StyledScroll(Column { std::move(body) }.With(Spacing(10.0F),
+                                                                  CrossAlign(CrossAxisAlignment::Stretch)))
+                         .With(Frame{.max_height = 420.0F}, Enabled(!busy && !discovery->busy))}
+                : View{StyledScroll(
+                           Column { std::move(body) }.With(Spacing(10.0F),
+                                                           CrossAlign(CrossAxisAlignment::Stretch)))
+                           .With(Frame{.height = 420.0F}, Enabled(!busy && !discovery->busy))},
         std::move(route_controls),
         target_missing
             ? View{ErrorText(tr({"This relay was deleted elsewhere; cancel or reload.",
@@ -1058,7 +1043,7 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                 : View{},
             OutlinedBtn(Button(tr({"Cancel", "取消"})).OnClick(close)),
             Button(busy ? tr({"Saving...", "保存中…"})
-                        : creating ? tr({"Add relay", "添加中转站"}) : tr({"Save", "保存"}))
+                        : creating ? tr({"Add relay", "添加中转站"}) : tr({"Save relay", "保存中转站"}))
                 .With(Enabled(!busy && !discovery->busy && !normalized_url.empty() && !target_missing))
                 .OnClick([=] {
                     if (busy) {
@@ -1152,17 +1137,16 @@ View ProviderToolbar(State<std::string> query, State<std::string> status,
             }),
         }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
         Row {
-            // Three counts an operator asks before scrolling. The first tile
-            // carries the filter ratio once a filter is on, so "2 of 5" is
-            // visible without counting the wall.
-            SummaryTile(tr({"relays", "个中转站"}),
-                        visible == providers.size()
-                            ? std::to_string(providers.size())
-                            : std::format("{} / {}", visible, providers.size()),
-                        ToneRole::Neutral),
-            SummaryTile(tr({"enabled", "已启用"}), std::to_string(enabled), ToneRole::Ok),
-            SummaryTile(tr({"protocols", "种协议"}), std::to_string(protocols), ToneRole::Info),
-            Spacer().With(Grow()),
+            Caption(visible == providers.size()
+                        ? std::format("{} {} ({} {}, {} {})", providers.size(),
+                                      tr({"relays", "个中转站"}), enabled,
+                                      tr({"enabled", "已启用"}), protocols,
+                                      tr({"protocols", "种协议"}))
+                        : std::format("{} / {} {} ({} {}, {} {})", visible, providers.size(),
+                                      tr({"relays", "个中转站"}), enabled,
+                                      tr({"enabled", "已启用"}), protocols,
+                                      tr({"protocols", "种协议"})))
+                .With(Grow()),
             Flow { std::move(chips) }.With(Spacing(6.0F)),
         }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
         presets.empty()
@@ -1198,7 +1182,7 @@ View MappingProposalRow(const MappingProposal &proposal, State<MappingPreview> m
 
     Views targets;
     for (const auto &target : proposal.targets) {
-        targets.Add(Checkbox(std::format("{} · {}", target.provider, target.model),
+        targets.Add(Checkbox(std::format("{} / {}", target.provider, target.model),
                              target.selected)
                         .OnChanged([=](bool value) {
                             mapping.Update([&](MappingPreview &state) {
@@ -1217,33 +1201,34 @@ View MappingProposalRow(const MappingProposal &proposal, State<MappingPreview> m
                         }));
     }
 
-    return Column {
-        Row {
-            Checkbox(tr({"Include", "包含"}), proposal.selected).OnChanged([=](bool value) {
-                mapping.Update([&](MappingPreview &state) {
-                    for (auto &entry : state.proposals) {
-                        if (entry.key == key) {
-                            entry.selected = value;
-                        }
-                    }
-                });
-            }),
-            TextField(name)
-                .Label(tr({"Route name", "路由名称"}))
-                .With(Grow())
-                .OnChanged([=](const TextEditingValue &next) {
-                    name = next;
+    return InsetSurface(
+        Column {
+            Row {
+                Checkbox(tr({"Include", "包含"}), proposal.selected).OnChanged([=](bool value) {
                     mapping.Update([&](MappingPreview &state) {
                         for (auto &entry : state.proposals) {
                             if (entry.key == key) {
-                                entry.model = next.text;
+                                entry.selected = value;
                             }
                         }
                     });
                 }),
-        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::End)),
-        Column { std::move(targets) }.With(Spacing(1.0F), CrossAlign(CrossAxisAlignment::Stretch)),
-    }.With(Spacing(2.0F), CrossAlign(CrossAxisAlignment::Stretch));
+                TextField(name)
+                    .Label(tr({"Route name", "路由名称"}))
+                    .With(Grow())
+                    .OnChanged([=](const TextEditingValue &next) {
+                        name = next;
+                        mapping.Update([&](MappingPreview &state) {
+                            for (auto &entry : state.proposals) {
+                                if (entry.key == key) {
+                                    entry.model = next.text;
+                                }
+                            }
+                        });
+                    }),
+            }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
+            Column { std::move(targets) }.With(Spacing(2.0F), CrossAlign(CrossAxisAlignment::Stretch)),
+        }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch)));
 }
 } // namespace
 
@@ -1348,25 +1333,23 @@ View MappingCard(PageData data, State<std::string> key, State<MappingPreview> ma
                         query = value.text;
                     }),
         probe_note->empty() ? View{} : Caption(probe_note.Get()),
-        ScrollView {
+        StyledScroll(
             Column {
                 ForEach(visible, [=](const MappingProposal &proposal) {
                     return MappingProposalRow(proposal, mapping).Key(proposal.key);
                 }),
-            }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch),
-                   Padding(EdgeInsets{.right = 10.0F})),
-        }.With(Frame{.max_height = 210.0F}, ScrollBar()),
+            }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)))
+            .With(Frame{.max_height = 300.0F}),
         Row {
             issue.empty()
-                ? Text(mapping->skipped == 0
-                           ? std::string{tr({"Nothing skipped", "没有跳过"})}
-                           : std::format("{} {}", mapping->skipped,
-                                         tr({"already routed", "已存在路由"})),
-                       TextRole::Label)
+                ? Caption(mapping->skipped == 0
+                              ? std::string{tr({"Nothing skipped", "没有跳过"})}
+                              : std::format("{} {}", mapping->skipped,
+                                            tr({"already routed", "已存在路由"})))
                       .With(Grow())
                 : Row {
                       glyph(Ico::Alert, 13.0F, toneOf(theme, ToneRole::Warn).fg),
-                      Text(issue, TextRole::Label).With(Grow()),
+                      Caption(issue).With(Grow()),
                   }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)),
             TextBtn(Button(tr({"Select all", "全选"})).OnClick([=] {
                 mapping.Update([](MappingPreview &state) {
@@ -1385,7 +1368,7 @@ View MappingCard(PageData data, State<std::string> key, State<MappingPreview> ma
         }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
         Row {
             OutlinedBtn(Button(tr({"Cancel", "取消"})).OnClick([=] { mapping_open = false; })),
-            Button(busy ? tr({"Applying...", "应用中…"}) : tr({"Apply", "应用"}))
+            Button(busy ? tr({"Applying...", "应用中…"}) : tr({"Apply mapping", "应用映射"}))
                 .With(Enabled(!busy && issue.empty()))
                 .OnClick([=] {
                     if (busy || !issue.empty()) {

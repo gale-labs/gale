@@ -210,7 +210,7 @@ View EditRouteCard(std::size_t index, bool creating, PageData data, State<std::s
                           }
                       }));
 
-        hops.Add(TonalCard(Column {
+        hops.Add(InsetSurface(Column {
             Row { std::move(steps) }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::End)),
             problem.empty()
                 ? (members > 0 ? View{Caption(std::format("{} {}", members,
@@ -252,10 +252,10 @@ View EditRouteCard(std::size_t index, bool creating, PageData data, State<std::s
             Switch(tr({"Enabled", "启用"}), enabled).OnChanged(
                 [enabled](bool value) { enabled = value; }),
         }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Center)),
-        Divider(),
+        Hairline(),
         Row {
             SectionTitle(tr({"Targets", "目标"})).With(Grow()),
-            TonalBtn(Button(tr({"Add target", "新增目标"})).OnClick([=] {
+            TonalBtn(Button(tr({"Add target", "添加目标"})).OnClick([=] {
                 RouteTarget blank;
                 if (!data.providers.empty()) {
                     blank.provider = data.providers.front().id;
@@ -264,16 +264,15 @@ View EditRouteCard(std::size_t index, bool creating, PageData data, State<std::s
                 hop_kinds.PushBack("provider");
             }), true),
         }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
-        ScrollView {
+        StyledScroll(
             Column {
                 chain.Empty()
-                    ? View{Caption(tr({"A route needs at least one target.",
-                                       "路由至少需要一个目标。"}))}
+                    ? View{Caption(tr({"Add at least one target.",
+                                       "至少添加一个目标。"}))}
                     : View{Column { std::move(hops) }.With(
                           Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch))},
-            }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch),
-                   Padding(EdgeInsets{.right = 12.0F})),
-        }.With(Frame{.height = 300.0F}, ScrollBar()),
+            }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)))
+            .With(Frame{.height = 300.0F}),
         target_missing
             ? View{ErrorText(tr({"This route was deleted elsewhere; cancel or save as new.",
                                  "该路由已在别处删除；请取消或另存为新路由。"}))}
@@ -311,7 +310,7 @@ View EditRouteCard(std::size_t index, bool creating, PageData data, State<std::s
                                        }))}
                 : View{},
             OutlinedBtn(Button(tr({"Cancel", "取消"})).OnClick(close)),
-            Button(busy ? tr({"Saving...", "保存中…"}) : tr({"Save", "保存"}))
+            Button(busy ? tr({"Saving...", "保存中…"}) : tr({"Save route", "保存路由"}))
                 .With(Enabled(!busy && !target_missing))
                 .OnClick([=] {
                     if (busy) {
@@ -370,53 +369,44 @@ View HopStep(const RouteTarget &hop, std::size_t number, PageData data) {
 
     Views caption;
     if (!hop.model.empty()) {
-        caption.Add(Mono(hop.model, 11.5F, theme.colors.on_surface_variant));
+        caption.Add(Mono(hop.model, kFontSmall, theme.colors.on_surface_variant));
     }
     if (group) {
         caption.Add(Caption(std::format("{} {}", members,
                                         tr({"enabled relays", "个已启用中转站"}))));
     }
     if (forward) {
-        caption.Add(Caption(tr({"forwards to another route", "转发到另一条路由"})));
+        caption.Add(Caption(tr({"forwards to route", "转发至路由"})));
     }
     if (!hop.policy.empty()) {
-        caption.Add(BadgePill(hop.policy, ToneRole::Info));
+        caption.Add(Caption(std::format("{} {}", tr({"policy", "策略"}), hop.policy)));
     }
 
     Views header;
-    header.Add(Row {
-                   Text(std::format("{}", number), TextRole::Label)
-                       .Style(TextStyle{.font = Font::System(11.5F).WithWeight(FontWeight::SemiBold),
-                                        .foreground = theme.colors.on_primary_container}),
-               }
-                   .With(Frame{.width = 22.0F, .height = 22.0F},
-                         MainAlign(MainAxisAlignment::Center),
-                         CrossAlign(CrossAxisAlignment::Center),
-                         Background(theme.colors.primary_container),
-                         CornerRadius(theme.shapes.full)));
+    header.Add(Caption(std::format("{}.", number)).With(Frame{.width = 18.0F}));
     header.Add(glyph(group ? Ico::Providers : forward ? Ico::Routes : Ico::Activity, 13.0F,
                      theme.colors.on_surface_variant));
-    header.Add(Mono(name.empty() ? std::string{tr({"(empty)", "（空）"})} : name, 13.0F,
+    header.Add(Mono(name.empty() ? std::string{tr({"(empty)", "（空）"})} : name, kFontBody,
                     problem.empty() ? theme.colors.on_surface : toneOf(theme, ToneRole::Warn).fg)
                    .With(Grow()));
 
     View body = Column {
-        Row { std::move(header) }.With(Spacing(7.0F), CrossAlign(CrossAxisAlignment::Center)),
+        Row { std::move(header) }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)),
         caption.Size() == 0
             ? View{}
             : View{Row { std::move(caption) }.With(Spacing(8.0F),
-                                                   CrossAlign(CrossAxisAlignment::Center))},
+                                                   CrossAlign(CrossAxisAlignment::Center),
+                                                   Padding(EdgeInsets{.left = 24.0F}))},
         problem.empty()
             ? View{}
             : View{Row {
-                  glyph(Ico::Alert, 12.0F, toneOf(theme, ToneRole::Warn).fg),
-                  Caption(problem),
-              }.With(Spacing(5.0F), CrossAlign(CrossAxisAlignment::Center))},
-    }.With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Stretch));
+                  glyph(Ico::Alert, 13.0F, toneOf(theme, ToneRole::Warn).fg),
+                  Caption(problem, toneOf(theme, ToneRole::Warn).fg),
+              }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center),
+                     Padding(EdgeInsets{.left = 24.0F}))},
+    }.With(Spacing(3.0F), CrossAlign(CrossAxisAlignment::Stretch));
 
-    // Stacked, not side by side: the chain is read top to bottom, and a hop
-    // that carries a problem needs the width to say what it is.
-    return TonalCard(std::move(body), !problem.empty());
+    return InsetSurface(std::move(body));
 }
 } // namespace
 
@@ -496,24 +486,34 @@ View RouteCard(const Route &route, std::size_t index, PageData data, State<std::
     // so the arrow points down the page, not across it.
     Views hops;
     for (std::size_t i = 0; i < route.targets.size(); ++i) {
-        if (i > 0) {
-            hops.Add(Row {
-                glyph(Ico::ArrowDown, 13.0F, theme.colors.on_surface_variant),
-                Caption(tr({"then", "然后"})),
-            }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center),
-                   Padding(EdgeInsets{.left = 14.0F})));
-        }
         hops.Add(HopStep(route.targets[i], i + 1, data));
     }
 
+    const auto open_edit = [=] {
+        editor = RouteEditor{.open = true, .creating = false, .index = index, .model = model};
+    };
+
+    const std::string effective_policy =
+        route.policy.empty() ? routingPolicyOf(data.config_json) : route.policy;
+    std::string route_meta = std::format(
+        "{} {}  {} {}", tr({"policy", "策略"}), effective_policy, route.targets.size(),
+        tr({"targets", "个目标"}));
+    if (wildcard) {
+        route_meta += std::format("  {}", tr({"wildcard", "通配"}));
+    }
+
     Views head;
-    head.Add(Row { glyph(Ico::Routes, 15.0F, theme.colors.on_primary_container) }
-                 .With(Frame{.width = 30.0F, .height = 30.0F},
-                       MainAlign(MainAxisAlignment::Center),
-                       CrossAlign(CrossAxisAlignment::Center),
-                       Background(theme.colors.primary_container),
-                       CornerRadius(theme.shapes.small)));
-    head.Add(Mono(model, 13.5F).With(Grow()));
+    head.Add(InteractiveRow(
+                 Column {
+                     Row {
+                         glyph(Ico::Routes, 15.0F, theme.colors.on_surface_variant),
+                         Mono(model, kFontBody, theme.colors.on_surface).With(Grow()),
+                     }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
+                     Caption(route_meta),
+                 }.With(Spacing(2.0F), CrossAlign(CrossAxisAlignment::Stretch),
+                        Padding(EdgeInsets::Symmetric(6.0F, 4.0F))),
+                 open_edit)
+                 .With(Grow()));
     head.Add(Switch(route.enabled)
                  .With(Semantics{.label = tr({"Enabled", "启用"})})
                  .OnChanged(toggle));
@@ -524,45 +524,29 @@ View RouteCard(const Route &route, std::size_t index, PageData data, State<std::
         std::size_t rank = 0;
         for (const auto &candidate : *rows) {
             preview_candidates.Add(Column {
-                Text(std::format("{}. {} · {}", ++rank, candidate.provider, candidate.model), TextRole::Label),
-                Caption(std::format("{} · {}",
+                Mono(std::format("{}. {} / {}", ++rank, candidate.provider, candidate.model),
+                     kFontSmall),
+                Caption(std::format("{}: {}",
                     candidate.skipped ? tr({"Skipped", "已跳过"})
                         : candidate.selected ? tr({"First choice", "首选"}) : tr({"Fallback", "候补"}),
                     tr(routePreviewReason(candidate.reason)))),
-            }.With(Spacing(3.0F)));
+            }.With(Spacing(2.0F)));
         }
     }
     return Card(Column {
         Row { std::move(head) }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
-        Row {
-            route.policy.empty()
-                ? BadgePill(std::format("{} · {}", tr({"policy", "策略"}),
-                                        routingPolicyOf(data.config_json)),
-                            ToneRole::Neutral)
-                : BadgePill(route.policy, ToneRole::Info),
-            model.find('*') != std::string::npos
-                ? BadgePill(tr({"wildcard", "通配"}), ToneRole::Warn)
-                : View{},
-            Caption(std::format("{} {}", route.targets.size(),
-                                tr({"targets", "个目标"}))),
-        }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)),
         route.targets.empty()
-            ? View{Row {
-                  glyph(Ico::Alert, 13.0F, toneOf(theme, ToneRole::Error).fg),
-                  Caption(tr({"This route has no targets and will not be saved.",
-                              "该路由没有目标，保存会被拒绝。"})),
-              }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center))}
+            ? View{StatusTag(tr({"Missing targets — cannot save", "路由缺少目标，无法保存"}),
+                             ToneRole::Error)}
             : View{Column { std::move(hops) }.With(Spacing(6.0F),
                                                   CrossAlign(CrossAxisAlignment::Stretch))},
-        Divider(),
+        Hairline(),
         Row {
             TonalBtn(
-                Button(tr({"Edit", "编辑"})).OnClick([=] {
-                    editor = RouteEditor{.open = true, .creating = false, .index = index, .model = model};
-                }),
+                Button(tr({"Edit route", "编辑路由"})).OnClick(open_edit),
                 true),
             OutlinedBtn(
-                Button(tr({"Duplicate", "复制"})).With(Enabled(!busy)).OnClick([=] {
+                Button(tr({"Duplicate route", "复制路由"})).With(Enabled(!busy)).OnClick([=] {
                     if (busy) {
                         return;
                     }
@@ -600,11 +584,11 @@ View RouteCard(const Route &route, std::size_t index, PageData data, State<std::
                     });
                 }),
                 true),
-            OutlinedBtn(Button(tr({"Preview", "预览"})).OnClick([=] {
+            OutlinedBtn(Button(tr({"Preview path", "预览链路"})).OnClick([=] {
                 const bool opening = !preview_open.Get();
                 preview_open = opening;
                 if (opening && !wildcard) preview();
-            })),
+            }), true),
             Spacer().With(Grow()),
             DangerBtn(
                 Button(tr({"Remove", "删除"})).With(Enabled(!busy)).OnClick([=] {
@@ -661,7 +645,7 @@ View RemoveRouteCard(RouteRemoval target, PageData data, State<std::string> key,
                               "这些路由转发到它，删除后将无法解析："})),
                   Flow {
                       ForEach(dependents, [](const std::string &name) {
-                          return BadgePill(name, ToneRole::Warn);
+                          return StatusTag(name, ToneRole::Warn);
                       }),
                   }.With(Spacing(6.0F)),
               }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch)),
@@ -669,7 +653,7 @@ View RemoveRouteCard(RouteRemoval target, PageData data, State<std::string> key,
         Row {
             OutlinedBtn(Button(tr({"Cancel", "取消"})).OnClick([=] { removal = RouteRemoval{}; })),
             DangerBtn(
-                Button(busy ? tr({"Removing...", "删除中…"}) : tr({"Remove", "删除"}))
+                Button(busy ? tr({"Removing...", "删除中…"}) : tr({"Remove route", "删除路由"}))
                     .With(Enabled(!busy))
                     .OnClick([=] {
                         if (busy) {
