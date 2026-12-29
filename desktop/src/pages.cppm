@@ -931,7 +931,7 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
 
             const ThemeSpec &settings_theme = UseTheme();
             NavigationPaneStyle rail_style = NavigationPaneStyle::Default();
-            rail_style.background = settings_theme.colors.surface_container_low;
+            rail_style.surface = {.background = settings_theme.colors.surface_container_low};
             rail_style.label_style = TextStyle{
                 Font::FromFamily(settings_theme.typography.family, 13.5F),
                 settings_theme.colors.on_surface_variant};
@@ -965,7 +965,7 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                         .With(Frame{.width = 192.0F}, Padding(8.0F),
                               Background(settings_theme.colors.surface_container_low),
                               CornerRadius(settings_theme.shapes.large),
-                              Border{.color = outlineSubtle(settings_theme), .width = 1.0F}),
+                              Border{outlineSubtle(settings_theme), 1.0F}),
                     ScrollView {
                         Column {
                             PageHeadline(tr(section_labels[settings_section.Get()]),

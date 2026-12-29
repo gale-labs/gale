@@ -556,7 +556,7 @@ View AvailableModelsPanel(const Overview &overview, std::function<void()> on_rou
             .With(Spacing(5.0F), CrossAlign(CrossAxisAlignment::Stretch),
                   Padding(EdgeInsets::Symmetric(12.0F, 9.0F)),
                   Background(theme.colors.surface_container), CornerRadius(theme.shapes.medium),
-                  Border{.color = outlineSubtle(theme), .width = 1.0F}, Grow());
+                  Border{outlineSubtle(theme), 1.0F}, Grow());
     };
 
     Views rows;

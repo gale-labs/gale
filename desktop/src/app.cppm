@@ -248,7 +248,7 @@ View Sidebar(State<std::size_t> selected, State<bool> dark, State<bool> chinese,
         Caption(tr(role)),
     }.With(Spacing(5.0F), CrossAlign(CrossAxisAlignment::Stretch), Padding(12.0F),
            Background(theme.colors.surface_container), CornerRadius(theme.shapes.medium),
-           Border{.color = outlineSubtle(theme), .width = 1.0F});
+           Border{outlineSubtle(theme), 1.0F});
 
     View dock = Row {
         IconButton(ImageVariant{icon(dark.Get() ? Ico::Sun : Ico::Moon)},

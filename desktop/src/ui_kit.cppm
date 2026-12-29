@@ -106,12 +106,12 @@ IconButtonStyle makeIconBtnStyle(const ThemeSpec &theme, float icon_size, float 
     Color disabled_fg = theme.colors.on_surface;
     disabled_fg.alpha *= 0.38F;
     IconButtonStyle style = IconButtonStyle::Default();
-    style.foreground = theme.colors.on_surface_variant;
-    style.disabled_foreground = disabled_fg;
+    style.normal.foreground = theme.colors.on_surface_variant;
+    style.normal.corner_radii = CornerRadii{state_size / 2.0F};
+    style.disabled.foreground = disabled_fg;
     style.icon_size = icon_size;
     style.minimum_interactive_size = hit_size;
     style.state_layer_size = state_size;
-    style.corner_radius = state_size / 2.0F;
     style.indication = md3Indication(theme.colors.on_surface_variant, theme);
     return style;
 }
@@ -126,16 +126,20 @@ export ThemeDefinition md3Definition(bool dark) {
     disabled_fg.alpha *= 0.38F;
 
     ButtonStyle primary_btn;
-    primary_btn.background = theme.colors.primary;
+    primary_btn.normal = {
+        .background = theme.colors.primary,
+        .corner_radii = CornerRadii{20.0F},
+    };
+    primary_btn.disabled = {
+        .background = disabled_bg,
+        .foreground = disabled_fg,
+    };
     primary_btn.label_style = TextStyle{
         Font::FromFamily(theme.typography.family, 13.5F).WithWeight(FontWeight::Medium),
         theme.colors.on_primary};
-    primary_btn.disabled_background = disabled_bg;
-    primary_btn.disabled_label = disabled_fg;
     primary_btn.padding = EdgeInsets::Symmetric(18.0F, 8.0F);
     primary_btn.minimum_width = 0.0F;
     primary_btn.minimum_height = 36.0F;
-    primary_btn.corner_radii = CornerRadii{20.0F};
     primary_btn.indication = md3Indication(theme.colors.on_primary, theme);
     def.Set(primary_btn);
 
@@ -196,14 +200,18 @@ export ThemeDefinition md3Definition(bool dark) {
     sel.foreground = theme.colors.on_surface;
     sel.border = Border{soft_outline, 1.0F};
     sel.indicator = theme.colors.on_surface_variant;
-    sel.popup_background = theme.colors.surface_container_high;
+    sel.popup_surface = {
+        .background = theme.colors.surface_container_high,
+        .border = Border{soft_outline, 1.0F},
+        .corner_radii = CornerRadii{12.0F},
+        .shadow = Shadow{Color::Rgb(0, 0, 0, dark ? 0.36F : 0.14F), {0.0F, 4.0F}, 12.0F, 0.0F},
+    };
     sel.active_item_background = withAlpha(theme.colors.primary, 0.08F);
     sel.selected_item_background = withAlpha(theme.colors.primary, 0.14F);
     sel.validation_error = theme.colors.error;
     sel.validation_text_style =
         TextStyle{Font::FromFamily(theme.typography.family, 12.0F), theme.colors.error};
     sel.corner_radii = CornerRadii{10.0F};
-    sel.popup_corner_radii = CornerRadii{12.0F};
     sel.minimum_height = 42.0F;
     sel.minimum_item_height = 38.0F;
     sel.trigger_padding = EdgeInsets::Symmetric(12.0F, 8.0F);
@@ -216,7 +224,7 @@ export ThemeDefinition md3Definition(bool dark) {
     pb.height = 6.0F;
     pb.corner_radius = 3.0F;
     pb.track_color = theme.colors.surface_container_highest;
-    pb.indicator_color = theme.colors.primary;
+    pb.indicator = theme.colors.primary;
     pb.track_gap = 0.0F;
     pb.stop_indicator_size = 0.0F;
     def.Set(pb);
@@ -237,7 +245,7 @@ export ThemeDefinition md3Definition(bool dark) {
     tabs.divider_height = 1.0F;
     tabs.minimum_height = 44.0F;
     tabs.expand_items = true;
-    tabs.indicator_animation_duration = 0.06;
+    tabs.indicator_motion = TweenSpec{.duration = 0.06};
     tabs.indication = md3Indication(theme.colors.primary, theme);
     def.Set(tabs);
 
@@ -257,27 +265,36 @@ export ThemeDefinition md3Definition(bool dark) {
     def.Set(seg);
 
     ChipStyle chip = ChipStyle::Default();
-    chip.background = Color::Transparent();
-    chip.selected_background = theme.colors.secondary_container;
+    chip.normal = {
+        .background = Color::Transparent(),
+        .border = Border{soft_outline, 1.0F},
+        .corner_radii = CornerRadii{15.0F},
+    };
+    chip.selected = {
+        .background = theme.colors.secondary_container,
+        .foreground = theme.colors.on_secondary_container,
+        .border = Border{Color::Transparent(), 0.0F},
+    };
+    chip.disabled = {
+        .background = Color::Transparent(),
+        .foreground = disabled_fg,
+        .border = Border{withAlpha(theme.colors.on_surface, 0.12F), 1.0F},
+    };
+    chip.disabled_selected = {
+        .background = disabled_bg,
+        .foreground = disabled_fg,
+        .border = Border{Color::Transparent(), 0.0F},
+    };
     chip.label_style = TextStyle{Font::FromFamily(theme.typography.family, 12.5F),
                                  theme.colors.on_surface_variant};
-    chip.selected_label = theme.colors.on_secondary_container;
-    chip.disabled_background = Color::Transparent();
-    chip.disabled_selected_background = disabled_bg;
-    chip.disabled_label = disabled_fg;
-    chip.disabled_selected_label = disabled_fg;
-    chip.border = Border{soft_outline, 1.0F};
-    chip.selected_border = std::nullopt;
-    chip.disabled_border = Border{withAlpha(theme.colors.on_surface, 0.12F), 1.0F};
     chip.padding = EdgeInsets::Symmetric(12.0F, 5.0F);
     chip.minimum_height = 30.0F;
-    chip.corner_radii = CornerRadii{15.0F};
     chip.indication = md3Indication(theme.colors.on_surface_variant, theme);
     chip.selected_indication = md3Indication(theme.colors.on_secondary_container, theme);
     def.Set(chip);
 
     NavigationPaneStyle nav = NavigationPaneStyle::Default();
-    nav.background = theme.colors.surface_container_low;
+    nav.surface = {.background = theme.colors.surface_container_low};
     nav.label_style = TextStyle{
         Font::FromFamily(theme.typography.family, 13.5F).WithWeight(FontWeight::Medium),
         theme.colors.on_surface_variant};
@@ -711,18 +728,22 @@ export [[huxerui::composable]]
 View TonalBtn(View button, bool compact = false) {
     const ThemeSpec &theme = UseTheme();
     ButtonStyle style;
-    style.background = theme.colors.secondary_container;
+    style.normal = {
+        .background = theme.colors.secondary_container,
+        .corner_radii = CornerRadii{18.0F},
+    };
     style.label_style = TextStyle{
         Font::FromFamily(theme.typography.family, compact ? 13.0F : 13.5F)
             .WithWeight(FontWeight::Medium),
         theme.colors.on_secondary_container};
-    style.disabled_background = withAlpha(theme.colors.on_surface, 0.08F);
-    style.disabled_label = withAlpha(theme.colors.on_surface, 0.38F);
+    style.disabled = {
+        .background = withAlpha(theme.colors.on_surface, 0.08F),
+        .foreground = withAlpha(theme.colors.on_surface, 0.38F),
+    };
     style.padding = compact ? EdgeInsets::Symmetric(12.0F, 6.0F)
                             : EdgeInsets::Symmetric(16.0F, 8.0F);
     style.minimum_width = 0.0F;
     style.minimum_height = compact ? 32.0F : 36.0F;
-    style.corner_radii = CornerRadii{18.0F};
     style.indication = md3Indication(theme.colors.on_secondary_container, theme);
     return ProvideEnvironment(std::move(style), std::move(button));
 }
@@ -731,23 +752,26 @@ export [[huxerui::composable]]
 View OutlinedBtn(View button, bool compact = false) {
     const ThemeSpec &theme = UseTheme();
     ButtonStyle style;
-    style.background = Color::Transparent();
+    style.normal = {
+        .background = Color::Transparent(),
+        .border = Border{outlineSubtle(theme), 1.0F},
+        .corner_radii = CornerRadii{18.0F},
+    };
     style.label_style = TextStyle{
         Font::FromFamily(theme.typography.family, compact ? 13.0F : 13.5F)
             .WithWeight(FontWeight::Medium),
         theme.colors.on_surface};
-    style.disabled_background = Color::Transparent();
-    style.disabled_label = withAlpha(theme.colors.on_surface, 0.38F);
+    style.disabled = {
+        .background = Color::Transparent(),
+        .foreground = withAlpha(theme.colors.on_surface, 0.38F),
+        .border = Border{withAlpha(theme.colors.on_surface, 0.12F), 1.0F},
+    };
     style.padding = compact ? EdgeInsets::Symmetric(12.0F, 6.0F)
                             : EdgeInsets::Symmetric(16.0F, 8.0F);
     style.minimum_width = 0.0F;
     style.minimum_height = compact ? 32.0F : 36.0F;
-    style.corner_radii = CornerRadii{18.0F};
     style.indication = md3Indication(theme.colors.on_surface, theme);
-    View outlined = button;
-    outlined = std::move(outlined).With(CornerRadius(18.0F),
-                                        Border{.color = outlineSubtle(theme), .width = 1.0F});
-    return ProvideEnvironment(std::move(style), std::move(outlined));
+    return ProvideEnvironment(std::move(style), std::move(button));
 }
 
 export [[huxerui::composable]]
@@ -755,15 +779,19 @@ View TextBtn(View button, bool muted = false) {
     const ThemeSpec &theme = UseTheme();
     const Color fg = muted ? theme.colors.on_surface_variant : theme.colors.primary;
     ButtonStyle style;
-    style.background = Color::Transparent();
+    style.normal = {
+        .background = Color::Transparent(),
+        .corner_radii = CornerRadii{16.0F},
+    };
     style.label_style = TextStyle{
         Font::FromFamily(theme.typography.family, 13.0F).WithWeight(FontWeight::Medium), fg};
-    style.disabled_background = Color::Transparent();
-    style.disabled_label = withAlpha(theme.colors.on_surface, 0.38F);
+    style.disabled = {
+        .background = Color::Transparent(),
+        .foreground = withAlpha(theme.colors.on_surface, 0.38F),
+    };
     style.padding = EdgeInsets::Symmetric(10.0F, 6.0F);
     style.minimum_width = 0.0F;
     style.minimum_height = 32.0F;
-    style.corner_radii = CornerRadii{16.0F};
     style.indication = md3Indication(fg, theme);
     return ProvideEnvironment(std::move(style), std::move(button));
 }
@@ -780,16 +808,20 @@ View DangerBtn(View button, bool filled_tonal = false) {
     const ThemeSpec &theme = UseTheme();
     const Tone err = toneOf(theme, ToneRole::Error);
     ButtonStyle style;
-    style.background = filled_tonal ? err.bg : Color::Transparent();
+    style.normal = {
+        .background = filled_tonal ? err.bg : Color::Transparent(),
+        .corner_radii = CornerRadii{18.0F},
+    };
     style.label_style = TextStyle{
         Font::FromFamily(theme.typography.family, 13.0F).WithWeight(FontWeight::Medium), err.fg};
-    style.disabled_background = Color::Transparent();
-    style.disabled_label = withAlpha(theme.colors.on_surface, 0.38F);
+    style.disabled = {
+        .background = Color::Transparent(),
+        .foreground = withAlpha(theme.colors.on_surface, 0.38F),
+    };
     style.padding = filled_tonal ? EdgeInsets::Symmetric(14.0F, 7.0F)
                                  : EdgeInsets::Symmetric(10.0F, 6.0F);
     style.minimum_width = 0.0F;
     style.minimum_height = filled_tonal ? 36.0F : 32.0F;
-    style.corner_radii = CornerRadii{18.0F};
     style.indication = md3Indication(err.fg, theme);
     return ProvideEnvironment(std::move(style), std::move(button));
 }
@@ -802,7 +834,7 @@ View SearchField(State<TextEditingValue> value, std::string placeholder,
     const ThemeSpec &theme = UseTheme();
     TextFieldStyle style = TextFieldStyle::Default();
     style.variant = TextFieldVariant::Outlined;
-    style.show_label = false;
+    style.label_placement = TextFieldLabelPlacement::Hidden;
     style.outlined.background = theme.colors.surface_container_low;
     style.outlined.border = outlineSubtle(theme);
     style.outlined.hovered_border = theme.colors.on_surface_variant;
@@ -866,7 +898,7 @@ View Card(View content) {
     View styled = content;
     return std::move(styled).With(Padding(18.0F), Background(theme.colors.surface_container_low),
                                   CornerRadius(theme.shapes.large),
-                                  Border{.color = outlineSubtle(theme), .width = 1.0F});
+                                  Border{outlineSubtle(theme), 1.0F});
 }
 
 // MD3 Dialog surface: elevated container tier, 24dp radius, generous 24dp pad.
@@ -880,7 +912,7 @@ View DialogCard(View content) {
         Background(dark ? theme.colors.surface_container_high : theme.colors.surface_container_low),
         CornerRadius(theme.shapes.extra_large),
         Shadow{Color::Rgb(0, 0, 0, dark ? 0.42F : 0.14F), {0.0F, 6.0F}, 20.0F, 0.0F},
-        Border{.color = outlineSubtle(theme), .width = 1.0F});
+        Border{outlineSubtle(theme), 1.0F});
 }
 
 // A nested block inside a card: the next surface tier up, no border.
@@ -903,7 +935,7 @@ View AccentCard(View content) {
     return std::move(styled).With(
         Padding(18.0F), Background(theme.colors.surface_container_low),
         CornerRadius(theme.shapes.large),
-        Border{.color = withAlpha(theme.colors.primary, dark ? 0.42F : 0.30F), .width = 1.0F});
+        Border{withAlpha(theme.colors.primary, dark ? 0.42F : 0.30F), 1.0F});
 }
 
 // ── data display ────────────────────────────────────────────────────────────
@@ -998,7 +1030,7 @@ View StatTile(std::string label, std::string value, std::string note, Ico which,
         std::move(footer),
     }.With(Spacing(5.0F), CrossAlign(CrossAxisAlignment::Stretch), Padding(16.0F),
            Background(theme.colors.surface_container_low), CornerRadius(theme.shapes.large),
-           Border{.color = outlineSubtle(theme), .width = 1.0F});
+           Border{outlineSubtle(theme), 1.0F});
 }
 
 // A compact summary tile for the page toolbars. One line — number then label —
@@ -1018,8 +1050,7 @@ View SummaryTile(std::string label, std::string value, ToneRole role = ToneRole:
     }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center), Padding(EdgeInsets{
                .top = 6.0F, .right = 12.0F, .bottom = 6.0F, .left = 12.0F}),
            Background(bg), CornerRadius(theme.shapes.medium),
-           Border{.color = role == ToneRole::Neutral ? outlineSubtle(theme) : withAlpha(tone.fg, 0.22F),
-                  .width = 1.0F});
+           Border{role == ToneRole::Neutral ? outlineSubtle(theme) : withAlpha(tone.fg, 0.22F), 1.0F});
 }
 
 // Nothing to show, and what to do about it.

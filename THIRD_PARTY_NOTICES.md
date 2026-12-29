@@ -32,8 +32,10 @@ Core/CLI dependencies below are linked statically unless noted.
 | `compat.lz4` | 1.10.0 | BSD-2-Clause (library) | ✔ | ✔ | ✔ |
 | `compat.xz` | 5.8.3 | 0BSD (liblzma) | ✔ | ✔ | ✔ |
 | `compat.zstd` | 1.5.7 | BSD-3-Clause (chosen from BSD/GPL alternatives) | ✔ | ✔ | ✔ |
-| `gale-js.quickjs-ng` | 0.18.0 | MIT, Unicode-3.0 | ✔ | ✔ | ✔ |
-| `huxerui.huxerui` | 0.8.0, rev `0c263e509c9ebdf51222174e546b08bf674c5c0b` | MIT, Unicode-3.0 | · | · | ✔ |
+| `gale-js.quickjs-ng` | 0.19.0 | MIT, Unicode-3.0 | ✔ | ✔ | ✔ |
+| `huxerui.huxerui` | 0.9.7 | MIT, Unicode-3.0 | · | · | ✔ |
+| `huxerui.icons` | 0.1.0 | MIT, ISC | · | · | ✔ |
+| `huxerui.skeleton` | 0.1.0 | MIT | · | · | ✔ |
 
 The console is native code now: the React, Radix, `lucide-react`, `clsx`,
 `tailwind-merge`, `class-variance-authority`, `sonner` and `shadcn/ui` bundles

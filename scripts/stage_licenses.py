@@ -16,7 +16,8 @@ def stage(output: Path, runtime_sources: Path | None = None):
     output.mkdir(parents=True, exist_ok=True)
     # Scan only license/notice files in the pinned dependencies, never copy
     # arbitrary cached application data or secrets into a release archive.
-    packages = ['compat-x-huxerui/0.5.5', 'compat-x-freetype/2.13.3',
+    packages = ['huxerui-x-huxerui/0.9.7', 'huxerui-x-icons/0.1.0',
+        'huxerui-x-skeleton/0.1.0', 'compat-x-huxerui/0.5.5', 'compat-x-freetype/2.13.3',
         'compat-x-libpng/1.6.43', 'compat-x-yyjson/0.12.0',
         'compat-x-glfw/3.4', 'compat-x-glad/0.0.0-651a425', 'compat-x-khrplatform/2026.05.31',
         'compat-x-opengl/2026.05.31', 'compat-x-x11/1.8.13', 'compat-x-xcb/1.17.0',

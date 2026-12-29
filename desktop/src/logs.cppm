@@ -79,7 +79,7 @@ View LogRow(const LogLine &line, bool selected, std::function<void()> on_open) {
               Background(selected ? theme.colors.secondary_container
                                   : theme.colors.surface_container_low),
               CornerRadius(theme.shapes.medium),
-              Border{.color = outlineSubtle(theme), .width = 1.0F})
+              Border{outlineSubtle(theme), 1.0F})
         .OnClick(std::move(on_open));
 }
 
