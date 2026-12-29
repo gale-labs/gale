@@ -4044,6 +4044,23 @@ void group14MultiProtocolIngress(StubRelay &relay_a, int port) {
         LR_CHECK(res->body.find(R"("models":)") != std::string::npos);
         LR_CHECK(res->body.find("models/claude-routed") != std::string::npos);
         LR_CHECK(res->body.find("models/gemini-routed") != std::string::npos);
+        const json listed = json::parse(res->body, nullptr, false);
+        LR_CHECK_MSG(listed.is_object() && listed.contains("models") && listed["models"].is_array(),
+                     res->body);
+        if (listed.is_object() && listed["models"].is_array()) {
+            bool checked_methods = false;
+            for (const auto &entry : listed["models"]) {
+                if (entry.value("name", "") != "models/gemini-routed") continue;
+                const auto methods = entry.value("supportedGenerationMethods", json::array());
+                LR_CHECK_MSG(methods.is_array() && methods.size() == 2 &&
+                             std::ranges::contains(methods, json("generateContent")) &&
+                             std::ranges::contains(methods, json("streamGenerateContent")) &&
+                             !std::ranges::contains(methods, json("countTokens")),
+                             methods.dump());
+                checked_methods = true;
+            }
+            LR_CHECK(checked_methods);
+        }
     }
 
     // 5. Vertex is Gemini's wire shape too: model aliases belong in its URL,

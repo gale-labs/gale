@@ -120,7 +120,7 @@ srv.Get("/v1beta/models", [this](const h::Request &, h::Response &res) {
         item["version"] = "001";
         item["displayName"] = name;
         item["description"] = "Gale model " + name;
-        item["supportedGenerationMethods"] = json::array({"generateContent", "streamGenerateContent", "countTokens"});
+        item["supportedGenerationMethods"] = json::array({"generateContent", "streamGenerateContent"});
         models.push_back(std::move(item));
     }
     res.status = 200;
