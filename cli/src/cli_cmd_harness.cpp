@@ -61,13 +61,41 @@ void configureHarness(Context &ctx, std::string_view client, const HarnessOption
     const auto name = gale::pathToUtf8(plan->path);
     const auto backup = gale::pathToUtf8(result.backup);
     if (ctx.json) {
+        json settings = json::array();
+        for (const auto &item : plan->summary) {
+            settings.push_back({{"scope", item.scope}, {"key", item.key}, {"value", item.value}});
+        }
         std::println("{}", dumpJson(json{{"file", name}, {"model", options.model}, {"backup", backup},
             {"changed", result.changed}, {"dry_run", options.dry_run},
-            {"would_change", plan->wouldChange()}}));
+            {"would_change", plan->wouldChange()}, {"settings", std::move(settings)}}));
         return;
     }
     std::println("{} {}", tr(options.dry_run ? "Harness file to configure" :
         result.changed ? "Updated harness file" : "Harness file is already configured"), name);
+    if (options.dry_run && !plan->summary.empty()) {
+        const auto localizeValue = [](std::string value) {
+            if (value == "<added>") return std::string{tr("added")};
+            if (value == "<preserved>") return std::string{tr("preserved")};
+            if (value == "<removed>") return std::string{tr("removed")};
+            if (const auto at = value.find(" (<added>)"); at != std::string::npos) {
+                value.replace(at, std::string_view{" (<added>)"}.size(),
+                              std::format(" ({})", tr("added")));
+            } else if (const auto pt = value.find(" (<preserved>)"); pt != std::string::npos) {
+                value.replace(pt, std::string_view{" (<preserved>)"}.size(),
+                              std::format(" ({})", tr("preserved")));
+            }
+            return value;
+        };
+        Table summary;
+        summary.column(std::string{tr("SETTING")});
+        summary.column(std::string{tr("VALUE")});
+        for (const auto &item : plan->summary) {
+            const std::string key =
+                item.scope == "root" ? item.key : std::format("{}.{}", item.scope, item.key);
+            summary.row({key, localizeValue(item.value)});
+        }
+        summary.print();
+    }
     if (!backup.empty()) std::println("{} {}", tr("Backup saved to"), backup);
     if (authenticated && !ctx.quiet) {
         std::println("{}", tr(client == "claude"

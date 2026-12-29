@@ -1052,15 +1052,15 @@ def main():
             x11.click(742, 522)
             mock.wait_for(lambda r: r["path"] == "/__gale/config" and r["method"] == "GET",
                           after=mark, what="harness preview")
-            # Dialog{} renders in its own window, so main-window `settle` alone can
-            # return before the expanded dialog lays out the Apply button at y=565.
+            # Dialog{} grows vertically once the Planned settings preview appears,
+            # centering "Apply to file" lower down (~y=624 instead of y=565).
             time.sleep(0.4)
             settle(display)
             assert models_path.read_text() == original_models
             if shots:
                 screenshot(display, os.path.join(shots, "harness-preview.png"))
             for _ in range(3):
-                x11.click(853, 565)
+                x11.click(853, 624)
                 deadline = time.monotonic() + 5.0
                 while models_path.read_text() == original_models and time.monotonic() < deadline:
                     time.sleep(0.2)

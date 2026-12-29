@@ -42,7 +42,8 @@ def main():
                       '[model_providers.other]\nbase_url = "https://example.test"\n'
                       '[projects."/tmp/p"]\ntrust_level = "trusted"\n'),
             "claude": (root / "claude" / "settings.json",
-                       '{"env":{"EXISTING":"keep"},"permissions":{"deny":["Bash"]}}'),
+                       '{"env":{"EXISTING":"keep","ANTHROPIC_AUTH_TOKEN":"sk-existing-secret"},'
+                       '"permissions":{"deny":["Bash"]}}'),
             "opencode": (root / "xdg" / "opencode" / "opencode.jsonc",
                          '{// original comment\n"model":"other/original","providers":'
                          '{"other":{"name":"Other"}},}'),
@@ -52,6 +53,10 @@ def main():
             path.write_text(existing, encoding="utf-8")
             dry = run(client, extra=("--dry-run",))
             assert dry["would_change"] and not dry["changed"] and path.read_text() == existing
+            assert dry.get("settings") and isinstance(dry["settings"], list), dry
+            settings_blob = json.dumps(dry["settings"])
+            assert "must-not-be-written" not in settings_blob
+            assert "sk-existing-secret" not in settings_blob
             result = run(client)
             assert Path(result["file"]) == path and result["changed"]
             assert Path(result["backup"]).read_text() == existing
@@ -79,7 +84,7 @@ def main():
                 assert doc["permissions"]["deny"] == ["Bash"] and doc["env"]["EXISTING"] == "keep"
                 assert doc["env"]["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8765"
                 assert doc["env"]["ANTHROPIC_MODEL"] == "deepseek-flash"
-                assert "ANTHROPIC_AUTH_TOKEN" not in doc["env"]
+                assert doc["env"]["ANTHROPIC_AUTH_TOKEN"] == "sk-existing-secret"
             else:
                 doc = json.loads(contents)
                 assert doc["model"] == "other/original" and "other" in doc["providers"]

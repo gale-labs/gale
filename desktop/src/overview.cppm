@@ -657,6 +657,8 @@ Label harnessConfigError(std::string_view error) {
         return {"Could not back up the client file", "无法备份客户端配置文件"};
     if (error == "The harness configuration changed while it was being read")
         return {"The file changed. Check the changes again before applying.", "文件已变更，请重新检查后再应用。"};
+    if (error == "The harness configuration is being written by another Gale process")
+        return {"Another Gale instance is updating this file right now. Try again.", "另一个 Gale 进程正在更新此文件，请稍后重试。"};
     return {"Could not save the client file", "无法保存客户端配置文件"};
 }
 } // namespace
@@ -735,9 +737,42 @@ View HarnessConfigCard(const Overview &overview, State<std::string> key, State<b
             ? View{Switch(tr({"Use OpenCode v1 format", "使用 OpenCode v1 格式"}), legacy.Get())
                 .With(Enabled(!busy.Get())).OnChanged([=](bool on) { legacy = on; clear(); })}
             : View{},
-        prepared ? View{Column {
+    prepared ? [&] {
+        const ThemeSpec &theme = UseTheme();
+        Views summary_rows;
+        const auto localizeValue = [](std::string value) {
+            if (value == "<added>") return std::string{tr({"added", "新增"})};
+            if (value == "<preserved>") return std::string{tr({"preserved", "保留"})};
+            if (value == "<removed>") return std::string{tr({"removed", "移除"})};
+            if (const auto at = value.find(" (<added>)"); at != std::string::npos) {
+                value.replace(at, std::string_view{" (<added>)"}.size(),
+                              std::format(" ({})", tr({"added", "新增"})));
+            } else if (const auto pt = value.find(" (<preserved>)"); pt != std::string::npos) {
+                value.replace(pt, std::string_view{" (<preserved>)"}.size(),
+                              std::format(" ({})", tr({"preserved", "保留"})));
+            }
+            return value;
+        };
+        for (const auto &entry : prepared->summary) {
+            const std::string key_label =
+                entry.scope == "root" ? entry.key : std::format("{}.{}", entry.scope, entry.key);
+            summary_rows.Add(Row {
+                Mono(key_label, 11.5F, theme.colors.on_surface_variant).With(Grow()),
+                Mono(localizeValue(entry.value), 11.5F, theme.colors.on_surface),
+            }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)));
+        }
+        return View{Column {
             FactRow(tr({"File", "文件"}), gale::pathToUtf8(prepared->path)),
             FactRow(tr({"Endpoint", "端点"}), client_id == "claude" ? url : url + "/v1"),
+            summary_rows.Size() == 0
+                ? View{}
+                : View{Column {
+                      Caption(tr({"Planned settings (secrets redacted)", "预计写入的设置（敏感字段已脱敏）"})),
+                      ScrollView {
+                          Column { std::move(summary_rows) }
+                              .With(Spacing(2.0F), CrossAlign(CrossAxisAlignment::Stretch)),
+                      }.With(Frame{.height = 88.0F}, ScrollBar()),
+                  }.With(Spacing(3.0F), CrossAlign(CrossAxisAlignment::Stretch))},
             Caption(prepared->wouldChange()
                 ? prepared->exists ? tr({"Merge into the existing file", "合并到已有文件"})
                                    : tr({"Create a new configuration file", "创建新的配置文件"})
@@ -745,7 +780,8 @@ View HarnessConfigCard(const Overview &overview, State<std::string> key, State<b
             prepared->exists && prepared->wouldChange()
                 ? Caption(tr({"Writing may reformat the file or remove comments. The backup keeps the original.",
                               "写入可能重新排版或移除注释，备份保留原文。"})) : View{},
-        }.With(Spacing(5.0F), CrossAlign(CrossAxisAlignment::Stretch))} : View{},
+        }.With(Spacing(5.0F), CrossAlign(CrossAxisAlignment::Stretch))};
+    }() : View{},
         credential.empty() ? View{} : Caption(client_id == "claude"
             ? tr({"Set ANTHROPIC_AUTH_TOKEN in the client environment.", "请在客户端环境中设置 ANTHROPIC_AUTH_TOKEN。"})
             : tr({"Set GALE_API_KEY in the client environment.", "请在客户端环境中设置 GALE_API_KEY。"})),

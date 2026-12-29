@@ -1,0 +1,98 @@
+#include <fstream>
+#include <string>
+
+#include "lr_test_check.h"
+
+import gale.core;
+import nlohmann.json;
+import tomlplusplus;
+
+#include "../../shared/harness_config.hpp"
+
+int main() {
+    namespace fs = std::filesystem;
+    const auto tmp = fs::temp_directory_path() / ("gale-harness-unit-" + gale::hexId(6));
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code clean_ec;
+            std::filesystem::remove_all(dir, clean_ec);
+        }
+    } cleanup{tmp};
+
+    LR_GROUP("harness summary redacts existing secrets and summarizes owned keys");
+    {
+        const auto gale_cfg = tmp / "gale.json";
+        const auto claude_cfg = tmp / "claude.json";
+        {
+            std::ofstream out{claude_cfg, std::ios::binary};
+            out << R"({"env":{"ANTHROPIC_AUTH_TOKEN":"sk-super-secret-existing"}})";
+        }
+        const auto plan = gale_harness::prepare("claude", gale::pathToUtf8(claude_cfg),
+                                                "http://127.0.0.1:8787", "claude-sonnet-4-6",
+                                                true, gale_cfg);
+        LR_CHECK_MSG(plan.has_value(), plan ? "" : std::string{plan.error()});
+        if (plan) {
+            bool saw_base = false;
+            bool saw_redacted_token = false;
+            for (const auto &entry : plan->summary) {
+                LR_CHECK_MSG(entry.value.find("sk-super-secret-existing") == std::string::npos,
+                             entry.value);
+                if (entry.key == "ANTHROPIC_BASE_URL") {
+                    saw_base = (entry.value == "http://127.0.0.1:8787");
+                }
+                if (entry.key == "ANTHROPIC_AUTH_TOKEN") {
+                    saw_redacted_token = (entry.value == "<preserved>");
+                }
+            }
+            LR_CHECK(saw_base && saw_redacted_token);
+
+            LR_GROUP("concurrent .gale-lock aborts saveHarnessFile without mutating target");
+            auto lock_dir = claude_cfg;
+            lock_dir += ".gale-lock";
+            fs::create_directories(lock_dir, ec);
+            const auto contended = gale_harness::apply(*plan);
+            LR_CHECK(!contended.has_value());
+            if (!contended) {
+                LR_CHECK_EQ(contended.error(),
+                            std::string_view{"The harness configuration is being written by another Gale process"});
+            }
+            fs::remove_all(lock_dir, ec);
+
+            const auto saved = gale_harness::apply(*plan);
+            LR_CHECK_MSG(saved.has_value() && saved->changed && !saved->backup.empty(),
+                         saved ? "saved" : std::string{saved.error()});
+        }
+    }
+
+    LR_GROUP("first-time harness creation publishes cleanly and refuses concurrent creation");
+    {
+        const auto gale_cfg = tmp / "gale.json";
+        const auto fresh_cfg = tmp / "fresh-pi.json";
+        const auto plan = gale_harness::prepare("pi", gale::pathToUtf8(fresh_cfg),
+                                                "http://127.0.0.1:8787", "gpt-4o",
+                                                false, gale_cfg);
+        LR_CHECK_MSG(plan.has_value() && !plan->exists && plan->wouldChange(), "fresh plan prepared");
+        if (plan) {
+            {
+                std::ofstream intruder{fresh_cfg, std::ios::binary};
+                intruder << R"({"providers":{}})";
+            }
+            const auto raced = gale_harness::apply(*plan);
+            LR_CHECK(!raced.has_value());
+            if (!raced) {
+                LR_CHECK_EQ(raced.error(),
+                            std::string_view{"The harness configuration changed while it was being read"});
+            }
+            fs::remove(fresh_cfg, ec);
+            const auto saved = gale_harness::apply(*plan);
+            LR_CHECK_MSG(saved.has_value() && saved->changed && fs::is_regular_file(fresh_cfg, ec),
+                         saved ? "created" : std::string{saved.error()});
+        }
+    }
+
+    return LR_SUMMARY("test_harness");
+}

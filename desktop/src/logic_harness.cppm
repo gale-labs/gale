@@ -20,6 +20,15 @@ import gale.core;
 
 export namespace lrdesktop {
 
+/// Redacted preview entry describing one configuration key modified by a harness plan.
+struct HarnessSettingSummary {
+    std::string scope;
+    std::string key;
+    std::string value;
+
+    bool operator==(const HarnessSettingSummary &) const = default;
+};
+
 /// Result metadata returned after applying a coding-client configuration plan.
 struct HarnessSavedConfig {
     bool changed = false;
@@ -32,6 +41,7 @@ struct HarnessPlan {
     std::string original;
     std::string updated;
     bool exists = false;
+    std::vector<HarnessSettingSummary> summary;
 
     bool wouldChange() const { return !exists || original != updated; }
     bool operator==(const HarnessPlan &) const = default;
@@ -50,10 +60,16 @@ std::expected<HarnessPlan, std::string_view> prepareHarness(
     auto res = gale_harness::prepare(client, file, url, model, authenticated, protected_path,
                                      legacy_opencode);
     if (!res) return std::unexpected(res.error());
+    std::vector<HarnessSettingSummary> summary;
+    summary.reserve(res->summary.size());
+    for (const auto &entry : res->summary) {
+        summary.push_back(HarnessSettingSummary{entry.scope, entry.key, entry.value});
+    }
     return HarnessPlan{.path = std::move(res->path),
                        .original = std::move(res->original),
                        .updated = std::move(res->updated),
-                       .exists = res->exists};
+                       .exists = res->exists,
+                       .summary = std::move(summary)};
 }
 
 /// Atomically writes a prepared harness configuration plan and optional backup.
