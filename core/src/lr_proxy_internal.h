@@ -278,9 +278,20 @@ struct RequestContext {
     AppConfig config;
     std::uint64_t config_revision = 1;
     std::shared_ptr<detail::JsRequest> js;
+    std::string caller_agent = "other";
+    std::map<std::string, std::string> safe_headers;
     inline json jsContext() const {
         const auto &proto = ingress_protocol;
-        return {{"model", model}, {"stream", stream}, {"path", path}, {"agent", "other"},
+        json hdrs = json::object();
+        for (const auto &[k, v] : safe_headers) {
+            hdrs[k] = v;
+        }
+        return {{"model", model},
+                {"stream", stream},
+                {"path", path},
+                {"agent", caller_agent},
+                {"caller", {{"agent", caller_agent}, {"user_agent", user_agent}}},
+                {"headers", std::move(hdrs)},
                 {"protocol", proto == "openai" ? "chat" : (proto == "openai_responses" ? "responses" : proto)}};
     }
     inline json pluginMetadata() const {
@@ -592,7 +603,8 @@ struct ProxyServer::Impl {
                     std::shared_ptr<UpstreamSlot> slot = nullptr,
                     int stripped_state = 0, std::shared_ptr<const detail::JsPlugin> plugin = nullptr,
                     json plugin_context = nullptr,
-                    json js_context = nullptr, bool codex = false);
+                    json js_context = nullptr, bool codex = false,
+                    std::vector<std::pair<std::string, std::string>> plugin_headers = {});
 
     void registerApiRoutes();
     void registerPluginRoutes(ProxyServer &owner);

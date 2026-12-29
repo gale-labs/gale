@@ -184,6 +184,25 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
     ctx.path = req.path;
     ctx.client_ip = req.remote_addr;
     ctx.user_agent = truncateUtf8(req.get_header_value("User-Agent"), 512);
+    {
+        const std::string lower_ua = toLower(ctx.user_agent);
+        if (lower_ua.contains("claude")) ctx.caller_agent = "claude";
+        else if (lower_ua.contains("codex")) ctx.caller_agent = "codex";
+        else if (lower_ua.contains("opencode")) ctx.caller_agent = "opencode";
+        else if (lower_ua.starts_with("pi/") || lower_ua.starts_with("pi-")) ctx.caller_agent = "pi";
+        else if (lower_ua.contains("gemini")) ctx.caller_agent = "gemini";
+        else if (lower_ua.contains("openai") || lower_ua.contains("anthropic")) ctx.caller_agent = "sdk";
+        static constexpr std::string_view kSafeContextHeaders[] = {
+            "user-agent", "anthropic-version", "anthropic-beta", "openai-beta", "accept-language",
+            "x-stainless-lang", "x-stainless-package-version", "x-stainless-os",
+            "x-stainless-arch", "x-stainless-runtime", "x-stainless-runtime-version"};
+        for (const auto &[name, value] : req.headers) {
+            const std::string lower = toLower(name);
+            if (!std::ranges::any_of(kSafeContextHeaders, [&](std::string_view k) { return lower == k; })) continue;
+            if (!detail::isPluginHeaderValue(value)) continue;
+            ctx.safe_headers[lower] = truncateUtf8(value, 512);
+        }
+    }
     ctx.body = multipart ? multipart->metadata() : req.body;
     ctx.started = nowUnix();
     ctx.config = snapshotConfig();
@@ -208,6 +227,7 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
     }
     std::string rewritten_body;
     const std::string *request_source = &req.body;
+    std::map<std::string, std::string> request_plugin_headers;
     if (!media && !legacy_completion && kind != "embeddings") {
         auto run = std::make_shared<detail::JsRequest>(js_plugins.snapshot());
         if (run->active()) ctx.js = std::move(run);
@@ -220,7 +240,8 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
             ctx.stream = kind == "gemini_stream" || (ingress_protocol == "gemini" && req.get_param_value("alt") == "sse") ||
                          (original.contains("stream") && original["stream"] == true);
             json rejection;
-            json seen = ctx.js->rewrite("onRequest", original, ctx.jsContext(), &rejection);
+            json seen = ctx.js->rewrite("onRequest", original, ctx.jsContext(), &rejection,
+                                        &request_plugin_headers);
             if (rejection.is_object() && rejection.contains("status") && rejection["status"].is_number_integer() &&
                 rejection.contains("message") && rejection["message"].is_string()) {
                 const auto status = rejection["status"].get<int>();
@@ -490,12 +511,16 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
     bool rate_limited = false;
     int last_retry_after = 1;
 
-    for (std::size_t attempt = 0; attempt < budget; ++attempt) {
-        const Candidate &candidate = candidates[attempt];
+    std::size_t attempt = 0;
+    for (std::size_t idx = 0; idx < candidates.size() && attempt < budget; ++idx) {
+        const Candidate &candidate = candidates[idx];
         const ProviderConfig *provider = ctx.config.provider(candidate.provider);
         if (provider == nullptr || !provider->enabled) {
+            ++attempt;
             continue;
         }
+        const std::string upstream_model =
+            candidate.model.empty() ? ctx.model : candidate.model;
         if (deadline_unix > 0.0 && deadline_unix - nowUnix() <= 0.5) {
             // Half a second is not enough to dial anything, so this is where
             // the request stops rather than where another relay is tried.
@@ -505,9 +530,29 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
                 ctx.config.server.request_deadline_sec, attempt, candidate.provider);
             break;
         }
+        const std::string egress_protocol = provider->protocol.empty() ? "openai" : provider->protocol;
+        if (ctx.js && (ctx.js->has("onCandidate") || ctx.js->has("onAccount"))) {
+            const json candidate_desc{
+                {"id", provider->id},
+                {"name", provider->name},
+                {"model", upstream_model},
+                {"protocol", egress_protocol},
+                {"priority", provider->priority},
+                {"weight", provider->weight},
+                {"healthy", !router.circuitOpen(provider->id, upstream_model, nowUnix())},
+                {"latency_ms", latencyMetric(provider->id)},
+            };
+            const auto decision = ctx.js->vetCandidate(candidate_desc, ctx.jsContext());
+            if (decision.skip) {
+                logFailover(ctx, provider->id, static_cast<int>(attempt), upstream_model, 0.0,
+                            (nowUnix() - ctx.started) * 1000.0, 0,
+                            std::format("skipped by plugin `{}`", decision.plugin_id),
+                            static_cast<int>(budget));
+                continue;
+            }
+        }
+        const std::size_t attempt_index = attempt++;
 
-        const std::string upstream_model =
-            candidate.model.empty() ? ctx.model : candidate.model;
         const bool effective_stream = ctx.stream && provider->supports_stream;
 
         // ── relay-side admission ────────────────────────────────────────
@@ -523,7 +568,7 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
             last_status = 429;
             rate_limited = true;
             last_retry_after = std::max(last_retry_after, admitted.error().retry_after_sec);
-            logFailover(ctx, provider->id, static_cast<int>(attempt), upstream_model, 0.0,
+            logFailover(ctx, provider->id, static_cast<int>(attempt_index), upstream_model, 0.0,
                         (nowUnix() - ctx.started) * 1000.0, 429,
                         std::format("{} — skipping a full relay", last_error),
                         static_cast<int>(budget));
@@ -531,11 +576,11 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
         }
         const std::shared_ptr<UpstreamSlot> slot = std::move(*admitted);
 
-        const std::string egress_protocol = provider->protocol.empty() ? "openai" : provider->protocol;
         const auto plugin = ctx.js ? ctx.js->provider(egress_protocol) : nullptr;
         if (!plugin && detail::isPluginProtocol(egress_protocol)) continue;
         const bool codex = plugin && plugin->codex_login;
         auto js_context = ctx.js ? ctx.jsContext() : json::object();
+        std::map<std::string, std::string> attempt_plugin_headers = request_plugin_headers;
         std::string edited_attempt_body, edited_canonical_body;
         const std::string *attempt_source = &request_body;
         const std::string *canonical_source = &effective_req_body;
@@ -544,7 +589,8 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
             if (ctx.js->has("onProvider")) {
                 auto original = json::parse(request_body, nullptr, false);
                 if (original.is_object()) {
-                    auto edited = ctx.js->rewrite("onProvider", original, js_context);
+                    auto edited = ctx.js->rewrite("onProvider", original, js_context, nullptr,
+                                                  &attempt_plugin_headers);
                     if (edited != original) {
                         // A provider-scoped hook edits parameters, not the already selected route or stream mode.
                         for (const char *field : {"model", "stream"}) {
@@ -713,13 +759,24 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
             forwarded_provider = std::move(*transport);
         } else if (plugin) forwarded_provider.protocol = "openai";
         for (auto &[name, value] : plugin_headers) {
-            forwarded_provider.headers.insert_or_assign(std::move(name), std::move(value));
+            const auto existing = std::ranges::find_if(attempt_plugin_headers, [&](const auto &pair) {
+                return ciEqual(pair.first, name);
+            });
+            if (existing != attempt_plugin_headers.end()) attempt_plugin_headers.erase(existing);
+            attempt_plugin_headers.emplace(name, value);
+        }
+        std::vector<std::pair<std::string, std::string>> outbound_plugin_headers;
+        outbound_plugin_headers.reserve(attempt_plugin_headers.size());
+        for (const auto &[name, value] : attempt_plugin_headers) {
+            outbound_plugin_headers.emplace_back(name, value);
         }
         if (ctx.stream) {
-            last_status = relayStream(ctx, res, forwarded_provider, candidate, path, payload, attempt,
-                                      budget, last_error, ingress_protocol, request_type, media,
-                                      slot, stripped_state, codex ? nullptr : plugin, std::move(plugin_context),
-                                      std::move(js_context), codex);
+            last_status = relayStream(
+                ctx, res, forwarded_provider, candidate, path, payload, attempt_index, budget,
+                last_error, ingress_protocol, request_type, media, slot, stripped_state,
+                codex ? nullptr : plugin, std::move(plugin_context), std::move(js_context), codex,
+                codex ? std::vector<std::pair<std::string, std::string>>{}
+                      : std::move(outbound_plugin_headers));
             if (last_status == 0) {
                 return; // committed: the response is the client's now
             }
@@ -727,9 +784,12 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
         }
 
         const double attempt_started = nowUnix();
-        UpstreamResult result = codex ? detail::postCodexBuffered(forwarded_provider, payload) : media
-            ? upstreamPostRaw(forwarded_provider, path, payload, request_type)
-            : upstreamPost(forwarded_provider, path, payload);
+        UpstreamResult result = codex ? detail::postCodexBuffered(forwarded_provider, payload)
+            : detail::upstreamPostWithPluginHeaders(
+                  forwarded_provider, path, payload,
+                  media ? std::string_view{request_type} : std::string_view{},
+                  media ? std::string_view{"*/*"} : std::string_view{"application/json"},
+                  outbound_plugin_headers);
         const auto waited_ms = [&] { return (attempt_started - ctx.started) * 1000.0; };
         if (!result.ok) {
             last_error = std::format("{}: {}", provider->id, result.error);
@@ -758,7 +818,7 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
         const bool is_cf_block = verdict.cloudflare_blocked;
         const bool is_html_err = verdict.html_page;
         const bool retryable = verdict.worth_retrying;
-        const bool more = attempt + 1 < budget;
+        const bool more = attempt_index + 1 < budget;
 
         if (retryable && more) {
             last_error = is_cf_block
@@ -776,7 +836,7 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
                                  retryAfterSeconds(result.headers));
             recordAttempt(*provider, ctx.model, AttemptOutcome::Failure,
                           result.latency_ms, 0, 0, 0, payload.size());
-            logFailover(ctx, provider->id, static_cast<int>(attempt), upstream_model,
+            logFailover(ctx, provider->id, static_cast<int>(attempt_index), upstream_model,
                         result.latency_ms, waited_ms(), result.status,
                         std::format("{} — failing over", last_error),
                         static_cast<int>(budget));
@@ -846,7 +906,7 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
         // length exceeded" would bake in the failure.
         noteAffinity(ctx, provider->id,
                             good ? AttemptOutcome::Success : AttemptOutcome::Failure);
-        if (good && attempt > 0) {
+        if (good && attempt_index > 0) {
             noteAbsorbed(provider->id);
         }
 
@@ -932,8 +992,8 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
                      .wait_ms = waited_ms(),
                      .ttfb_ms = result.latency_ms,
                      .response_body = logged_body(ctx, out_body),
-                     .failover = attempt > 0,
-                     .attempt = static_cast<int>(attempt) + 1,
+                     .failover = attempt_index > 0,
+                     .attempt = static_cast<int>(attempt_index) + 1,
                      .attempts_total = static_cast<int>(budget)});
         return;
     }

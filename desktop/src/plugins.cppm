@@ -1221,6 +1221,33 @@ View PluginRow(const Plugin &plugin, State<std::string> key, State<LoginFlow> fl
                                    }), true);
                   }),
               }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
+        (plugin.hooks.empty() && plugin.calls == 0 && plugin.last_error.empty())
+            ? View{}
+            : Column {
+                  Row {
+                      plugin.hooks.empty()
+                          ? View{}
+                          : Caption(std::format("{}: {}", tr({"Hooks", "钩子"}), [&] {
+                                std::string out;
+                                for (const auto &h : plugin.hooks) {
+                                    if (!out.empty()) out += ", ";
+                                    out += h;
+                                }
+                                return out;
+                            }())),
+                      Spacer().With(Grow()),
+                      plugin.calls == 0
+                          ? View{}
+                          : Caption(std::format("{} {} · {} {} · {} {}",
+                                                plugin.calls, tr({"calls", "次调用"}),
+                                                humanMillis(plugin.avg_ms), tr({"avg", "平均"}),
+                                                tr({"max", "峰值"}), humanMillis(plugin.max_ms))),
+                  }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
+                  plugin.last_error.empty()
+                      ? View{}
+                      : ErrorText(std::format("{}: {}", tr({"Last runtime error", "最近运行时错误"}),
+                                              plugin.last_error)),
+              }.With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Stretch)),
         run->values.empty()
             ? View{}
             : Column {

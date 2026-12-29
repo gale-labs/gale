@@ -32,6 +32,18 @@ inline PageData &readPluginsPage(const Json &root, PageData &out) {
             plugin.error = detail::text(entry, "error");
             plugin.enabled = detail::flag(entry, "enabled", true);
             plugin.failures = detail::integer(entry, "failures", 0);
+            plugin.calls = static_cast<std::uint64_t>(std::max<std::int64_t>(
+                0, detail::integer(entry, "calls", 0)));
+            plugin.avg_ms = detail::number(entry, "avg_ms", 0.0);
+            plugin.max_ms = detail::number(entry, "max_ms", 0.0);
+            plugin.last_error = detail::text(entry, "last_error");
+            if (const auto hooks = entry.find("hooks"); hooks != entry.end() && hooks->is_array()) {
+                for (const auto &hook : *hooks) {
+                    if (hook.is_string() && !hook.get_ref<const std::string &>().empty()) {
+                        plugin.hooks.push_back(hook.get<std::string>());
+                    }
+                }
+            }
             plugin.version = detail::text(entry, "version");
             plugin.source = detail::text(entry, "source");
             plugin.latest_version = detail::text(entry, "latest_version");

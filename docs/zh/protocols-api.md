@@ -483,7 +483,7 @@ curl http://127.0.0.1:8787/v1/images/generations \
 支持登录的插件可返回 `login_status`：`signed_out`、`pending`、`connected`、`refresh_due`、`reauthorize` 或 `busy`。它只描述本地授权状态；读取不会刷新令牌，也不验证上游是否接受该凭据。
 
 - `GET /__gale/config` 的 `relay_login_statuses` 是按中转站 ID 索引的运行时状态，不写入配置。读取它不会刷新或暴露凭据；`connected` 只表示已在本机登录，不代表上游推理已通过验证。
-- `GET /__gale/plugins`：返回 `{ "supported": true, "api_version": 2, "plugins": [...] }`。顶层 `api_version` 是插件列表 API 版本，当前固定为 `2`；每项新增 `api_version`（`gale.json` 的清单版本，缺省为 `1`）、`capabilities` 和按需提供的 `login_provider`，其余旧字段保持不变。`capabilities` 只列出当前启用且通过校验的能力：`provider`、`stream`、`models`（存在 `models` hook 或有效的 `models_path` 时）、`login`、`actions`、`strategies`、`ui`。手工放入不兼容 API 版本的插件会报告 `api_version: null`、非空 `error` 和空 `capabilities`。`login_provider` 是可直接传给登录接口的插件 ID。
+- `GET /__gale/plugins`：返回 `{ "supported": true, "api_version": 2, "plugins": [...] }`。顶层 `api_version` 是插件列表 API 版本，当前固定为 `2`；每项新增 `api_version`（`gale.json` 的清单版本，缺省为 `1`）、`capabilities`、运行时诊断指标（`hooks`、`calls`、`failures`、`avg_ms`、`max_ms`、`last_error`）和按需提供的 `login_provider`，其余旧字段保持不变。`capabilities` 只列出当前启用且通过校验的能力：`provider`、`stream`、`models`（存在 `models` hook 或有效的 `models_path` 时）、`login`、`actions`、`strategies`、`ui`。手工放入不兼容 API 版本的插件会报告 `api_version: null`、非空 `error` 和空 `capabilities`。`login_provider` 是可直接传给登录接口的插件 ID；运行时计数器对应当前加载实例，并在 `POST /__gale/plugins/reload` 时清零。
 - `GET /__gale/config` 的 `plugin_panels` 返回启用插件声明的面板元数据，每项含 `id`（插件 ID）、`slot`（`routes`、`providers` 或 `settings`）和 `title`（面板标题）；这些运行时信息不写入配置。
   ```json
   {

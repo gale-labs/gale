@@ -1,6 +1,6 @@
 # 插件
 
-`gale plugin list` 显示钩子失败次数，并区分加载错误与禁用状态。计数属于当前加载实例，重新加载后归零。桌面控制台可点击「刷新状态」读取诊断信息，不重新加载插件。
+`gale plugin list` 显示已导出钩子、调用次数、平均延迟、钩子失败次数与最近运行时错误，并区分加载错误与禁用状态。计数属于当前加载实例，重新加载后归零。桌面控制台可点击「刷新状态」读取诊断信息，不重新加载插件。
 
 `model-map` 参数编辑器支持对未保存规则「预览映射」，覆盖精确名称、正则、捕获替换、链式映射与环路（最多 16 步）。预览遵循市场固定版本；本地改写过的插件代码可能表现不同。预览在桌面控制台本地按固定规则计算，不发送推理请求。
 
@@ -165,14 +165,15 @@ gale plugin remove alias
 
 | 导出 | 行为 |
 |---|---|
-| `onRequest(body, ctx)` | 鉴权后、选路前处理客户端原协议 JSON。返回对象替换正文，或调用 `ctx.reject(status, message)` 拒绝请求。 |
-| `onProvider(body, ctx)` | 每次尝试前处理正文；不会改动已选模型或流式模式，改写不带到下一个尝试。 |
+| `onRequest(body, ctx)` | 鉴权后、选路前处理客户端原协议 JSON。返回对象替换正文、调用 `ctx.reject(status, message)` 拒绝请求，或调用 `ctx.setHeader(name, value)` 追加字面非敏感请求头。 |
+| `onCandidate(candidate, ctx)` | 在并发限流准入前且不消耗 `max_attempts` 与熔断配额的前提下按候选评估（亦兼容 Magpie 的 `onAccount` 别名）。接收安全中转站元数据（`id`、`name`、`model`、`protocol`、`priority`、`weight`、`healthy`、`latency_ms`），返回 `{skip: true, reason?}` 可跳过该候选。 |
+| `onProvider(body, ctx)` | 每次尝试前处理正文并可调用 `ctx.setHeader(name, value)`；不会改动已选模型或流式模式，改写与请求头均不带到下一次尝试。 |
 | `onResponse(body, ctx)` | 转换成客户端协议后的缓冲 JSON；返回对象可替换。 |
 | `onEvent(event, ctx)` | 处理输出 SSE 中的 JSON 对象；返回对象替换，`null` 丢弃，`undefined` 原样保留。可导出 `events` 数组按事件名过滤。 |
 | `strategies` | `name: (pool, seats, options) => order` 或含 `order` 的对象。配置 `插件 ID/策略名` 后，在同一故障转移层内返回完整的 **0 起始**索引排列。 |
 | `onUsage(row, options)` | 从有界后台队列接收状态、耗时和 token 等元数据，不接收正文。队列满时丢弃。 |
 
-`ctx` 提供 `protocol`（`chat`、`responses`、`anthropic`、`gemini`）、`model`、`path`、`stream`、`options`、请求内共享的 `state`；发往上游后可有 `provider`，响应时可有 `status` 或 `event`。网关钩子失败或超时会保留原数据；插件生效的聊天请求绕过应答缓存。插件没有文件、网络、进程或环境变量 API，也不会收到鉴权头；脚本仍能读取发给钩子的提示词和返回内容，**只启用可信插件**。
+钩子既可直接具名导出，也可写在 `export default { ... }` 默认导出对象中（具名导出优先）。`ctx` 提供 `protocol`（`chat`、`responses`、`anthropic`、`gemini`）、`model`、`path`、`stream`、`options`、调用方识别提示 `caller`（`{agent, user_agent}`）、受白名单限制的非敏感入站请求头 `headers`（仅 `user-agent`、`anthropic-version`、`anthropic-beta`、`openai-beta`、`accept-language`、`x-stainless-*`）、请求内共享的 `state`；发往上游后可有 `provider`，响应时可有 `status` 或 `event`。`ctx.setHeader(name, value)` 禁止写入鉴权头与传输头（`Authorization`、`X-Api-Key`、`X-Goog-Api-Key`、`X-Amz-*`、`Cookie`、`Host`、`Content-Length`、`X-Forwarded-*`），拒绝 `${VAR}` / `$VAR` 密钥引用、按字面转发而不经 `resolveSecret` 展开，且优先级低于宿主鉴权与 `provider.headers`。网关钩子失败或超时会保留原数据，超时的插件会话在该请求余下流程中直接跳过；插件生效的聊天请求绕过应答缓存。插件仍能读取发给钩子的提示词和返回内容，**只启用可信插件**。
 
 ### JavaScript Provider
 

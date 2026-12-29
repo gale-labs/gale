@@ -146,7 +146,12 @@ std::expected<int, std::string> pluginApiVersion(const json &manifest) {
 }
 
 struct JsPlugin::Impl {
+    mutable std::atomic<std::uint64_t> calls{0};
     mutable std::atomic<std::uint64_t> failures{0};
+    mutable std::atomic<std::uint64_t> duration_us_total{0};
+    mutable std::atomic<std::uint64_t> duration_us_max{0};
+    mutable std::mutex diag_mutex;
+    std::string last_error;
     std::set<std::string, std::less<>> hooks;
     std::set<std::string, std::less<>> events;
     std::map<std::string, std::string, std::less<>> strategies;
@@ -155,6 +160,7 @@ struct JsPlugin::Impl {
     JSRuntime *runtime = nullptr;
     JSContext *ctx = nullptr;
     JSValue exports = JS_UNDEFINED;
+    JSValue default_export = JS_UNDEFINED;
     JSValue runner = JS_UNDEFINED;
     bool jobs_failed = false;
     std::chrono::steady_clock::time_point deadline;
@@ -162,6 +168,7 @@ struct JsPlugin::Impl {
         if (ctx) {
             JS_UpdateStackTop(runtime);
             JS_FreeValue(ctx, runner);
+            JS_FreeValue(ctx, default_export);
             JS_FreeValue(ctx, exports);
             JS_FreeContext(ctx);
         }
@@ -179,7 +186,39 @@ std::vector<std::string> JsPlugin::strategies() const {
     for (const auto &entry : impl_->strategies) out.push_back(entry.second);
     return out;
 }
+std::vector<std::string> JsPlugin::hooks() const {
+    std::vector<std::string> out;
+    out.reserve(impl_->hooks.size());
+    for (const auto &h : impl_->hooks) out.push_back(h);
+    return out;
+}
 std::uint64_t JsPlugin::failures() const { return impl_->failures.load(std::memory_order_relaxed); }
+
+void JsPlugin::recordFailure(std::string_view hook, std::string_view reason) const {
+    auto &p = *impl_;
+    p.failures.fetch_add(1, std::memory_order_relaxed);
+    std::string diag = hook.empty() ? std::string{reason} : std::format("{}: {}", hook, reason);
+    if (diag.size() > 160) diag.resize(160);
+    std::scoped_lock hold{p.diag_mutex};
+    p.last_error = std::move(diag);
+}
+
+PluginStats JsPlugin::stats() const {
+    const auto &p = *impl_;
+    PluginStats s;
+    s.hooks = hooks();
+    s.calls = p.calls.load(std::memory_order_relaxed);
+    s.failures = p.failures.load(std::memory_order_relaxed);
+    const auto total_us = p.duration_us_total.load(std::memory_order_relaxed);
+    const auto max_us = p.duration_us_max.load(std::memory_order_relaxed);
+    s.avg_ms = s.calls > 0 ? (static_cast<double>(total_us) / static_cast<double>(s.calls)) / 1000.0 : 0.0;
+    s.max_ms = static_cast<double>(max_us) / 1000.0;
+    {
+        std::scoped_lock hold{p.diag_mutex};
+        s.last_error = p.last_error;
+    }
+    return s;
+}
 
 std::expected<void, std::string> JsPlugin::load(const std::filesystem::path &root,
                                                const std::filesystem::path &entry) {
@@ -209,24 +248,34 @@ std::expected<void, std::string> JsPlugin::load(const std::filesystem::path &roo
       return (hook, kind, input) => {
         const {body, context, state} = parse(input);
         let rejection;
+        let staged_headers;
         context.state = state;
         if (kind === 'onRequest') context.reject = (status, message) => {
           if (Number.isInteger(status) && status >= 400 && status <= 599 && typeof message === 'string') {
             rejection = {status, message: message.slice(0, 1024)};
           }
         };
+        if (kind === 'onRequest' || kind === 'onProvider') {
+          const setHdr = (name, value) => {
+            if (typeof name === 'string' && typeof value === 'string') {
+              (staged_headers ??= {})[name] = value;
+            }
+          };
+          context.setHeader = setHdr;
+          context.setUpstreamHeader = setHdr;
+        }
         const result = kind.startsWith('strategy:') ? apply(hook, undefined, [context.model, body, context.options])
           : kind === 'onUsage' ? apply(hook, undefined, [body, context.options])
           : apply(hook, undefined, [body, context]);
         if (result && typeof result.then === 'function') throw new Error('synchronous hooks only');
         if (!rejection && result !== undefined && kind !== 'onUsage') {
           const array = kind === 'models' || kind.startsWith('strategy:');
-          const nullable = kind === 'onEvent' || kind === 'stream' || kind === 'onRequest' || kind === 'onResponse' || kind === 'onProvider';
+          const nullable = kind === 'onEvent' || kind === 'stream' || kind === 'onRequest' || kind === 'onResponse' || kind === 'onProvider' || kind === 'onCandidate' || kind === 'onAccount';
           if (!(nullable && result === null) && (array ? !Array.isArray(result) : typeof result !== 'object' || Array.isArray(result) || result === null)) {
             throw new Error('unexpected hook result');
           }
         }
-        return stringify({result, state: context.state, rejection});
+        return stringify({result, state: context.state, rejection, headers: staged_headers});
       };
     })())js";
     p.runner = JS_Eval(ctx, runner.data(), runner.size(), "<hook runtime>", JS_EVAL_TYPE_GLOBAL);
@@ -242,12 +291,24 @@ std::expected<void, std::string> JsPlugin::load(const std::filesystem::path &roo
     }
     p.exports = JS_GetModuleNamespace(ctx, def);
     if (JS_IsException(p.exports)) return std::unexpected("Cannot read JavaScript exports");
-    for (const auto *key : {"onRequest", "onProvider", "onResponse", "onEvent", "onUsage",
-                             "encode", "decode", "stream", "models", "codexRequest"}) {
-        Value v{ctx, JS_GetPropertyStr(ctx, p.exports, key)};
+    p.default_export = JS_GetPropertyStr(ctx, p.exports, "default");
+    if (JS_IsException(p.default_export)) {
+        clearException(ctx);
+        p.default_export = JS_UNDEFINED;
+    }
+    const auto propOf = [&](const char *key) {
+        JSValue v = JS_GetPropertyStr(ctx, p.exports, key);
+        if (!JS_IsUndefined(v)) return v;
+        JS_FreeValue(ctx, v);
+        if (JS_IsObject(p.default_export)) return JS_GetPropertyStr(ctx, p.default_export, key);
+        return JS_UNDEFINED;
+    };
+    for (const auto *key : {"onRequest", "onCandidate", "onAccount", "onProvider", "onResponse",
+                             "onEvent", "onUsage", "encode", "decode", "stream", "models", "codexRequest"}) {
+        Value v{ctx, propOf(key)};
         if (JS_IsFunction(ctx, v.val)) p.hooks.emplace(key);
     }
-    Value events{ctx, JS_GetPropertyStr(ctx, p.exports, "events")};
+    Value events{ctx, propOf("events")};
     if (JS_IsArray(events.val)) {
         Value size{ctx, JS_GetPropertyStr(ctx, events.val, "length")};
         uint32_t len = 0;
@@ -255,20 +316,20 @@ std::expected<void, std::string> JsPlugin::load(const std::filesystem::path &roo
             for (uint32_t i = 0; i < std::min(len, 128u); ++i) {
                 Value e{ctx, JS_GetPropertyUint32(ctx, events.val, i)};
                 if (!JS_IsString(e.val)) continue;
-                const char *name = JS_ToCString(ctx, e.val);
-                if (name) { p.events.emplace(name); JS_FreeCString(ctx, name); }
+                const char *cname = JS_ToCString(ctx, e.val);
+                if (cname) { p.events.emplace(cname); JS_FreeCString(ctx, cname); }
             }
         }
     }
-    Value strategies{ctx, JS_GetPropertyStr(ctx, p.exports, "strategies")};
+    Value strategies{ctx, propOf("strategies")};
     JSPropertyEnum *props = nullptr;
     uint32_t length = 0;
     if (JS_IsObject(strategies.val) && JS_GetOwnPropertyNames(ctx, &props, &length, strategies.val, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
         for (uint32_t i = 0; i < std::min(length, 32u); ++i) {
-            const char *name = JS_AtomToCString(ctx, props[i].atom);
-            if (!name) continue;
-            const std::string key{name};
-            JS_FreeCString(ctx, name);
+            const char *sname = JS_AtomToCString(ctx, props[i].atom);
+            if (!sname) continue;
+            const std::string key{sname};
+            JS_FreeCString(ctx, sname);
             if (isPluginProtocolName(key)) p.strategies.emplace("strategy:" + key, key);
         }
         JS_FreePropertyEnum(ctx, props, length);
@@ -279,19 +340,39 @@ std::expected<void, std::string> JsPlugin::load(const std::filesystem::path &roo
 }
 
 std::optional<json> JsPlugin::call(std::string_view hook, const json &body,
-                                    const json &context, json &state, json *rejection) const {
+                                   const json &context, json &state, json *rejection,
+                                   std::map<std::string, std::string> *staged_headers,
+                                   bool *timed_out) const {
     if (!has(hook)) return {};
     using namespace std::chrono_literals;
     auto &p = *impl_;
-    const auto deadline = std::chrono::steady_clock::now() +
+    if (timed_out) *timed_out = false;
+    p.calls.fetch_add(1, std::memory_order_relaxed);
+    const auto call_start = std::chrono::steady_clock::now();
+    struct TimingGuard {
+        const Impl &impl;
+        std::chrono::steady_clock::time_point started;
+        ~TimingGuard() {
+            const auto us = static_cast<std::uint64_t>(std::max<std::int64_t>(
+                0, std::chrono::duration_cast<std::chrono::microseconds>(
+                       std::chrono::steady_clock::now() - started).count()));
+            impl.duration_us_total.fetch_add(us, std::memory_order_relaxed);
+            std::uint64_t cur = impl.duration_us_max.load(std::memory_order_relaxed);
+            while (us > cur && !impl.duration_us_max.compare_exchange_weak(
+                                   cur, us, std::memory_order_relaxed)) {}
+        }
+    } timing{p, call_start};
+
+    const auto deadline = call_start +
                           (hook == "onEvent" ? 50ms : hook.starts_with("strategy:") ? 20ms : 250ms);
-    const auto fail = [&]() -> std::optional<json> {
-        p.failures.fetch_add(1, std::memory_order_relaxed);
+    const auto fail = [&](std::string_view reason, bool is_timeout = false) -> std::optional<json> {
+        recordFailure(hook, reason);
+        if (timed_out && is_timeout) *timed_out = true;
         return {};
     };
     std::unique_lock hold{p.lock, std::defer_lock};
-    if (!hold.try_lock_until(deadline)) return fail();
-    if (p.jobs_failed) return fail();
+    if (!hold.try_lock_until(deadline)) return fail("timeout", true);
+    if (p.jobs_failed) return fail("disabled");
     p.deadline = deadline;
     JS_UpdateStackTop(p.runtime);
     JSContext *ctx = p.ctx;
@@ -309,15 +390,22 @@ std::optional<json> JsPlugin::call(std::string_view hook, const json &body,
         meta["now"] = nowUnix();
     }
     const auto input = dumpJson(json{{"body", body}, {"context", std::move(meta)}, {"state", state}});
-    if (input.size() > kMaxBody) return fail();
+    if (input.size() > kMaxBody) return fail("oversized_input");
     const std::string key{hook};
     const auto lookup = [&] {
+        const auto getHookProp = [&](const char *prop) {
+            JSValue v = JS_GetPropertyStr(ctx, p.exports, prop);
+            if (!JS_IsUndefined(v)) return v;
+            JS_FreeValue(ctx, v);
+            if (JS_IsObject(p.default_export)) return JS_GetPropertyStr(ctx, p.default_export, prop);
+            return JS_UNDEFINED;
+        };
         if (const auto strategy = p.strategies.find(hook); strategy != p.strategies.end()) {
-            Value list{ctx, JS_GetPropertyStr(ctx, p.exports, "strategies")};
+            Value list{ctx, getHookProp("strategies")};
             Value entry{ctx, JS_GetPropertyStr(ctx, list.val, strategy->second.c_str())};
             return JS_IsFunction(ctx, entry.val) ? JS_DupValue(ctx, entry.val) : JS_GetPropertyStr(ctx, entry.val, "order");
         }
-        return JS_GetPropertyStr(ctx, p.exports, key.c_str());
+        return getHookProp(key.c_str());
     };
     Value fn{ctx, lookup()};
     Value kind{ctx, JS_NewString(ctx, key.c_str())};
@@ -328,20 +416,45 @@ std::optional<json> JsPlugin::call(std::string_view hook, const json &body,
     // this deadline, and never let unfinished jobs run on a later request.
     while (JS_IsJobPending(p.runtime)) {
         JSContext *job_ctx = nullptr;
-        if (std::chrono::steady_clock::now() >= deadline || JS_ExecutePendingJob(p.runtime, &job_ctx) < 0) {
+        const bool expired = std::chrono::steady_clock::now() >= deadline;
+        if (expired || JS_ExecutePendingJob(p.runtime, &job_ctx) < 0) {
             clearException(ctx);
             p.jobs_failed = true;
-            return fail();
+            return fail(expired ? "timeout" : "async_rejected", expired);
         }
     }
-    if (!JS_IsString(reply.val)) { clearException(ctx); return fail(); }
+    if (!JS_IsString(reply.val)) {
+        const bool expired = std::chrono::steady_clock::now() >= deadline;
+        clearException(ctx);
+        return fail(expired ? "timeout" : "threw", expired);
+    }
     std::size_t size = 0;
     const char *out = JS_ToCStringLen(ctx, &size, reply.val);
-    if (!out) { clearException(ctx); return fail(); }
+    if (!out) {
+        clearException(ctx);
+        return fail("bad_result");
+    }
     auto result = size <= kMaxBody ? json::parse(std::string_view{out, size}, nullptr, false) : json{};
     JS_FreeCString(ctx, out);
-    if (!result.is_object()) return fail();
+    if (!result.is_object()) return fail(size > kMaxBody ? "oversized_output" : "bad_result");
+
+    std::map<std::string, std::string> validated_headers;
+    if (const auto hdrs = result.find("headers"); hdrs != result.end() && !hdrs->is_null()) {
+        auto parsed = pluginHeaders(json{{"headers", *hdrs}});
+        if (!parsed) return fail("invalid_headers");
+        validated_headers = std::move(*parsed);
+    }
+
     if (auto it = result.find("state"); it != result.end() && it->is_object()) state = std::move(*it);
+    if (staged_headers) {
+        for (auto &[hname, hval] : validated_headers) {
+            const auto existing = std::ranges::find_if(*staged_headers, [&](const auto &pair) {
+                return toLower(pair.first) == toLower(hname);
+            });
+            if (existing != staged_headers->end()) staged_headers->erase(existing);
+            staged_headers->emplace(std::move(hname), std::move(hval));
+        }
+    }
     if (rejection) {
         if (auto it = result.find("rejection"); it != result.end()) *rejection = std::move(*it);
     }
@@ -458,10 +571,14 @@ json JsPlugins::describe(PluginLogins *logins) const {
         const auto strategies = p->strategies();
         if (active && !strategies.empty()) capabilities.push_back("strategies");
         if (active && !p->ui.is_null()) capabilities.push_back("ui");
+        const auto metrics = p->stats();
         out.push_back({{"id", p->id}, {"enabled", p->enabled}, {"provider", p->declares_provider},
                        {"api_version", p->api_version == 0 ? json(nullptr) : json(p->api_version)},
                        {"capabilities", std::move(capabilities)},
-                       {"error", p->error}, {"failures", p->failures()}, {"options", p->options},
+                       {"hooks", metrics.hooks}, {"calls", metrics.calls},
+                       {"failures", metrics.failures}, {"avg_ms", metrics.avg_ms},
+                       {"max_ms", metrics.max_ms}, {"last_error", metrics.last_error},
+                       {"error", p->error}, {"options", p->options},
                        {"strategies", strategies}, {"providers", p->presets}});
         // Provenance lives in .gale-meta.json, written by the marketplace.
         // A locally installed plugin has none, and says so with empty strings
@@ -603,11 +720,18 @@ bool isPluginPath(std::string_view path) {
 // not smuggle a second header past the transport.
 bool isPluginHeader(std::string_view name) {
     if (name.empty() || name.size() > 64) return false;
-    static constexpr std::string_view kReserved[] = {"host", "content-length", "connection",
-        "transfer-encoding", "authorization", "proxy-authorization", "cookie", "set-cookie",
-        "x-api-key", "api-key", "x-refresh-token"};
+    static constexpr std::string_view kReserved[] = {
+        "host", "content-length", "content-type", "connection", "transfer-encoding",
+        "upgrade", "te", "trailer", "keep-alive", "proxy-connection", "proxy-authenticate",
+        "proxy-authorization", "authorization", "cookie", "set-cookie",
+        "x-api-key", "api-key", "x-goog-api-key", "x-refresh-token",
+        "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
+        "x-forwarded-port", "x-real-ip"};
     const auto lower = toLower(name);
-    if (std::ranges::any_of(kReserved, [&](std::string_view r) { return lower == r; })) return false;
+    if (lower.starts_with("x-amz-") ||
+        std::ranges::any_of(kReserved, [&](std::string_view r) { return lower == r; })) {
+        return false;
+    }
     return std::ranges::all_of(name, [](unsigned char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
                c == '-' || c == '_' || c == '.';
@@ -615,9 +739,8 @@ bool isPluginHeader(std::string_view name) {
 }
 
 bool isPluginHeaderValue(std::string_view value) {
-    return value.size() <= 1024 && std::ranges::all_of(value, [](unsigned char c) {
-        return c >= 0x20 && c < 0x7f;
-    });
+    return value.size() <= 1024 && !isSecretReference(value) &&
+           std::ranges::all_of(value, [](unsigned char c) { return c >= 0x20 && c < 0x7f; });
 }
 
 std::expected<std::map<std::string, std::string>, std::string>
@@ -735,10 +858,49 @@ void JsRequest::usage(const json &row) {
     }
 }
 
-json JsRequest::rewrite(std::string_view hook, json value, const json &context, json *rejection) {
+JsRequest::CandidateDecision JsRequest::vetCandidate(const json &candidate, const json &context) {
     for (auto &s : sessions_) {
+        if (s.timed_out) continue;
+        const std::string_view hook = s.plugin->has("onCandidate") ? "onCandidate"
+            : s.plugin->has("onAccount") ? "onAccount" : "";
+        if (hook.empty()) continue;
+        bool session_timeout = false;
+        json next_state = s.state;
+        auto result = s.plugin->call(hook, candidate, context, next_state, nullptr, nullptr, &session_timeout);
+        if (session_timeout) {
+            s.timed_out = true;
+            continue;
+        }
+        s.state = std::move(next_state);
+        if (result && result->is_object() && result->contains("skip") && (*result)["skip"] == true) {
+            std::string reason;
+            if (result->contains("reason") && (*result)["reason"].is_string()) {
+                reason = truncateUtf8((*result)["reason"].get_ref<const std::string &>(), 120);
+            }
+            return CandidateDecision{.skip = true, .plugin_id = s.plugin->id, .reason = std::move(reason)};
+        }
+    }
+    return {};
+}
+
+json JsRequest::rewrite(std::string_view hook, json value, const json &context, json *rejection,
+                        std::map<std::string, std::string> *staged_headers) {
+    for (auto &s : sessions_) {
+        if (s.timed_out || !s.plugin->has(hook)) continue;
         if (hook == "onEvent" && !s.plugin->wantsEvent(context.value("event", ""))) continue;
-        auto result = s.plugin->call(hook, value, context, s.state, rejection);
+        bool session_timeout = false;
+        std::map<std::string, std::string> next_headers;
+        if (staged_headers) next_headers = *staged_headers;
+        json next_state = s.state;
+        auto result = s.plugin->call(
+            hook, value, context, next_state, rejection,
+            staged_headers ? &next_headers : nullptr, &session_timeout);
+        if (session_timeout) {
+            s.timed_out = true;
+            continue;
+        }
+        s.state = std::move(next_state);
+        if (staged_headers) *staged_headers = std::move(next_headers);
         if (rejection && rejection->is_object()) break;
         if (!result) continue;
         if (hook == "onEvent" && result->is_null()) return nullptr;

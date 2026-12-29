@@ -84,16 +84,22 @@ private:
 // signature covers all three — an auth layer that only saw the provider could
 // not sign a Bedrock request at all, and one that signed a different path than
 // the request carries would produce a signature the relay rejects.
-std::expected<HeaderSet, std::string> buildHeaders(const ProviderConfig &provider,
-                                                   std::string_view accept,
-                                                   std::string_view method,
-                                                   std::string_view path,
-                                                   std::string_view body,
-                                                   double now_unix) {
+std::expected<HeaderSet, std::string> buildHeaders(
+    const ProviderConfig &provider, std::string_view accept, std::string_view method,
+    std::string_view path, std::string_view body, double now_unix,
+    const std::vector<std::pair<std::string, std::string>> &plugin_headers = {}) {
     HeaderSet headers;
     headers.put("Content-Type", "application/json");
     headers.put("Accept", std::string{accept});
     headers.put("User-Agent", std::string{kUserAgent});
+
+    // Plugin-supplied headers remain strictly literal (never run resolveSecret)
+    // and stay subordinate to host authentication and operator provider.headers.
+    for (const auto &[name, value] : plugin_headers) {
+        if (detail::isPluginHeader(name) && detail::isPluginHeaderValue(value)) {
+            headers.put(name, value);
+        }
+    }
 
     auto auth = upstreamAuthHeaders(provider, method, path, body, now_unix);
     if (!auth) {
@@ -431,6 +437,15 @@ UpstreamResult upstreamPost(const ProviderConfig &provider, std::string_view pat
 UpstreamResult upstreamPostRaw(const ProviderConfig &provider, std::string_view path,
                               std::string_view body, std::string_view content_type,
                               std::string_view accept, int timeout_sec_override) {
+    return detail::upstreamPostWithPluginHeaders(provider, path, body, content_type, accept, {},
+                                                 timeout_sec_override);
+}
+
+UpstreamResult detail::upstreamPostWithPluginHeaders(
+    const ProviderConfig &provider, std::string_view path, std::string_view body,
+    std::string_view content_type, std::string_view accept,
+    const std::vector<std::pair<std::string, std::string>> &plugin_headers,
+    int timeout_sec_override) {
     UpstreamResult out;
     if (detail::isPluginProtocol(provider.protocol)) {
         out.error = "Protocol plugins require the running proxy";
@@ -457,7 +472,7 @@ UpstreamResult upstreamPostRaw(const ProviderConfig &provider, std::string_view 
     const bool pooled = timeout_sec_override <= 0;
     const std::string key = poolKey(root, provider);
     const std::string target = joinPath(prefix, path);
-    auto built = buildHeaders(provider, accept, "POST", target, body, nowUnix());
+    auto built = buildHeaders(provider, accept, "POST", target, body, nowUnix(), plugin_headers);
     if (!built) {
         // A credential that cannot be produced at all (a Vertex token exchange
         // that failed, a Bedrock relay with no keys) is reported as a transport

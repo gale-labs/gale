@@ -25,10 +25,22 @@ inline constexpr int kPluginApiVersion = 2;
 std::expected<int, std::string> pluginApiVersion(const nlohmann::json &manifest);
 inline constexpr std::size_t kMaxPluginUpload = 26 * 1024 * 1024; // JSON escaping can grow source by 6x.
 bool isPluginPath(std::string_view path);
-// Headers an `encode` result may add. Credential-bearing names are refused: the
-// operator owns those, not the package. Empty on a missing `headers` key.
+// Headers an `encode` or middleware hook may set. Credential-bearing names,
+// hop-by-hop framing headers, and secret references (`$VAR`/`${VAR}`) are
+// refused: the operator owns credentials and routing, never a plugin package.
+bool isPluginHeader(std::string_view name);
+bool isPluginHeaderValue(std::string_view value);
 std::expected<std::map<std::string, std::string>, std::string>
 pluginHeaders(const nlohmann::json &encoded);
+
+// Single-hop buffered upstream send keeping plugin-supplied headers strictly
+// literal (never expanded via resolveSecret) and subordinate to host auth and
+// operator-configured `provider.headers`.
+UpstreamResult upstreamPostWithPluginHeaders(
+    const ProviderConfig &provider, std::string_view path, std::string_view body,
+    std::string_view content_type, std::string_view accept,
+    const std::vector<std::pair<std::string, std::string>> &plugin_headers,
+    int timeout_sec_override = 0);
 ProviderProbe probePluginProvider(const ProviderConfig &provider, int timeout_sec,
                                   std::string_view models_path);
 // One GET over resolveSourceUrls(url, china_mirror). Only GitHub raw, jsDelivr
@@ -63,6 +75,15 @@ bool pluginAutoUpdateEffective(const nlohmann::json &meta);
 std::expected<nlohmann::json, std::string> pluginUi(const nlohmann::json &settings, std::string_view id);
 bool validPluginOptions(const nlohmann::json &ui, const nlohmann::json &options);
 
+struct PluginStats {
+    std::vector<std::string> hooks;
+    std::uint64_t calls = 0;
+    std::uint64_t failures = 0;
+    double avg_ms = 0.0;
+    double max_ms = 0.0;
+    std::string last_error;
+};
+
 class JsPlugin {
 public:
     explicit JsPlugin(std::string id, nlohmann::json options);
@@ -72,11 +93,16 @@ public:
     bool has(std::string_view hook) const;
     bool wantsEvent(std::string_view event) const;
     std::vector<std::string> strategies() const;
+    std::vector<std::string> hooks() const;
     // null = explicit null, no value = undefined or a failed hook.
     std::optional<nlohmann::json> call(std::string_view hook, const nlohmann::json &body,
                                       const nlohmann::json &context, nlohmann::json &state,
-                                      nlohmann::json *rejection = nullptr) const;
+                                      nlohmann::json *rejection = nullptr,
+                                      std::map<std::string, std::string> *staged_headers = nullptr,
+                                      bool *timed_out = nullptr) const;
+    void recordFailure(std::string_view hook, std::string_view reason) const;
     std::uint64_t failures() const;
+    PluginStats stats() const;
     std::string id;
     nlohmann::json options;
     std::string error;
@@ -144,6 +170,12 @@ private:
 };
 
 struct JsRequest {
+    struct CandidateDecision {
+        bool skip = false;
+        std::string plugin_id;
+        std::string reason;
+    };
+
     explicit JsRequest(std::vector<std::shared_ptr<const JsPlugin>> plugins);
     bool has(std::string_view hook) const;
     bool active() const;
@@ -151,14 +183,20 @@ struct JsRequest {
     std::optional<nlohmann::json> order(std::string_view name, const nlohmann::json &seats,
                                        const nlohmann::json &context);
     void usage(const nlohmann::json &row);
-    // Applies object rewrites in installation order; null drops only SSE events.
+    CandidateDecision vetCandidate(const nlohmann::json &candidate, const nlohmann::json &context);
+    // Applies object rewrites in sorted plugin order; null drops only SSE events.
     nlohmann::json rewrite(std::string_view hook, nlohmann::json value,
-                           const nlohmann::json &context, nlohmann::json *rejection = nullptr);
+                           const nlohmann::json &context, nlohmann::json *rejection = nullptr,
+                           std::map<std::string, std::string> *staged_headers = nullptr);
     std::string events(std::string_view chunk, const nlohmann::json &context);
     std::string flushEvents();
 
 private:
-    struct Session { std::shared_ptr<const JsPlugin> plugin; nlohmann::json state; };
+    struct Session {
+        std::shared_ptr<const JsPlugin> plugin;
+        nlohmann::json state;
+        bool timed_out = false;
+    };
     std::vector<Session> sessions_;
     std::string carry_;
     bool passthrough_ = false;

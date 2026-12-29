@@ -52,12 +52,32 @@ void running(Context &ctx, std::string_view path, std::optional<json> body = {})
     Table table;
     table.column(tr("PLUGIN"));
     table.column(tr("STATE"));
-    table.column(tr("HOOK FAILURES"));
+    table.column(tr("HOOKS"));
+    table.column(tr("CALLS"), Align::Right);
+    table.column(tr("AVG LATENCY"), Align::Right);
+    table.column(tr("HOOK FAILURES"), Align::Right);
     table.column(tr("DETAIL"));
     for (const auto &p : data["plugins"]) {
         const auto error = p.value("error", "");
-        table.row({p.value("id", ""), tr(!error.empty() ? "load error" : p.value("enabled", false) ? "enabled" : "disabled"),
-                   std::to_string(p.value("failures", std::uint64_t{0})), tr(error)});
+        const auto last_error = p.value("last_error", "");
+        const auto calls = p.value("calls", std::uint64_t{0});
+        const auto avg_ms = p.value("avg_ms", 0.0);
+        std::string hooks_text;
+        if (const auto it = p.find("hooks"); it != p.end() && it->is_array()) {
+            for (const auto &h : *it) {
+                if (!h.is_string()) continue;
+                if (!hooks_text.empty()) hooks_text += ", ";
+                hooks_text += h.get_ref<const std::string &>();
+            }
+        }
+        const std::string detail = !error.empty() ? std::string{tr(error)} : last_error;
+        table.row({p.value("id", ""),
+                   tr(!error.empty() ? "load error" : p.value("enabled", false) ? "enabled" : "disabled"),
+                   hooks_text.empty() ? "-" : hooks_text,
+                   std::to_string(calls),
+                   calls > 0 ? gale::humanMillis(avg_ms) : "-",
+                   std::to_string(p.value("failures", std::uint64_t{0})),
+                   detail});
     }
     table.print();
 }

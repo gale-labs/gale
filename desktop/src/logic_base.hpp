@@ -418,6 +418,11 @@ struct Plugin {
     // The gateway refuses to disable a plugin a relay still uses; saying so up
     // front is better than a 409 after the click.
     int failures = 0;
+    std::uint64_t calls = 0;
+    double avg_ms = 0.0;
+    double max_ms = 0.0;
+    std::string last_error;
+    std::vector<std::string> hooks;
     // `ui.title`, localized. Empty when the plugin declares no UI.
     std::string title;
     // `ui.page`: the plugin has a page of its own rather than only panels.

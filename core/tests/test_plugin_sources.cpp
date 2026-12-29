@@ -77,9 +77,15 @@ int main() {
         LR_CHECK_MSG(empty && empty->empty(), "an empty headers object is not empty");
         // Credentials and transport framing belong to the operator's config.
         for (const auto *name : {"Authorization", "authorization", "X-Api-Key", "api-key", "Cookie",
+                                 "X-Goog-Api-Key", "X-Amz-Security-Token", "X-Forwarded-For",
                                  "Host", "Content-Length", "Transfer-Encoding", "X-Refresh-Token"}) {
             LR_CHECK_MSG(!headers({{"headers", {{name, "x"}}}}), std::string{"credential header accepted: "} + name);
         }
+        // Secret references cannot sneak across JS headers.
+        LR_CHECK_MSG(!headers({{"headers", {{"X-Session-ID", "${OPENAI_API_KEY}"}}}}),
+                     "secret reference accepted in plugin headers");
+        LR_CHECK_MSG(!headers({{"headers", {{"X-Session-ID", "$OPENAI_API_KEY"}}}}),
+                     "bare env secret reference accepted in plugin headers");
         // A newline would smuggle a second header past the transport.
         LR_CHECK_MSG(!headers({{"headers", {{"X-Ok", "a\r\nX-Evil: 1"}}}}), "header injection accepted");
         LR_CHECK_MSG(!headers({{"headers", {{"Bad Name", "x"}}}}), "invalid header name accepted");

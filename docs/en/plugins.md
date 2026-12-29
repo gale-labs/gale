@@ -1,6 +1,6 @@
 # Plugins
 
-`gale plugin list` shows hook failure counts and distinguishes load errors from disabled plugins. These counters describe the currently loaded instance and reset on reload. In the desktop console, use **Refresh status** to fetch current diagnostics without reloading plugins.
+`gale plugin list` shows active hooks, call counts, mean runtime latency, hook failure counts, last runtime error, and distinguishes load errors from disabled plugins. These counters describe the currently loaded instance and reset on reload. In the desktop console, use **Refresh status** to fetch current diagnostics without reloading plugins.
 
 The `model-map` options editor supports **Preview mapping** for unsaved rules, including exact names, regular expressions, captures, chains and cycles (up to 16 steps). It follows the pinned marketplace version; locally modified plugin code may behave differently. Preview runs locally in the desktop app with the pinned rules and sends no inference request.
 
@@ -163,14 +163,15 @@ Plugins can declare a `ui` object in `gale.json`. For example:
 
 | Export | Behavior |
 |---|---|
-| `onRequest(body, ctx)` | Receives the client's JSON after authentication and before routing. Return an object to replace it, or use `ctx.reject(status, message)`. |
-| `onProvider(body, ctx)` | Rewrites the body for one attempt without changing the selected model or stream mode. Changes do not carry over to another attempt. |
+| `onRequest(body, ctx)` | Receives the client's JSON after authentication and before routing. Return an object to replace it, use `ctx.reject(status, message)`, or call `ctx.setHeader(name, value)` to add literal non-credential request headers. |
+| `onCandidate(candidate, ctx)` | Runs per relay before concurrency admission and before charging `max_attempts` (also checks `onAccount` as a Magpie alias). Receives safe relay metadata (`id`, `name`, `model`, `protocol`, `priority`, `weight`, `healthy`, `latency_ms`) and returns `{skip: true, reason?}` to veto that relay cleanly without affecting circuit breakers. |
+| `onProvider(body, ctx)` | Rewrites the body and/or calls `ctx.setHeader(name, value)` for one attempt without changing the selected model or stream mode. Changes do not carry over to another attempt. |
 | `onResponse(body, ctx)` | Can rewrite the buffered JSON reply after conversion to the client's protocol. |
 | `onEvent(event, ctx)` | Can replace a JSON SSE object, drop it with `null`, or preserve it with `undefined`. Export `events` to filter by event name. |
 | `strategies` | `name: (pool, seats, options) => order`, or an object with `order`. Select `plugin-id/strategy-name` in routing settings. Returns a permutation of **zero-based** indices within a failover tier. |
 | `onUsage(row, options)` | Observes status, latency and token metadata from a bounded background queue; no request bodies. A full queue drops rows. |
 
-`ctx` includes `protocol` (`chat`, `responses`, `anthropic`, or `gemini`), `model`, `path`, `stream`, `options`, and a request-scoped `state`. Attempt and response hooks can also receive `provider`, `status` or `event`. Gateway hooks fail open on errors or timeouts. Chat requests with active JavaScript plugins bypass the response cache. Plugins do not receive authentication headers or APIs for files, networking, processes or environment variables. They can read prompts and responses passed to their hooks, so **only enable trusted plugins**.
+Hooks may be exported either as named ES module exports or on a `export default { ... }` object (named exports take precedence). `ctx` includes `protocol` (`chat`, `responses`, `anthropic`, or `gemini`), `model`, `path`, `stream`, `options`, `caller` (`{agent, user_agent}` classification hint), allowlisted non-credential ingress `headers` (`user-agent`, `anthropic-version`, `anthropic-beta`, `openai-beta`, `accept-language`, `x-stainless-*`), and a request-scoped `state`. Attempt and response hooks also receive `provider`, `status` or `event`. Staged `ctx.setHeader(name, value)` values forbid credential/framing headers (`Authorization`, `X-Api-Key`, `X-Goog-Api-Key`, `X-Amz-*`, `Cookie`, `Host`, `Content-Length`, `X-Forwarded-*`), refuse `${VAR}` / `$VAR` secret references, stay strictly literal (never expanded by host config), and remain subordinate to host authentication and operator `provider.headers`. Gateway hooks fail open on errors or timeouts, and a timed-out plugin session is bypassed for the remainder of that request. Chat requests with active JavaScript plugins bypass the response cache. Plugins can inspect prompts and responses passed to their hooks, so **only enable trusted plugins**.
 
 ### JavaScript providers
 

@@ -577,6 +577,206 @@ export function stream(ctx) {
                     }
                 }
             }
+
+            LR_GROUP("Magpie-compatible default exports, ctx.caller/headers, candidate veto, header isolation, and diagnostics");
+            {
+                const lr_test::EnvGuard secret_sentinel{"GALE_PLUGIN_TEST_SECRET"};
+                secret_sentinel.assign("must-never-leave-host");
+                const auto magpie_dir = temp.dir / "plugins" / "zz-magpie-mw";
+                std::filesystem::create_directories(magpie_dir);
+                std::ofstream(magpie_dir / "gale.json") << R"({"api_version":2,"enabled":true,"entry":"index.mjs"})";
+                std::ofstream(magpie_dir / "index.mjs") << R"js(
+export default {
+  onRequest(body, ctx) {
+    if (body.model === 'magpie-bad-header') {
+      ctx.state.tainted = true;
+      ctx.setHeader('Authorization', 'Bearer evil');
+      return {...body, model: 'first'};
+    }
+    if (body.model === 'magpie-secret-header') {
+      ctx.setHeader('X-Leak', '${GALE_PLUGIN_TEST_SECRET}');
+      return {...body, model: 'first'};
+    }
+    if (body.model && body.model.startsWith('magpie-')) {
+      ctx.state.agent = ctx.caller ? ctx.caller.agent : 'missing';
+      ctx.state.anthropic_ver = ctx.headers ? (ctx.headers['anthropic-version'] || '') : '';
+      ctx.state.leaked_auth = !!(ctx.headers && (ctx.headers['authorization'] || ctx.headers['cookie']));
+      ctx.setHeader('X-Caller-Agent', ctx.state.agent);
+      if (body.model === 'magpie-all-veto') return;
+      if (body.model === 'magpie-veto') {
+        return {...body, model: 'retry', caller_seen: ctx.state.agent, auth_leaked: ctx.state.leaked_auth, ver: ctx.state.anthropic_ver};
+      }
+      return {...body, caller_seen: ctx.state.agent, auth_leaked: ctx.state.leaked_auth, ver: ctx.state.anthropic_ver};
+    }
+  },
+  onCandidate(candidate, ctx) {
+    if (ctx.model === 'magpie-all-veto') return {skip: true, reason: 'policy-veto'};
+    if (ctx.model === 'magpie-veto' && candidate.id === 'first') return {skip: true, reason: 'quota-low'};
+  },
+  onProvider(body, ctx) {
+    if (ctx.model === 'magpie-header-iso') {
+      if (ctx.provider.id === 'first') {
+        ctx.setHeader('X-Attempt-Only', 'a1');
+        return {...body, per_attempt: true};
+      }
+      ctx.setHeader('X-Attempt-Only', 'a2');
+    }
+  },
+  onResponse(body, ctx) {
+    if (ctx.state.agent) return {...body, plugin_agent: ctx.state.agent, auth_leaked: ctx.state.leaked_auth};
+  }
+};
+)js";
+                const auto acct_dir = temp.dir / "plugins" / "zz-acct-alias";
+                std::filesystem::create_directories(acct_dir);
+                std::ofstream(acct_dir / "gale.json") << R"({"api_version":2,"enabled":true,"entry":"index.mjs"})";
+                std::ofstream(acct_dir / "index.mjs") << R"js(
+export function onAccount(account, ctx) {
+  if (ctx.model === 'magpie-on-account' && account.id === 'first') {
+    return {skip: true, reason: 'account-cooldown'};
+  }
+}
+)js";
+                std::mutex hdr_mu;
+                std::vector<std::map<std::string, std::string>> wire_headers;
+                httplib::Server spy_upstream;
+                spy_upstream.Post("/chat/completions", [&](const auto &req, auto &res) {
+                    std::map<std::string, std::string> captured;
+                    for (const auto &[hn, hv] : req.headers) captured[toLower(hn)] = hv;
+                    captured["_x_seen_model"] = "";
+                    auto body = json::parse(req.body, nullptr, false);
+                    if (body.is_object()) captured["_x_seen_model"] = body.value("model", "");
+                    {
+                        std::scoped_lock hold{hdr_mu};
+                        wire_headers.push_back(captured);
+                    }
+                    if (body.is_object() && body.value("per_attempt", false)) { res.status = 503; return; }
+                    if (body.is_object() && body.value("stream", false)) {
+                        res.set_content("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n", "text/event-stream");
+                    } else {
+                        res.set_content(body.dump(), "application/json");
+                    }
+                });
+                const int spy_port = spy_upstream.bind_to_any_port("127.0.0.1");
+                std::thread spy_thread([&] { spy_upstream.listen_after_bind(); });
+                spy_upstream.wait_until_ready();
+                const std::string spy_base = std::format("http://127.0.0.1:{}", spy_port);
+
+                AppConfig mcfg = cfg;
+                mcfg.server.max_attempts = 1;
+                mcfg.providers = {
+                    {.id = "first", .base_url = spy_base, .headers = {{"X-Op-Owned", "operator"}}},
+                    {.id = "second", .base_url = spy_base},
+                };
+                mcfg.routes = {
+                    {.model = "retry", .targets = {{.provider = "first"}, {.provider = "second"}}},
+                    {.model = "magpie-veto", .targets = {{.provider = "first"}, {.provider = "second"}}},
+                    {.model = "magpie-on-account", .targets = {{.provider = "first"}, {.provider = "second"}}},
+                    {.model = "magpie-all-veto", .targets = {{.provider = "first"}, {.provider = "second"}}},
+                    {.model = "magpie-header-iso", .targets = {{.provider = "first"}, {.provider = "second"}}},
+                    {.model = "magpie-bad-header", .targets = {{.provider = "first"}}},
+                    {.model = "magpie-secret-header", .targets = {{.provider = "first"}}},
+                };
+                const auto updated_cfg = client.Put("/__gale/config", key, toJsonString(mcfg), "application/json");
+                LR_CHECK_MSG(updated_cfg && updated_cfg->status == 200, desc(updated_cfg));
+                LR_CHECK(post("/__gale/plugins/reload", json::object())->status == 200);
+
+                // 1) ctx.caller + safe headers + non-leakage of Authorization + onCandidate veto with max_attempts=1.
+                httplib::Headers claude_hdrs{
+                    {"Authorization", "Bearer local-test"},
+                    {"User-Agent", "claude-code/1.2.3"},
+                    {"Anthropic-Version", "2023-06-01"},
+                    {"Cookie", "secret-session=xyz"},
+                };
+                const auto caller_res = client.Post(
+                    "/v1/chat/completions", claude_hdrs,
+                    json{{"model", "magpie-veto"}, {"messages", json::array({{{"role", "user"}, {"content", "hi"}}})}}.dump(),
+                    "application/json");
+                LR_CHECK_MSG(caller_res && caller_res->status == 200, desc(caller_res));
+                if (caller_res) {
+                    const auto ans = json::parse(caller_res->body, nullptr, false);
+                    LR_CHECK_EQ(ans.value("caller_seen", ""), std::string{"claude"});
+                    LR_CHECK_EQ(ans.value("plugin_agent", ""), std::string{"claude"});
+                    LR_CHECK_EQ(ans.value("ver", ""), std::string{"2023-06-01"});
+                    LR_CHECK(!ans.value("auth_leaked", true));
+                }
+                {
+                    std::scoped_lock hold{hdr_mu};
+                    LR_CHECK(!wire_headers.empty() && wire_headers.back()["x-caller-agent"] == "claude");
+                }
+                // Magpie onAccount alias also vetoes "first" cleanly under max_attempts=1.
+                const auto acct_res = chat({{"model", "magpie-on-account"}});
+                LR_CHECK_MSG(acct_res && acct_res->status == 200, desc(acct_res));
+
+                // SSE stream also receives ctx.setHeader headers cleanly.
+                const auto sse_hdr = chat({{"model", "magpie-on-account"}, {"stream", true}});
+                LR_CHECK_MSG(sse_hdr && sse_hdr->status == 200 && sse_hdr->body.contains("[DONE]"), desc(sse_hdr));
+                {
+                    std::scoped_lock hold{hdr_mu};
+                    LR_CHECK(!wire_headers.empty() && wire_headers.back().contains("x-caller-agent"));
+                }
+
+                // Circuit breaker stays closed after vetoes.
+                const auto status_snap = get("/__gale/status");
+                LR_CHECK_MSG(status_snap && json::parse(status_snap->body, nullptr, false).value("breakers_open", -1) == 0,
+                             desc(status_snap));
+
+                // 2) All-candidate veto yields 503.
+                const auto all_veto = chat({{"model", "magpie-all-veto"}});
+                LR_CHECK_MSG(all_veto && all_veto->status == 503, desc(all_veto));
+
+                // 3) Per-attempt header isolation with max_attempts = 2.
+                mcfg.server.max_attempts = 2;
+                LR_CHECK(client.Put("/__gale/config", key, toJsonString(mcfg), "application/json")->status == 200);
+                {
+                    std::scoped_lock hold{hdr_mu};
+                    wire_headers.clear();
+                }
+                const auto iso_res = chat({{"model", "magpie-header-iso"}});
+                LR_CHECK_MSG(iso_res && iso_res->status == 200, desc(iso_res));
+                {
+                    std::scoped_lock hold{hdr_mu};
+                    LR_CHECK_MSG(wire_headers.size() == 2 &&
+                                 wire_headers[0]["x-attempt-only"] == "a1" &&
+                                 wire_headers[1]["x-attempt-only"] == "a2",
+                                 "per-attempt headers must isolate across retries");
+                }
+
+                // 4) Forbidden headers / secret references roll back and record diagnostics.
+                LR_CHECK(chat({{"model", "magpie-bad-header"}})->status == 200);
+                LR_CHECK(chat({{"model", "magpie-secret-header"}})->status == 200);
+                {
+                    std::scoped_lock hold{hdr_mu};
+                    LR_CHECK(wire_headers.back().find("x-leak") == wire_headers.back().end());
+                    LR_CHECK_EQ(wire_headers.back().at("_x_seen_model"), std::string{"magpie-secret-header"});
+                }
+
+                const auto diag_list = json::parse(desc(get("/__gale/plugins")), nullptr, false);
+                bool verified_diag = false;
+                for (const auto &entry : diag_list["plugins"]) {
+                    if (entry.value("id", "") != "zz-magpie-mw") continue;
+                    verified_diag = entry.value("calls", std::uint64_t{0}) >= 6 &&
+                                    entry.value("failures", std::uint64_t{0}) >= 2 &&
+                                    entry.contains("avg_ms") && entry.contains("max_ms") &&
+                                    entry.value("last_error", "").contains("invalid_headers") &&
+                                    std::ranges::contains(entry.value("hooks", json::array()), json("onCandidate"));
+                }
+                LR_CHECK_MSG(verified_diag, desc(get("/__gale/plugins")));
+
+                // Reload resets generation metrics cleanly.
+                const auto reloaded = json::parse(desc(post("/__gale/plugins/reload", json::object())), nullptr, false);
+                bool reset_diag = false;
+                for (const auto &entry : reloaded["plugins"]) {
+                    if (entry.value("id", "") != "zz-magpie-mw") continue;
+                    reset_diag = entry.value("calls", std::uint64_t{99}) == 0 &&
+                                 entry.value("failures", std::uint64_t{99}) == 0 &&
+                                 entry.value("last_error", "x").empty();
+                }
+                LR_CHECK_MSG(reset_diag, "reload must reset plugin generation diagnostics");
+
+                spy_upstream.stop();
+                spy_thread.join();
+            }
         }
     }
     proxy.stop();

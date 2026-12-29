@@ -60,7 +60,8 @@ int ProxyServer::Impl::relayStream(const RequestContext &ctx, h::Response &res, 
                 std::shared_ptr<UpstreamSlot> slot,
                 int stripped_state, std::shared_ptr<const detail::JsPlugin> plugin,
                 json plugin_context,
-                json js_context, bool codex) {
+                json js_context, bool codex,
+                std::vector<std::pair<std::string, std::string>> plugin_headers) {
     // The transport has rewritten JS protocols to OpenAI. Attribute every
     // attempt to the original relay in the request's immutable snapshot.
     if (const auto proxy = resolveUpstreamProxy(); proxy.scheme == "https" && !proxy.warning.empty()) {
@@ -126,6 +127,12 @@ int ProxyServer::Impl::relayStream(const RequestContext &ctx, h::Response &res, 
         upstream.set_header("Content-Type", "application/json");
         upstream.set_header("Accept", opaque_response ? "*/*" : "text/event-stream");
         upstream.set_header("User-Agent", std::string{kUserAgent});
+        for (const auto &[name, value] : plugin_headers) {
+            if (detail::isPluginHeader(name) && detail::isPluginHeaderValue(value)) {
+                upstream.headers.erase(name);
+                upstream.set_header(name, value);
+            }
+        }
         // The same auth unit the buffered path uses, so a signature or a
         // minted Vertex token is produced identically on both legs. A
         // credential that cannot be produced is reported through the bridge,
@@ -139,6 +146,7 @@ int ProxyServer::Impl::relayStream(const RequestContext &ctx, h::Response &res, 
             return; // never send an unsigned/unauthenticated fallback request
         } else {
             for (const auto &header : *auth) {
+                upstream.headers.erase(header.name);
                 upstream.set_header(header.name, header.value);
             }
         }

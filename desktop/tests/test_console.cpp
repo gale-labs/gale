@@ -1087,11 +1087,13 @@ int main() {
         LR_CHECK_MSG(!market[1].installed, "an absent plugin is not marked");
         LR_CHECK_EQ(market[1].kind, std::string{"middleware"});
 
-        // Provenance and the catalog's own bilingual copy.
+        // Provenance and runtime plugin telemetry diagnostics.
         const auto described = parsePage(4, 200, R"({"plugins": [
             {"id":"codex-subscription","enabled":true,"version":"0.7.0","source":"gale",
              "official":true,"auto_update":"","auto_update_effective":true,"pinned":false,
-             "latest_version":"0.7.1","update_available":true}
+             "latest_version":"0.7.1","update_available":true,
+             "hooks":["onRequest","onCandidate"],"calls":42,"avg_ms":1.75,"max_ms":6.5,
+             "last_error":"onRequest: invalid_headers"}
         ]})");
         LR_CHECK_EQ(described.plugins.size(), std::size_t{1});
         if (described.plugins.size() == 1) {
@@ -1104,6 +1106,10 @@ int main() {
             LR_CHECK_MSG(!plugin.pinned, "an unpinned plugin is not pinned");
             LR_CHECK_EQ(plugin.latest_version, std::string{"0.7.1"});
             LR_CHECK_MSG(plugin.update_available, "an update is flagged");
+            LR_CHECK_EQ(plugin.hooks.size(), std::size_t{2});
+            LR_CHECK_EQ(plugin.calls, std::uint64_t{42});
+            LR_CHECK(plugin.avg_ms > 1.7 && plugin.max_ms > 6.4);
+            LR_CHECK_EQ(plugin.last_error, std::string{"onRequest: invalid_headers"});
         }
         const auto summarised = parseMarket(200, R"({"offline":false,"entries": [
             {"id":"x","kind":"middleware","version":"1.0.0","source":"gale","official":true,
