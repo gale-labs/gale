@@ -130,16 +130,23 @@ class X:
 
 
 def start_display():
-    """A private Xwayland, so the operator's session is untouched."""
-    if not os.environ.get("WAYLAND_DISPLAY"):
-        raise RuntimeError("no Wayland session to host Xwayland")
-    process = subprocess.Popen(["Xwayland", "-displayfd", "1", "-geometry", "1024x720"],
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    """A private X11 server (Xwayland under Wayland, or Xvfb in headless CI)."""
+    if os.environ.get("WAYLAND_DISPLAY"):
+        cmd = ["Xwayland", "-displayfd", "1", "-geometry", "1024x720"]
+        label, delay = "Xwayland", 0.8
+    elif shutil.which("Xvfb"):
+        cmd = ["Xvfb", "-displayfd", "1", "-screen", "0", "1024x720x24"]
+        label, delay = "Xvfb", 0.5
+    elif os.environ.get("DISPLAY"):
+        return None, os.environ["DISPLAY"]
+    else:
+        raise RuntimeError("no Wayland session (Xwayland) or Xvfb; set DISPLAY")
+    process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     number = process.stdout.readline().strip()
     if not number:
         process.kill()
-        raise RuntimeError("Xwayland did not report a display")
-    time.sleep(0.8)
+        raise RuntimeError(f"{label} did not report a display")
+    time.sleep(delay)
     return process, f":{number}"
 
 
@@ -333,7 +340,14 @@ def main():
         if items:
             item = items[-1]
             # --quiet is what a login entry passes: present, but in the tray.
-            check_equal(x.map_state(window), 0, "--quiet starts hidden when a tray exists")
+            # GTK4 processes Lifecycle { window.Hide() } asynchronously after window
+            # creation, so wait briefly for X11 UnmapNotify to settle.
+            deadline = time.time() + 2.5
+            state = x.map_state(window)
+            while state != 0 and time.time() < deadline:
+                time.sleep(0.1)
+                state = x.map_state(window)
+            check_equal(state, 0, "--quiet starts hidden when a tray exists")
 
             _, item_path = split_item(item)
             ok, _ = tray_call(bus, item, item_path, "org.kde.StatusNotifierItem",
@@ -402,7 +416,9 @@ def main():
                 os.kill(bus_pid, signal.SIGTERM)
             except OSError:
                 pass
-        display_process.terminate()
+        if display_process is not None:
+            display_process.terminate()
+            display_process.wait(timeout=5)
         shutil.rmtree(work, ignore_errors=True)
 
     print(f"\ntray lifecycle: {checks} checks, {failures} failed")

@@ -415,6 +415,27 @@ jobs:
             exit 1
           }
 
+      - name: Desktop tray lifecycle and UI E2E (Linux)
+        if: runner.os == 'Linux'
+        timeout-minutes: 15
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb dbus libglib2.0-bin python3-gi libxtst6 libx11-6
+          desktop_bin="$(python3 scripts/find_program.py --member desktop --name gale-desktop)"
+          mkdir -p "$RUNNER_TEMP/ui-shots"
+          python3 desktop/tests/tray_lifecycle.py "$desktop_bin"
+          python3 desktop/tests/ui_e2e.py "$desktop_bin" --shots "$RUNNER_TEMP/ui-shots"
+
+      - name: Upload desktop E2E failure screenshots
+        if: failure() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-e2e-screenshots-${{ matrix.platform }}
+          if-no-files-found: ignore
+          path: ${{ runner.temp }}/ui-shots
+
       - name: Upload binaries
         uses: actions/upload-artifact@v4
         with:

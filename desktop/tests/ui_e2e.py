@@ -716,22 +716,29 @@ def settle(display, quiet=0.7, timeout=30.0):
 
 
 def start_display():
-    """A private Xwayland, so the operator's session is untouched.
+    """A private X11 server (Xwayland under Wayland, or Xvfb in headless CI),
+    so the operator's session is untouched.
 
     The application is then pinned to the X11 backend: a GTK4 window on the
     session's own Wayland compositor is not an X11 window, so XTest cannot type
-    into it and XFetchName cannot find it. Xwayland itself still needs
-    WAYLAND_DISPLAY to reach the compositor it runs under.
+    into it and XFetchName cannot find it.
     """
-    if not os.environ.get("WAYLAND_DISPLAY"):
-        raise RuntimeError("no Wayland session to host Xwayland; set DISPLAY and skip this test")
-    process = subprocess.Popen(["Xwayland", "-displayfd", "1", "-geometry", "1024x720"],
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    if os.environ.get("WAYLAND_DISPLAY"):
+        cmd = ["Xwayland", "-displayfd", "1", "-geometry", "1024x720"]
+        label, delay = "Xwayland", 0.8
+    elif shutil.which("Xvfb"):
+        cmd = ["Xvfb", "-displayfd", "1", "-screen", "0", "1024x720x24"]
+        label, delay = "Xvfb", 0.5
+    elif os.environ.get("DISPLAY"):
+        return None, os.environ["DISPLAY"]
+    else:
+        raise RuntimeError("no Wayland session (Xwayland) or Xvfb; set DISPLAY")
+    process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     number = process.stdout.readline().strip()
     if not number:
         process.kill()
-        raise RuntimeError("Xwayland did not report a display")
-    time.sleep(0.8)
+        raise RuntimeError(f"{label} did not report a display")
+    time.sleep(delay)
     return process, f":{number}"
 
 
