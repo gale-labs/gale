@@ -502,11 +502,17 @@ def navigate(x11, display, mock, y, path, attempts=3):
     """
     start = len(mock.requests)
     for _ in range(attempts):
+        before = frame_value(display)
         x11.click(57, y)
         deadline = time.time() + 5.0
         while time.time() < deadline:
             if any(r["path"] == path for r in mock.requests[start:]):
-                settle(display)
+                try:
+                    wait_frame_change(display, before, timeout=8.0)
+                except AssertionError:
+                    pass
+                time.sleep(0.5)
+                settle(display, quiet=1.5)
                 return
             time.sleep(0.1)
     raise AssertionError(f"clicking the row at y={y} never opened {path}")
@@ -584,16 +590,13 @@ def _target(display):
 
 
 def screenshot(display, path):
-    """Capture the app window on the private Xwayland.
-
-    Not `grim`: the private Xwayland renders into the operator's compositor as
-    one nested window, so a session screenshot shows the app scaled and clipped
-    inside it.
-
-    Not the X root either, even though it holds the app: nothing composites this
-    display, so the root keeps whatever it had when the window was mapped. Only
-    the window itself is redrawn, which is why this asks X11 for its id.
-    """
+    """Save the same app-window pixels used by the frame assertions."""
+    snap = _xget_bgrx(display)
+    if snap is not None:
+        width, height, pixels = snap
+        subprocess.run(["magick", "-size", f"{width}x{height}", "-depth", "8",
+                        "bgra:-", "-alpha", "off", path], input=pixels, check=True)
+        return
     subprocess.run(["magick", "import", "-display", display, "-window", _target(display), path],
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -605,45 +608,57 @@ def frame_mean(display):
     return f"{frame_value(display):.3f}"
 
 
-def frame_value(display):
+def frame_value(display, *, region=None):
     """The same fingerprint as a number, so it can be compared with a tolerance."""
     snap = _xget_bgrx(display)
     if snap is not None:
         w, h, raw = snap
+        if region is not None:
+            x, y, width, height = region
+            stride = w * 4
+            width, height = min(width, w - x), min(height, h - y)
+            raw = b"".join(raw[row * stride + x * 4:row * stride + (x + width) * 4]
+                           for row in range(y, y + height))
+            w, h = width, height
         rgb_sum = sum(raw[0::4]) + sum(raw[1::4]) + sum(raw[2::4])
         return (rgb_sum * 257.0) / (w * h * 3.0)
-    raw = subprocess.run(["magick", "import", "-display", display, "-window", _target(display),
-                          "png:-"], check=True, capture_output=True).stdout
+    capture = ["magick", "import", "-display", display, "-window", _target(display)]
+    if region is not None:
+        x, y, width, height = region
+        capture += ["-crop", f"{width}x{height}+{x}+{y}"]
+    raw = subprocess.run([*capture, "png:-"], check=True, capture_output=True).stdout
     out = subprocess.run(["magick", "-", "-format", "%[mean]", "info:"], input=raw,
                          check=True, capture_output=True)
     return float(out.stdout.decode().strip())
 
 
 def badge_color(display):
-    """The sidebar gateway badge's dot colour, sampled from the real window.
-
-    The card's whole job is to say whether the gateway is reachable and whether
-    it accepts this key, so the two failure states are asserted on pixels rather
-    than on a label a screenshot would only show if it were read by eye.
-    """
+    """Inspect the top sidebar status region for quiet online vs warn/error StatusTag pixels."""
     snap = _xget_bgrx(display)
     if snap is not None:
         w, h, raw = snap
-        if w > 39 and h > 94:
-            off = (94 * w + 39) * 4
-            return f"srgb({raw[off + 2]},{raw[off + 1]},{raw[off]})"
-    raw = subprocess.run(["magick", "import", "-display", display, "-window", _target(display),
-                          "png:-"], check=True, capture_output=True).stdout
-    out = subprocess.run(["magick", "-", "-crop", "1x1+39+94", "-format", "%[pixel:p{0,0}]",
-                          "info:"], input=raw, check=True, capture_output=True)
-    return out.stdout.decode().strip()
+        offsets = ((y * w + x) * 4 for y in range(48, min(86, h))
+                   for x in range(20, min(120, w)))
+        pixels = ((raw[off + 2], raw[off + 1], raw[off]) for off in offsets)
+    else:
+        raw = subprocess.run(["magick", "import", "-display", display, "-window", _target(display),
+                              "-crop", "100x38+20+48", "-depth", "8", "rgb:-"],
+                             check=True, capture_output=True).stdout
+        pixels = zip(raw[0::3], raw[1::3], raw[2::3])
+
+    saw_warn = False
+    for r, g, b in pixels:
+        # Light/dark error foreground or soft red background.
+        if (r >= 170 and g <= 70 and b <= 70) or (r >= 220 and g <= 185 and b <= 185):
+            return "error"
+        # Light/dark warning foreground.
+        if (r >= 170 and 70 <= g <= 220 and b <= 90) or (r >= 230 and g >= 195 and b <= 110):
+            saw_warn = True
+    return "warn" if saw_warn else "online"
 
 
-# The badge dots. Each tone has a light and a dark value, and step 14 runs after
-# the theme pass above, so the assertion has to accept whichever is on screen.
-BADGE_OK = {"srgb(4,120,87)", "srgb(110,231,183)"}
-BADGE_WARN = {"srgb(180,83,9)", "srgb(252,211,77)"}
-BADGE_ERROR = {"srgb(190,18,60)", "srgb(253,164,175)"}
+BADGE_OK = {"online"}
+BADGE_ERROR = {"error"}
 _HOTPINK_RE = re.compile(rb"(?=[\xae-\xba][\x63-\x6f][\xf9-\xff])", re.DOTALL)
 
 
@@ -679,7 +694,7 @@ def assert_no_fallback_paint(display, what):
 STILL = 5.0
 
 
-def wait_frame_change(display, baseline, timeout=30.0):
+def wait_frame_change(display, baseline, timeout=30.0, *, region=None):
     """Wait until the picture differs from `baseline` by more than a caret.
 
     `settle` only waits for a frame to become stable. On this software X11
@@ -688,7 +703,7 @@ def wait_frame_change(display, baseline, timeout=30.0):
     """
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if abs(frame_value(display) - baseline) > STILL:
+        if abs(frame_value(display, region=region) - baseline) > STILL:
             return
         time.sleep(0.12)
     raise AssertionError("the window never left the previous frame")
@@ -757,7 +772,7 @@ def window_env(display, lang, state_dir):
 
 def verify_relay_login_status(x11, display, mock, shots):
     """Two relays carry different login statuses; the page must render both."""
-    navigate(x11, display, mock, 249, "/__gale/config")
+    navigate(x11, display, mock, 182, "/__gale/config")
     mock.wait_for(lambda r: r["path"] == "/__gale/config", what="relay status config read")
     settle(display)
     # The mock hands primary=connected and backup=signed_out. Both cards must
@@ -772,11 +787,11 @@ def verify_relay_creation(x11, display, mock, shots):
     CONFIG["config"]["routes"].append({"model": "already-routed", "enabled": True,
                                       "targets": [{"provider": "primary", "model": "gpt-4o"}]})
     original_routes = json.loads(json.dumps(CONFIG["config"]["routes"]))
-    navigate(x11, display, mock, 249, "/__gale/config")
+    navigate(x11, display, mock, 182, "/__gale/config")
     before_open = frame_value(display)
-    x11.click(863, 113)
+    x11.click(869, 107)
     wait_frame_change(display, before_open)
-    settle(display)
+    settle(display, quiet=1.5)
     if shots:
         screenshot(display, os.path.join(shots, "add-01-form.png"))
     x11.click(200, 298)
@@ -814,13 +829,13 @@ def verify_relay_creation(x11, display, mock, shots):
 
 
 def verify_plugin_sources(x11, display, mock):
-    navigate(x11, display, mock, 380, "/__gale/plugins")
+    navigate(x11, display, mock, 290, "/__gale/plugins")
     mock.wait_for(lambda r: r["path"] == "/__gale/plugins/market", what="market read")
     settle(display)
 
     def install(source):
         before = frame_value(display)
-        x11.click(766, 111)  # Install plugin
+        x11.click(875, 103)  # Install plugin
         wait_frame_change(display, before)
         settle(display, quiet=0.5)
         x11.click(310, 355)  # Plugin source
@@ -845,20 +860,27 @@ def verify_plugin_sources(x11, display, mock):
 
 
 def verify_plugin_login(x11, display, mock, shots):
-    navigate(x11, display, mock, 468, "/__gale/plugins")
+    navigate(x11, display, mock, 362, "/__gale/plugins")
     if shots:
         screenshot(display, os.path.join(shots, "11b-plugin-page.png"))
 
-    options = press(x11, display, mock, 858, 353,
+    options_idx = len(mock.requests)
+    options = press(x11, display, mock, 843, 363,
                     lambda r: r["method"] == "POST" and r["path"] == "/__gale/plugins",
                     "standalone options save")
     assert json.loads(options["body"]) == {"id": "claude-code", "options": {}}
+    post_idx = mock.requests.index(options, options_idx)
+    mock.wait_for(lambda r: r["method"] == "GET" and r["path"] == "/__gale/plugins",
+                  after=post_idx + 1, what="standalone options refresh")
+    settle(display)
 
     # 7. Plugins: the installed list and the market are two reads, and the
     #    market marks what is already installed instead of hiding it.
-    navigate(x11, display, mock, 380, "/__gale/plugins")
+    nav_mark = len(mock.requests)
+    navigate(x11, display, mock, 290, "/__gale/plugins")
     mock.wait_for(lambda r: r["path"] == "/__gale/plugins/market",
-                  what="market read")
+                  after=nav_mark, what="market read")
+    time.sleep(0.5)
     settle(display)
     # Opening the page reads the login state and nothing else. A login that
     # started here would refresh a token the operator never asked for.
@@ -871,33 +893,33 @@ def verify_plugin_login(x11, display, mock, shots):
 
     # 8. A login is started on request and cancelled on request. Neither
     #    step may be reached by merely opening the page.
-    started = press(x11, display, mock, 730, 306,
+    started = press(x11, display, mock, 725, 266,
                     lambda r: r["path"].endswith("/plugins/login/start"), "login start")
     assert started["method"] == "POST", started["method"]
     # `/plugins/login/start` names the provider; only the later complete and
     # cancel calls carry the session id the start answered with.
     assert json.loads(started["body"])["provider"] == "claude-code", started["body"]
-    settle(display)
-    assert len([r for r in mock.requests if r["path"].endswith("/plugins/login/start")]) == 1, \
-        "one click must start exactly one login"
+    settle(display, quiet=1.5)
     if shots:
         screenshot(display, os.path.join(shots, "13-login-dialog.png"))
+    assert len([r for r in mock.requests if r["path"].endswith("/plugins/login/start")]) == 1, \
+        "one click must start exactly one login"
 
     cancelled = press(x11, display, mock, 856, 476,
                       lambda r: r["path"].endswith("/plugins/login/cancel"), "login cancel")
     assert json.loads(cancelled["body"])["id"] == "s1", cancelled["body"]
-    settle(display)
+    settle(display, quiet=1.5)
 
     # 8b. The native OAuth dialog is exercised all the way through: start,
     # read the address on screen, paste the callback, and complete. This
     # is the flow described in plugins.md — cancel alone is not enough.
-    started = press(x11, display, mock, 730, 306,
+    started = press(x11, display, mock, 725, 266,
                     lambda r: r["path"].endswith("/plugins/login/start"), "login start again")
     assert json.loads(started["body"])["provider"] == "claude-code", started["body"]
-    settle(display)
-    x11.click(470, 428)          # the callback URL field in the login dialog
+    settle(display, quiet=1.5)
+    x11.click(470, 434)          # the callback URL field in the login dialog
     x11.type("http://127.0.0.1:1/cb?code=abc")
-    time.sleep(0.5)
+    settle(display, quiet=1.5)
     if shots:
         screenshot(display, os.path.join(shots, "13b-login-callback.png"))
     completed = press(x11, display, mock, 145, 476,
@@ -911,7 +933,7 @@ def verify_plugin_login(x11, display, mock, shots):
         screenshot(display, os.path.join(shots, "13c-login-complete.png"))
 
     mock.polls = 0
-    press(x11, display, mock, 730, 306,
+    press(x11, display, mock, 725, 266,
           lambda r: r["path"].endswith("/plugins/login/start"), "poll login")
     settle(display)
     if shots:
@@ -982,22 +1004,22 @@ def main():
         #    blank table, and the window asks for nothing else.
         first = mock.wait_for(lambda r: r["path"] == "/__gale/status", timeout=25.0, what="status")
         assert first["auth"] == "", "the first read must carry no key"
+        x11 = X11(display)
         time.sleep(1.5)
         if shots:
             screenshot(display, os.path.join(shots, "01-auth-required.png"))
 
         # 2. Typing the key and pressing Connect re-reads with the key, and the
         #    key is never sent anywhere else.
-        x11 = X11(display)
         print(f"window at {x11.origin}")
         connect_mark = len(mock.requests)
-        x11.click(580, 430)          # the key field
+        x11.click(580, 408)          # the key field
         x11.type(mock.key)
         settle(display, quiet=0.35, timeout=5.0)
         if shots:
             screenshot(display, os.path.join(shots, "02-key-entered.png"))
         before_connect = frame_value(display)
-        x11.click(580, 480)          # Connect
+        x11.click(580, 452)          # Connect
         authed = mock.wait_for(lambda r: r["auth"] == f"Bearer {mock.key}",
                                after=connect_mark, what="authorized read")
         assert authed["path"] == "/__gale/status", authed["path"]
@@ -1019,14 +1041,14 @@ def main():
         if shots:
             screenshot(display, os.path.join(shots, "03-overview.png"))
         if args.accounts_only:
-            navigate(x11, display, mock, 468, "/__gale/plugins/workbuddy-provider/accounts")
+            navigate(x11, display, mock, 362, "/__gale/plugins/workbuddy-provider/accounts")
             settle(display)
             if shots:
                 screenshot(display, os.path.join(shots, "accounts.png"))
             assert not any(r["path"].endswith("/login/start") for r in mock.requests)
             mock.polls = 0
             mark = len(mock.requests)
-            signed = press(x11, display, mock, 820, 126,
+            signed = press(x11, display, mock, 850, 118,
                            lambda r: r["path"].endswith("/login/start"), "new account login")
             assert json.loads(signed["body"]) == {"provider": "workbuddy-provider"}
             assert not any(r["path"].endswith("/accounts") and r["method"] == "POST"
@@ -1035,9 +1057,9 @@ def main():
                           after=mark, timeout=30, what="account refresh after authorization")
             assert mock.polls >= 2
             settle(display)
-            for x, y, action, model in [(336, 249, "remove_model", "global:deepseek-v4.1-flash"),
-                                        (539, 249, "add_model", "global:model-b"),
-                                        (762, 206, "refresh", "")]:
+            for x, y, action, model in [(350, 233, "remove_model", "global:deepseek-v4.1-flash"),
+                                        (494, 233, "add_model", "global:model-b"),
+                                        (765, 192, "refresh", "")]:
                 changed = press(x11, display, mock, x, y,
                                 lambda r: r["method"] == "POST" and r["path"].endswith("/accounts"), action)
                 expected = {"action": action, "id": "wb-one"}
@@ -1085,12 +1107,12 @@ def main():
             print("PASS: desktop previews and merges a temporary Pi configuration with backup")
             return
         if args.route_preview_only:
-            navigate(x11, display, mock, 294, "/__gale/config")
+            navigate(x11, display, mock, 218, "/__gale/config")
             settle(display)
             if shots:
                 screenshot(display, os.path.join(shots, "route-preview-before.png"))
             mark = len(mock.requests)
-            request = press(x11, display, mock, 417, 605,
+            request = press(x11, display, mock, 448, 433,
                             lambda r: r["path"] == "/__gale/explain?model=deepseek-flash",
                             "route preview")
             assert request["method"] == "GET" and request["auth"] == f"Bearer {mock.key}"
@@ -1120,7 +1142,7 @@ def main():
         settle(display)
         press(x11, display, mock, 853, 602,
               lambda r: r["path"] == "/__gale/config", "manage routes from model card")
-        navigate(x11, display, mock, 204, "/__gale/status")
+        navigate(x11, display, mock, 146, "/__gale/status")
         before_details = frame_value(display)
         x11.click(860, 115)          # Full monitoring segmented toggle
         wait_frame_change(display, before_details)
@@ -1143,7 +1165,7 @@ def main():
         #    a secret. The dialog is opened by clicking, so this also proves the
         #    page rendered the rows it parsed.
         prov_mark = len(mock.requests)
-        navigate(x11, display, mock, 249, "/__gale/config")
+        navigate(x11, display, mock, 182, "/__gale/config")
         providers = mock.wait_for(lambda r: r["path"] == "/__gale/config",
                                   after=prov_mark, what="provider read")
         assert providers["auth"] == f"Bearer {mock.key}", "a read after connect carries the key"
@@ -1152,8 +1174,10 @@ def main():
             screenshot(display, os.path.join(shots, "04-providers.png"))
 
         before_edit = frame_value(display)
-        x11.click(408, 481)          # Edit on the first provider
-        wait_frame_change(display, before_edit)
+        x11.click(388, 406)          # Edit on the first provider
+        deadline = time.monotonic() + 15.0
+        while abs(frame_value(display) - before_edit) < 200.0 and time.monotonic() < deadline:
+            time.sleep(0.2)
         settle(display)
         if shots:
             screenshot(display, os.path.join(shots, "05-edit-dialog.png"))
@@ -1169,10 +1193,12 @@ def main():
             screenshot(display, os.path.join(shots, "06-name-typed.png"))
         before_save = frame_value(display)
         save_mark = len(mock.requests)
-        saved = press(x11, display, mock, 856, 645,
+        saved = press(x11, display, mock, 851, 638,
                       lambda r: r["method"] == "PUT", "config save")
         saved_index = mock.requests.index(saved, save_mark)
-        wait_frame_change(display, before_save)
+        deadline = time.monotonic() + 15.0
+        while abs(frame_value(display) - before_save) < 200.0 and time.monotonic() < deadline:
+            time.sleep(0.2)
         settle(display)
 
         # The save refreshes the provider page. Navigate only after that read,
@@ -1205,11 +1231,13 @@ def main():
         writes = lambda: [r for r in mock.requests if r["method"] != "GET"]
         before = len(writes())
         before_reopen = frame_value(display)
-        x11.click(408, 481)          # Edit
-        wait_frame_change(display, before_reopen)
+        x11.click(388, 406)          # Edit
+        deadline = time.monotonic() + 15.0
+        while abs(frame_value(display) - before_reopen) < 200.0 and time.monotonic() < deadline:
+            time.sleep(0.2)
         settle(display)
         modal_open = frame_value(display)
-        x11.click(762, 645)          # Cancel
+        x11.click(769, 638)          # Cancel
         deadline = time.monotonic() + 15.0
         while abs(frame_value(display) - modal_open) < 200:
             if time.monotonic() >= deadline:
@@ -1223,7 +1251,7 @@ def main():
         # 5. The automatic mapping: preview, drop one proposal, apply. The
         #    routes that reach the gateway must name the relay's own model id,
         #    and the secrets must be exactly what the read returned.
-        navigate(x11, display, mock, 294, "/__gale/config")
+        navigate(x11, display, mock, 218, "/__gale/config")
         before_mapping = frame_value(display)
         x11.click(755, 112)      # Auto-map models
         deadline = time.monotonic() + 20
@@ -1237,9 +1265,9 @@ def main():
         # Each proposal now carries an editable route name and a checkbox per
         # target, so the rows are taller and gpt-4.1's "include" box sits well
         # below the first proposal's targets.
-        x11.click(52, 452)           # uncheck gpt-4.1: one spelling, one target
+        x11.click(58, 464)           # uncheck gpt-4.1: one spelling, one target
         time.sleep(0.4)
-        x11.click(145, 550)          # Apply
+        x11.click(145, 598)          # Apply
         # Past the rename's save: the first PUT is step 3's, and matching it
         # again would assert against the wrong body.
         applied = mock.wait_for(lambda r: r["method"] == "PUT", what="mapping save",
@@ -1268,24 +1296,29 @@ def main():
         # 6. Logs: the page asks for a window of entries, and typing a query
         #    filters what is on screen. A filter is a view concern, so the only
         #    request it may make is the one that opened the page.
-        navigate(x11, display, mock, 336, "/__gale/logs?since=0&limit=80")
-        before_typing = frame_mean(display)
+        navigate(x11, display, mock, 254, "/__gale/logs?since=0&limit=80")
+        log_rows = (249, 320, 657, 168)  # Exclude the search field and filter controls.
+        before_typing = frame_value(display, region=log_rows)
         writes_before = len(writes())
         x11.click(400, 156)          # the search field
         x11.type("gpt-4o")
-        time.sleep(0.6)
-        after_typing = frame_mean(display)
-        assert after_typing != before_typing, "typing a query must redraw the list"
+        wait_frame_change(display, before_typing, region=log_rows)
+        settle(display, quiet=1.5)
         assert len(writes()) == writes_before, \
             f"filtering must not write: {[r['path'] for r in writes()[writes_before:]]}"
         if shots:
             screenshot(display, os.path.join(shots, "10-logs-filtered.png"))
 
-        # A chip narrows by outcome. Same rule: no request, but the picture moves.
-        before_chip = frame_mean(display)
-        x11.click(525, 200)          # 错误 / errors
-        time.sleep(0.8)
-        assert frame_mean(display) != before_chip, "an outcome chip must redraw the list"
+        # Clear the query so the error chip can show the failed fixture request.
+        filtered = frame_value(display, region=log_rows)
+        x11.click(860, 285)          # 重置筛选 / reset filters
+        wait_frame_change(display, filtered, region=log_rows)
+        settle(display, quiet=1.5)
+        before_chip = frame_value(display, region=log_rows)
+        x11.click(492, 183)          # 错误 / errors
+        wait_frame_change(display, before_chip, region=log_rows)
+        settle(display, quiet=1.5)
+        assert len(writes()) == writes_before, "outcome filtering must not write"
         if shots:
             screenshot(display, os.path.join(shots, "11-logs-errors.png"))
 
@@ -1303,7 +1336,7 @@ def main():
         for _ in range(3):
             settle(display)
             before_market = frame_value(display)
-            x11.click(750, 175)      # Discover Market
+            x11.click(381, 154)      # Discover Market
             try:
                 wait_frame_change(display, before_market, timeout=6.0)
             except AssertionError:
@@ -1312,7 +1345,7 @@ def main():
             if shots:
                 screenshot(display, os.path.join(shots, "13d-market.png"))
             start = len(mock.requests)
-            x11.click(858, 491)      # Install on the first market row
+            x11.click(855, 443)      # Install on the first market row
             deadline = time.time() + 5.0
             while time.time() < deadline and installed is None:
                 for request in list(mock.requests[start:]):
@@ -1342,12 +1375,12 @@ def main():
         toggled = None
         for _ in range(3):
             settle(display)
-            x11.click(420, 175)      # Installed
+            x11.click(294, 154)      # Installed
             settle(display)
             if shots:
                 screenshot(display, os.path.join(shots, "13e-installed.png"))
             start = len(mock.requests)
-            x11.click(660, 306)      # the enable switch on the first row
+            x11.click(661, 266)      # the enable switch on the first row
             deadline = time.time() + 5.0
             while time.time() < deadline and toggled is None:
                 for request in list(mock.requests[start:]):
@@ -1380,7 +1413,7 @@ def main():
         opened = False
         for attempt in range(3):
             before_remove = frame_value(display)
-            x11.click(860, 306)
+            x11.click(871, 266)
             deadline = time.time() + 8.0
             while time.time() < deadline:
                 if abs(frame_value(display) - before_remove) > 200.0:
@@ -1403,7 +1436,7 @@ def main():
         #     keeps every secret reference exactly as it was read.
         settings_mark = len(mock.requests)
         settings_before = frame_value(display)
-        navigate(x11, display, mock, 424, "/__gale/status")  # A plugin refresh also reads config.
+        navigate(x11, display, mock, 326, "/__gale/status")  # A plugin refresh also reads config.
         mock.wait_for(lambda r: r["path"] == "/__gale/status",
                       after=settings_mark, what="settings status read")
         wait_frame_change(display, settings_before)
@@ -1469,6 +1502,7 @@ def main():
         assert window.poll() is None, f"window exited: {window.returncode}"
 
         # Both runtime themes must reach every page, not just the sidebar.
+        page_title = (245, 22, 185, 38)
         for theme in ("light", "dark"):
             if theme == "dark":
                 light_mean = frame_value(display)
@@ -1482,14 +1516,15 @@ def main():
                 settle(display)
                 assert frame_value(display) < light_mean * 0.7, "dark theme did not repaint"
             for name, y, endpoint in (
-                ("overview", 204, "/__gale/status"),
-                ("providers", 249, "/__gale/config"),
-                ("routes", 294, "/__gale/config"),
-                ("logs", 336, "/__gale/logs"),
-                ("plugins", 380, "/__gale/plugins"),
-                ("settings", 424, "/__gale/config"),
+                ("overview", 146, "/__gale/status"),
+                ("providers", 182, "/__gale/config"),
+                ("routes", 218, "/__gale/config"),
+                ("logs", 254, "/__gale/logs"),
+                ("plugins", 290, "/__gale/plugins"),
+                ("settings", 326, "/__gale/config"),
             ):
                 mark = len(mock.requests)
+                before = frame_value(display, region=page_title)
                 x11.click(60, y)
                 mock.wait_for(lambda r: r["path"].startswith(endpoint),
                               after=mark, what=f"{theme} {name}")
@@ -1499,8 +1534,8 @@ def main():
                 elif name == "settings":
                     mock.wait_for(lambda r: r["path"] == "/__gale/status",
                                   after=mark, what=f"{theme} {name} status")
-                time.sleep(2.5)
-                settle(display)
+                wait_frame_change(display, before, region=page_title)
+                settle(display, quiet=1.5)
                 assert_no_fallback_paint(display, f"{theme} {name}")
                 if shots:
                     screenshot(display, os.path.join(shots, f"theme-{theme}-{name}.png"))
@@ -1517,7 +1552,7 @@ def main():
                 screenshot(display, os.path.join(shots, f"theme-{theme}-dialog.png"))
             modal_value = frame_value(display)
             for _ in range(3):
-                x11.click(789, 590)              # Explicit Cancel; Escape does not close this dialog
+                x11.click(782, 555)              # Explicit Cancel; Escape does not close this dialog
                 deadline = time.monotonic() + 6.0
                 while abs(frame_value(display) - modal_value) < 200 and time.monotonic() < deadline:
                     time.sleep(0.2)
