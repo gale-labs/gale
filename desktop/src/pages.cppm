@@ -88,6 +88,8 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
     auto market_query = UseState(std::string{});
     auto market_search = UseState(TextEditingValue{});
     auto market_kind = UseState(std::string{"all"});
+    auto market = UseState(MarketCatalog{});
+    auto market_busy = UseState(true);
     auto mapping = UseState(MappingPreview{});
     auto mapping_open = UseState(false);
     auto flow = UseState(LoginFlow{});
@@ -167,6 +169,18 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
             return [job] { job.Cancel(); };
         },
         index, revision, credential);
+
+    const bool market_open = index == 4 && plugin_tab.Get() == 1 && data->valid;
+    Lifecycle([=]() -> std::function<void()> {
+        if (!market_open) return [] {};
+        market_busy = true;
+        auto job = tasks.Launch([=]() -> Task<void> {
+            const Reply reply = co_await send(*http, credential, HttpMethod::Get, "/plugins/market");
+            market = parseMarket(reply.status, reply.body, {});
+            market_busy = false;
+        });
+        return [job] { job.Cancel(); };
+    }, market_open, revision, credential);
 
     // The overview reads like a live dashboard, so it refreshes on its own. It
     // polls `loadPage(0)`, which is the same snapshot the initial load takes —
@@ -604,6 +618,8 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                               }),
                           }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch)),
                 }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch));
+            } else if (market_busy.Get()) {
+                tab_body = Busy(tr({"Loading plugin market…", "正在加载插件市场…"}));
             } else {
                 const std::vector<std::string> kinds{"all", "middleware", "provider"};
                 std::vector<StringVariant> labels;
@@ -618,12 +634,15 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                 }
                 const std::vector<std::string> active_kinds = kinds;
                 std::vector<std::size_t> visible;
-                for (std::size_t i = 0; i < data->market.size(); ++i) {
-                    if (marketMatches(data->market[i], market_query.Get(), market_kind.Get())) {
+                for (std::size_t i = 0; i < market->entries.size(); ++i) {
+                    if (marketMatches(market->entries[i], market_query.Get(), market_kind.Get())) {
                         visible.push_back(i);
                     }
                 }
                 tab_body = Column {
+                    market->unavailable
+                        ? View{ErrorText(tr({"Plugin market unavailable", "无法加载插件市场"}))}
+                        : View{},
                     SearchField(market_search,
                                 tr({"Search market by name, kind or source...",
                                     "按名称、类型或来源搜索插件市场…"}),
@@ -637,7 +656,9 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                                 market_kind = active_kinds[position];
                             }
                         }),
-                    visible.empty()
+                    visible.empty() && market->unavailable
+                        ? View{}
+                        : visible.empty()
                         ? View{EmptyState(
                               Ico::Search,
                               tr({"Nothing matches", "没有匹配项"}),
@@ -645,8 +666,10 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                                   "清空搜索或换一个类型。"}))}
                         : Column {
                               ForEach(visible, [=](std::size_t i) {
-                                  return MarketRow(data->market[i], key, saved)
-                                      .Key(data->market[i].id);
+                                  MarketEntry entry = market->entries[i];
+                                  entry.installed = std::ranges::any_of(data->plugins,
+                                      [&entry](const Plugin &plugin) { return plugin.id == entry.id; });
+                                  return MarketRow(entry, key, saved).Key(entry.id);
                               }),
                           }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)),
                 }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch));

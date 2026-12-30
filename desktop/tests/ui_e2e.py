@@ -27,7 +27,7 @@ import tempfile
 import threading
 import time
 import zipfile
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 # ── the mock gateway ────────────────────────────────────────────────────────
@@ -124,6 +124,7 @@ class Mock:
         self.lock = threading.Lock()
         self.polls = None
         self.saved = None
+        self.market_gate = None
 
     def handle(self, handler):
         length = int(handler.headers.get("Content-Length") or 0)
@@ -138,6 +139,12 @@ class Mock:
         auth = handler.headers.get("Authorization", "")
         if handler.path.startswith("/__gale/") and auth != f"Bearer {self.key}":
             return self.reply(handler, 401, {"error": "unauthorized"})
+        if handler.path == "/__gale/plugins/market" and self.market_gate is not None:
+            self.market_gate.wait(timeout=60)
+            try:
+                return self.reply(handler, 502, {"error": "market unavailable"})
+            except (BrokenPipeError, ConnectionResetError):
+                return
         if handler.path == "/__gale/explain?model=deepseek-flash":
             return self.reply(handler, 200, {"candidates": [
                 {"provider": "primary", "model": "gpt-4o", "selected": True,
@@ -830,23 +837,24 @@ def verify_relay_creation(x11, display, mock, shots):
 
 def verify_plugin_sources(x11, display, mock):
     navigate(x11, display, mock, 290, "/__gale/plugins")
-    mock.wait_for(lambda r: r["path"] == "/__gale/plugins/market", what="market read")
     settle(display)
 
     def install(source):
         before = frame_value(display)
         x11.click(875, 103)  # Install plugin
         wait_frame_change(display, before)
-        settle(display, quiet=0.5)
+        settle(display, quiet=1.5)
         x11.click(310, 355)  # Plugin source
         x11.type(source)
+        modal = frame_value(display)
         reply = press(x11, display, mock, 859, 461,
                       lambda r: r["path"] == "/__gale/plugins/install", "plugin install")
         assert reply["method"] == "POST"
         after_post = mock.requests.index(reply) + 1
-        mock.wait_for(lambda r: r["path"] == "/__gale/plugins/market", after=after_post,
-                      what="post-install plugin market refresh")
-        settle(display)
+        mock.wait_for(lambda r: r["path"] == "/__gale/plugins" and r["method"] == "GET",
+                      after=after_post, what="post-install plugin list refresh")
+        wait_frame_change(display, modal)
+        settle(display, quiet=1.5)
         return json.loads(reply["body"])
 
     assert install("npm:example") == {"id": "", "source": "npm:example"}
@@ -857,6 +865,39 @@ def verify_plugin_sources(x11, display, mock):
         body = install(path)
         assert body == {"folder": "x", "files": [{"path": "index.mjs", "source": "export default {}"}]}, body
     print("PASS: desktop installs from npm input and uploads ZIP contents without sending the local path")
+
+
+def verify_lazy_market(x11, display, mock, shots):
+    is_market = lambda r: r["path"] == "/__gale/plugins/market"
+    mock.market_gate = threading.Event()
+    try:
+        navigate(x11, display, mock, 290, "/__gale/plugins")
+        assert not any(map(is_market, mock.requests)), "opening Installed must not request the market"
+        press(x11, display, mock, 381, 154, is_market, "market tab read")
+        settle(display, quiet=1.5)
+        x11.click(294, 154)  # Installed while the market request is still pending.
+        settle(display, quiet=1.5)
+        assert not mock.market_gate.is_set()
+        toggled = press(x11, display, mock, 661, 266,
+                        lambda r: r["path"] == "/__gale/plugins" and r["method"] == "POST",
+                        "installed plugin toggle while market is pending")
+        assert json.loads(toggled["body"]) == {"id": "claude-code", "enabled": False}
+        mock.market_gate.set()
+        mock.wait_for(lambda r: r["path"] == "/__gale/plugins" and r["method"] == "GET",
+                      after=mock.requests.index(toggled) + 1, what="installed list reload")
+        settle(display, quiet=1.5)
+        press(x11, display, mock, 381, 154, is_market, "market retry")
+        settle(display, quiet=1.5)
+        if shots:
+            screenshot(display, os.path.join(shots, "market-unavailable.png"))
+        x11.click(294, 154)
+        settle(display, quiet=1.5)
+        press(x11, display, mock, 661, 266,
+              lambda r: r["path"] == "/__gale/plugins" and r["method"] == "POST",
+              "installed plugin toggle after market failure")
+    finally:
+        mock.market_gate.set()
+    print("PASS: market starts on tab selection and its pending/failure states leave Installed usable")
 
 
 def verify_plugin_login(x11, display, mock, shots):
@@ -874,12 +915,10 @@ def verify_plugin_login(x11, display, mock, shots):
                   after=post_idx + 1, what="standalone options refresh")
     settle(display)
 
-    # 7. Plugins: the installed list and the market are two reads, and the
-    #    market marks what is already installed instead of hiding it.
+    # 7. Installed plugins load independently of the market.
     nav_mark = len(mock.requests)
     navigate(x11, display, mock, 290, "/__gale/plugins")
-    mock.wait_for(lambda r: r["path"] == "/__gale/plugins/market",
-                  after=nav_mark, what="market read")
+    assert not any(r["path"] == "/__gale/plugins/market" for r in mock.requests[nav_mark:])
     time.sleep(0.5)
     settle(display)
     # Opening the page reads the login state and nothing else. A login that
@@ -957,6 +996,7 @@ def main():
     parser.add_argument("--add-relay-only", action="store_true")
     parser.add_argument("--accounts-only", action="store_true")
     parser.add_argument("--plugin-login-only", action="store_true")
+    parser.add_argument("--plugin-market-only", action="store_true")
     parser.add_argument("--plugin-sources-only", action="store_true")
     parser.add_argument("--relay-status-only", action="store_true")
     parser.add_argument("--route-preview-only", action="store_true")
@@ -978,7 +1018,7 @@ def main():
                                        "targets": [{"provider": "primary", "model": "gpt-4o"},
                                                    {"provider": "backup", "model": "gpt-4o"}]}]
     mock = Mock()
-    server = HTTPServer(("127.0.0.1", 0), type("H", (BaseHTTPRequestHandler,), {
+    server = ThreadingHTTPServer(("127.0.0.1", 0), type("H", (BaseHTTPRequestHandler,), {
         "do_GET": lambda self: mock.handle(self),
         "do_PUT": lambda self: mock.handle(self),
         "do_POST": lambda self: mock.handle(self),
@@ -1126,6 +1166,9 @@ def main():
             return
         if args.relay_status_only:
             verify_relay_login_status(x11, display, mock, shots)
+            return
+        if args.plugin_market_only:
+            verify_lazy_market(x11, display, mock, shots)
             return
         if args.plugin_login_only:
             verify_plugin_login(x11, display, mock, shots)
@@ -1328,10 +1371,10 @@ def main():
         # The tab strip is repainted after the login dialog closes, and a click
         # that lands during that repaint is swallowed. Retry until the pixels
         # show the market list, which is what the install button needs.
-        # The market list is already fetched when the page opens, so switching
-        # tabs sends nothing and there is no request to wait on. Retry the tab
-        # switch and the install click together instead: the install POST only
-        # exists on the market tab, so it is the honest signal that both landed.
+        # Wait for the market request on first selection, then for the install
+        # POST to confirm that the list and its action have both appeared.
+        press(x11, display, mock, 381, 154,
+              lambda r: r["path"] == "/__gale/plugins/market", "market tab read")
         installed = None
         for _ in range(3):
             settle(display)
@@ -1528,10 +1571,7 @@ def main():
                 x11.click(60, y)
                 mock.wait_for(lambda r: r["path"].startswith(endpoint),
                               after=mark, what=f"{theme} {name}")
-                if name == "plugins":
-                    mock.wait_for(lambda r: r["path"] == "/__gale/plugins/market",
-                                  after=mark, what=f"{theme} {name} market")
-                elif name == "settings":
+                if name == "settings":
                     mock.wait_for(lambda r: r["path"] == "/__gale/status",
                                   after=mark, what=f"{theme} {name} status")
                 wait_frame_change(display, before, region=page_title)

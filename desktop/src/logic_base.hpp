@@ -488,6 +488,11 @@ struct MarketEntry {
     bool installed = false;
 };
 
+struct MarketCatalog {
+    std::vector<MarketEntry> entries;
+    bool unavailable = true;
+};
+
 // One page's parsed state. `valid` is false when the body was not the shape the
 // page expects: a wrong response is a different problem from an empty one, and
 // the window says which rather than drawing a blank table.
@@ -512,7 +517,6 @@ struct PageData {
     std::vector<LogLine> logs;
     std::vector<Plugin> plugins;
     std::vector<Setting> settings;
-    std::vector<MarketEntry> market;
     // `plugin_providers`: relays the installed plugins offer to create.
     std::vector<ProviderPreset> presets;
     // `plugin_panels`: the slots plugins want drawn on other pages.

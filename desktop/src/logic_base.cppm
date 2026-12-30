@@ -14,6 +14,7 @@ using lrdesktop::Label;
 using lrdesktop::LogLine;
 using lrdesktop::LoginEndpoint;
 using lrdesktop::MarketEntry;
+using lrdesktop::MarketCatalog;
 using lrdesktop::Metric;
 using lrdesktop::ModelPrice;
 using lrdesktop::ModelStat;

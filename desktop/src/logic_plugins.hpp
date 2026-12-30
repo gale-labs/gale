@@ -264,9 +264,9 @@ inline bool filterMarket(const MarketEntry &entry, std::string_view query, std::
 // `GET /plugins/market` answers `{entries:[{id,kind,version,source,url}]}`. An
 // entry the gateway already has is marked rather than removed: a market that
 // hides what is installed cannot answer "is this already here?".
-inline std::vector<MarketEntry> parseMarket(int status, std::string_view body,
-                                            const std::vector<Plugin> &installed) {
-    std::vector<MarketEntry> out;
+inline MarketCatalog parseMarket(int status, std::string_view body,
+                                 const std::vector<Plugin> &installed) {
+    MarketCatalog out;
     if (status != 200) {
         return out;
     }
@@ -278,6 +278,7 @@ inline std::vector<MarketEntry> parseMarket(int status, std::string_view body,
     if (entries == root.end() || !entries->is_array()) {
         return out;
     }
+    out.unavailable = detail::flag(root, "offline", false);
     for (const auto &entry : *entries) {
         if (!entry.is_object()) {
             continue;
@@ -303,7 +304,7 @@ inline std::vector<MarketEntry> parseMarket(int status, std::string_view body,
         }
         item.installed = std::ranges::any_of(
             installed, [&item](const Plugin &plugin) { return plugin.id == item.id; });
-        out.push_back(std::move(item));
+        out.entries.push_back(std::move(item));
     }
     return out;
 }

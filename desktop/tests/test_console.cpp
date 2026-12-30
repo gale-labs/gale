@@ -1080,7 +1080,7 @@ int main() {
              "url":"https://github.com/gale-labs/gale-plugins/tree/main/packages/codex-subscription"},
             {"id":"model-map","kind":"middleware","version":"1.0.0","source":"magpie-community",
              "url":"https://github.com/x/tree/abc/packages/model-map"}
-        ]})", installed);
+        ]})", installed).entries;
         LR_CHECK_MSG(market.size() == 2, "both catalog entries are read");
         LR_CHECK_EQ(market[0].id, std::string{"codex-subscription"});
         LR_CHECK_MSG(market[0].installed, "an installed plugin is marked, not removed");
@@ -1114,7 +1114,7 @@ int main() {
         const auto summarised = parseMarket(200, R"({"offline":false,"entries": [
             {"id":"x","kind":"middleware","version":"1.0.0","source":"gale","official":true,
              "name":"X","summary":{"en":"English copy","zh":"中文说明"}}
-        ]})", {});
+        ]})", {}).entries;
         LR_CHECK_EQ(summarised.size(), std::size_t{1});
         if (summarised.size() == 1) {
             LR_CHECK_EQ(summarised[0].name, std::string{"X"});
@@ -1127,10 +1127,15 @@ int main() {
         const Label fallback = marketSummary(MarketEntry{.id = "model-map"});
         LR_CHECK_MSG(fallback.en != nullptr && *fallback.en != '\0', "a known id has copy");
 
-        LR_CHECK_MSG(parseMarket(404, "{}", installed).empty(),
+        LR_CHECK_MSG(parseMarket(404, "{}", installed).unavailable,
                      "a refused market read yields no rows");
-        LR_CHECK_MSG(parseMarket(200, "not json", installed).empty(),
+        LR_CHECK_MSG(parseMarket(200, "not json", installed).unavailable,
                      "an unparseable market yields no rows");
+
+        LR_CHECK_MSG(parseMarket(200, R"({"offline":true,"entries":[]})", installed).unavailable,
+                     "an offline catalog is distinguished from an empty one");
+        LR_CHECK_MSG(!parseMarket(200, R"({"entries":[]})", installed).unavailable,
+                     "a valid empty catalog remains available");
 
         LR_CHECK_EQ(marketInstallRequest("model-map"), std::string{R"({"id":"model-map"})"});
         LR_CHECK_EQ(pluginUpdateRequest("model-map"), std::string{R"({"id":"model-map"})"});

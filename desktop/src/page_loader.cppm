@@ -17,9 +17,6 @@ export Task<PageData> loadPage(HttpClient &http, std::string key, std::size_t pa
         co_return out;
     }
     PageData out = parsePage(page >= 6 ? 4 : page, reply.status, reply.body);
-    // The plugin page shows the market beside the installed list. Both are read
-    // in one load so the "installed" marker is decided from the same snapshot;
-    // the market itself is read-only and never installs on its own.
     if (page == 0 && out.status == 200) {
         // The overview names the models a client can ask for, which only
         // `/v1/models` knows. `/status` is telemetry; merging the two here keeps
@@ -32,12 +29,6 @@ export Task<PageData> loadPage(HttpClient &http, std::string key, std::size_t pa
             for (const auto &row : out.overview.models_available) {
                 out.overview.available_models.push_back(row.id);
             }
-        }
-    }
-    if (page == 4 && out.status == 200) {
-        Reply market = co_await send(http, credential, HttpMethod::Get, "/plugins/market");
-        if (market.reachable()) {
-            out.market = parseMarket(market.status, market.body, out.plugins);
         }
     }
     if (page == 5 && out.status == 200) {
