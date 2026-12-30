@@ -422,7 +422,7 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb dbus libglib2.0-bin python3-gi libxtst6 libx11-6
+          sudo apt-get install -y -qq xvfb dbus libglib2.0-bin python3-gi libxtst6 libx11-6 imagemagick
           desktop_bin="$(python3 scripts/find_program.py --member desktop --name gale-desktop)"
           mkdir -p "$RUNNER_TEMP/ui-shots"
           python3 desktop/tests/tray_lifecycle.py "$desktop_bin"

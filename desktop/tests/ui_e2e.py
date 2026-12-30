@@ -596,15 +596,22 @@ def _target(display):
     return hex(window) if window else "root"
 
 
+def magick_command(operation):
+    """Select the ImageMagick 7 CLI or the corresponding ImageMagick 6 tool."""
+    if shutil.which("magick"):
+        return ["magick"] if operation == "convert" else ["magick", operation]
+    return [operation]
+
+
 def screenshot(display, path):
     """Save the same app-window pixels used by the frame assertions."""
     snap = _xget_bgrx(display)
     if snap is not None:
         width, height, pixels = snap
-        subprocess.run(["magick", "-size", f"{width}x{height}", "-depth", "8",
+        subprocess.run([*magick_command("convert"), "-size", f"{width}x{height}", "-depth", "8",
                         "bgra:-", "-alpha", "off", path], input=pixels, check=True)
         return
-    subprocess.run(["magick", "import", "-display", display, "-window", _target(display), path],
+    subprocess.run([*magick_command("import"), "-display", display, "-window", _target(display), path],
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -629,12 +636,12 @@ def frame_value(display, *, region=None):
             w, h = width, height
         rgb_sum = sum(raw[0::4]) + sum(raw[1::4]) + sum(raw[2::4])
         return (rgb_sum * 257.0) / (w * h * 3.0)
-    capture = ["magick", "import", "-display", display, "-window", _target(display)]
+    capture = [*magick_command("import"), "-display", display, "-window", _target(display)]
     if region is not None:
         x, y, width, height = region
         capture += ["-crop", f"{width}x{height}+{x}+{y}"]
     raw = subprocess.run([*capture, "png:-"], check=True, capture_output=True).stdout
-    out = subprocess.run(["magick", "-", "-format", "%[mean]", "info:"], input=raw,
+    out = subprocess.run([*magick_command("convert"), "-", "-format", "%[mean]", "info:"], input=raw,
                          check=True, capture_output=True)
     return float(out.stdout.decode().strip())
 
@@ -648,7 +655,7 @@ def badge_color(display):
                    for x in range(20, min(120, w)))
         pixels = ((raw[off + 2], raw[off + 1], raw[off]) for off in offsets)
     else:
-        raw = subprocess.run(["magick", "import", "-display", display, "-window", _target(display),
+        raw = subprocess.run([*magick_command("import"), "-display", display, "-window", _target(display),
                               "-crop", "100x38+20+48", "-depth", "8", "rgb:-"],
                              check=True, capture_output=True).stdout
         pixels = zip(raw[0::3], raw[1::3], raw[2::3])
@@ -680,10 +687,10 @@ def assert_no_fallback_paint(display, what):
             f"{what}: detected GTK fallback hotpink (#FF69B4) area ratio={ratio:.4f}"
         )
         return
-    raw = subprocess.run(["magick", "import", "-display", display, "-window", _target(display),
+    raw = subprocess.run([*magick_command("import"), "-display", display, "-window", _target(display),
                           "png:-"], check=True, capture_output=True).stdout
     out = subprocess.run(
-        ["magick", "-", "-fuzz", "2%", "-fill", "black", "+opaque", "rgb(255,105,180)",
+        [*magick_command("convert"), "-", "-fuzz", "2%", "-fill", "black", "+opaque", "rgb(255,105,180)",
          "-format", "%[fx:mean]", "info:"],
         input=raw, check=True, capture_output=True,
     )
