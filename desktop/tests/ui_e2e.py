@@ -646,6 +646,21 @@ def frame_value(display, *, region=None):
     return float(out.stdout.decode().strip())
 
 
+def title_pixels(display):
+    """Capture the heading, which can change without changing its mean brightness."""
+    x, y, width, height = 245, 22, 185, 38
+    snap = _xget_bgrx(display)
+    if snap is not None:
+        stride = snap[0] * 4
+        raw = snap[2]
+        return b"".join(raw[row * stride + x * 4:row * stride + (x + width) * 4]
+                        for row in range(y, y + height))
+    return subprocess.check_output([
+        *magick_command("import"), "-display", display, "-window", _target(display),
+        "-crop", f"{width}x{height}+{x}+{y}", "-depth", "8", "rgb:-",
+    ])
+
+
 def badge_color(display):
     """Inspect the top sidebar status region for quiet online vs warn/error StatusTag pixels."""
     snap = _xget_bgrx(display)
@@ -1554,7 +1569,6 @@ def main():
         assert window.poll() is None, f"window exited: {window.returncode}"
 
         # Both runtime themes must reach every page, not just the sidebar.
-        page_title = (245, 22, 185, 38)
         for theme in ("light", "dark"):
             if theme == "dark":
                 light_mean = frame_value(display)
@@ -1576,14 +1590,17 @@ def main():
                 ("settings", 326, "/__gale/config"),
             ):
                 mark = len(mock.requests)
-                before = frame_value(display, region=page_title)
+                before = title_pixels(display)
                 x11.click(60, y)
                 mock.wait_for(lambda r: r["path"].startswith(endpoint),
                               after=mark, what=f"{theme} {name}")
                 if name == "settings":
                     mock.wait_for(lambda r: r["path"] == "/__gale/status",
                                   after=mark, what=f"{theme} {name} status")
-                wait_frame_change(display, before, region=page_title)
+                deadline = time.monotonic() + 30.0
+                while title_pixels(display) == before:
+                    assert time.monotonic() < deadline, f"{theme} {name} title did not repaint"
+                    time.sleep(0.12)
                 settle(display, quiet=1.5)
                 assert_no_fallback_paint(display, f"{theme} {name}")
                 if shots:
