@@ -756,7 +756,9 @@ def start_display():
         cmd = ["Xwayland", "-displayfd", "1", "-geometry", "1024x720"]
         label, delay = "Xwayland", 0.8
     elif shutil.which("Xvfb"):
-        cmd = ["Xvfb", "-displayfd", "1", "-screen", "0", "1024x720x24"]
+        # The fixed click coordinates were measured in a 936×740 window.
+        # GTK clamps its requested window size to the virtual screen.
+        cmd = ["Xvfb", "-displayfd", "1", "-screen", "0", "936x740x24"]
         label, delay = "Xvfb", 0.5
     elif os.environ.get("DISPLAY"):
         return None, os.environ["DISPLAY"]
@@ -1639,6 +1641,13 @@ def main():
               f"mapping apply, logs filter, plugin login complete and cancel, market install, "
               f"plugin toggle and remove, settings draft save, dead-gateway error "
               f"({len(mock.requests)} requests)")
+    except AssertionError:
+        if shots and window.poll() is None:
+            try:
+                screenshot(display, os.path.join(shots, "failure.png"))
+            except (OSError, subprocess.SubprocessError):
+                pass
+        raise
     finally:
         window.terminate()
         try:

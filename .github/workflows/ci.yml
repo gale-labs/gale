@@ -427,6 +427,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ui-shots"
           python3 desktop/tests/tray_lifecycle.py "$desktop_bin"
           python3 desktop/tests/ui_e2e.py "$desktop_bin" --shots "$RUNNER_TEMP/ui-shots"
+          python3 desktop/tests/ui_e2e.py "$desktop_bin" --plugin-market-only --shots "$RUNNER_TEMP/ui-shots/market"
 
       - name: Upload desktop E2E failure screenshots
         if: failure() && runner.os == 'Linux'
