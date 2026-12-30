@@ -14,7 +14,8 @@ import tomllib
 def main():
     gale = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as scratch:
-        root = Path(scratch)
+        # The CLI returns canonical paths, and macOS may give tempfile a /var alias.
+        root = Path(scratch).resolve()
         config = root / "gale.json"
         config.write_text(json.dumps({"server": {"host": "127.0.0.1", "port": 8765,
                                                 "api_key": "${GALE_API_KEY}"}}))
@@ -58,7 +59,7 @@ def main():
             assert "must-not-be-written" not in settings_blob
             assert "sk-existing-secret" not in settings_blob
             result = run(client)
-            assert Path(result["file"]) == path and result["changed"]
+            assert Path(result["file"]) == path and result["changed"], (client, path, result)
             assert Path(result["backup"]).read_text() == existing
             contents = path.read_text()
             assert "must-not-be-written" not in contents
