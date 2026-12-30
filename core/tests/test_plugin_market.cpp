@@ -394,9 +394,10 @@ int main() {
             {"ui", {{"fields", json::array({{{"key", "mode"}, {"kind", "text"}, {"label", "Mode"}}})}}}
         }.dump(2) + "\n";
         std::ofstream(guarded_dir / "index.mjs") << "export function onRequest(body) { return body; }\n";
-        std::ofstream(guarded_dir / "gale.json") << initial_manifest;
+        // Compare exact bytes below, so fixture writes must also be binary on Windows.
+        std::ofstream(guarded_dir / "gale.json", std::ios::binary) << initial_manifest;
         const std::string initial_meta = R"({"auto_update":"off","enabled":true})" "\n";
-        std::ofstream(guarded_dir / ".gale-meta.json") << initial_meta;
+        std::ofstream(guarded_dir / ".gale-meta.json", std::ios::binary) << initial_meta;
 
         LR_CHECK(post("/__gale/plugins/reload", json::object())->status == 200);
         const auto bad = post("/__gale/plugins", {
