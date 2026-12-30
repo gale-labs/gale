@@ -1,5 +1,5 @@
-# Unified CI Workflow — builds, tests, and validates gale across Linux,
-# macOS, and Windows with pinned toolchains, unit tests, and smoke tests.
+# Unified CI Workflow — builds, tests, and validates gale with pinned toolchains,
+# unit tests, and smoke tests.
 name: ci
 
 on:
@@ -51,8 +51,7 @@ jobs:
         include:
           - os: ubuntu-latest
             platform: linux-x86_64
-          - os: macos-latest
-            platform: macos-arm64
+          # macOS is temporarily paused in CI; release.yml still builds it.
           - os: windows-latest
             platform: windows-x86_64
 
@@ -100,7 +99,8 @@ jobs:
           echo "version=$ver" >> "$GITHUB_OUTPUT"
 
       - name: Cache mcpp toolchains and dependency cache
-        uses: actions/cache@v4
+        id: toolchain-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.mcpp/registry
@@ -115,23 +115,20 @@ jobs:
 
       # Object files, module PCMs and linked images, so a run that changes only
       # sources rebuilds those sources instead of HuxerUI's 324 translation
-      # units. Windows spends ~515 s in `Build core` and macOS ~394 s in
-      # `Build desktop` without this; both are dominated by the dependency
-      # closure, which does not change between commits.
+      # units. The dependency closure dominates a cold build.
       #
       # The key names the sources, not just the manifests, because mcpp's own
       # fingerprinting is what decides whether an object is stale. Restoring a
       # tree whose inputs have moved on is safe — ninja re-runs exactly the
       # edges that differ — but a tree restored under an unrelated key buys
       # nothing, so the manifest hash stays first and the source hash narrows
-      # it. `restore-keys` deliberately stops at the platform: a partial hit on
-      # an older commit is the common case and is still most of the work.
+      # it. Restore only within the same platform and mcpp version.
       - name: Cache build tree
         id: build-tree
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: target
-          key: target-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock', '**/build.mcpp', 'build-support/**', 'shared/**', 'core/src/**', 'cli/src/**', 'desktop/src/**', 'core/tests/**', 'cli/tests/**', 'desktop/tests/**') }}
+          key: target-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock', '**/build.mcpp', 'build-support/**') }}-${{ hashFiles('shared/**', 'core/src/**', 'cli/src/**', 'desktop/src/**', 'desktop/assets/**', 'desktop/zlib-symbols.map', 'core/tests/**/*.cpp', 'core/tests/**/*.h', 'cli/tests/**/*.cpp', 'desktop/tests/**/*.cpp') }}
           restore-keys: |
             target-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock', '**/build.mcpp', 'build-support/**') }}
             target-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-
@@ -190,10 +187,24 @@ jobs:
           mcpp self env
 
       - name: Build workspace
+        id: workspace-build
         run: |
           mcpp build --workspace
           mkdir -p target
           git rev-parse HEAD > target/.ci-cached-sha
+
+      - name: Save mcpp toolchains and dependency cache
+        if: steps.toolchain-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.mcpp/registry
+            ~/.mcpp/build-cache
+            ~/.mcpp/cache
+            ~/.mcpp/xpkgs
+            ~/.mcpp/git
+            ~/.mcpp/indices
+          key: ${{ steps.toolchain-cache.outputs.cache-primary-key }}
 
       - name: Test packaging helpers
         run: python3 -m unittest discover -s scripts/tests -v
@@ -313,6 +324,14 @@ jobs:
 
       - name: Test desktop logic
         run: mcpp test -p desktop
+
+      # Keep the successful build even if a later test or smoke check fails.
+      - name: Save build tree
+        if: ${{ !cancelled() && steps.workspace-build.outcome == 'success' && steps.build-tree.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: target
+          key: ${{ steps.build-tree.outputs.cache-primary-key }}
 
       - name: CLI harness merge smoke test
         timeout-minutes: 3
