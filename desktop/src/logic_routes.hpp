@@ -432,15 +432,20 @@ inline void switchTargetKind(RouteTarget &target, std::string_view wanted,
 // a banner, so the reason is attached to the hop it belongs to.
 inline std::string targetProblem(const RouteTarget &target, const std::vector<Provider> &providers,
                                  const std::vector<Route> &routes) {
+    // Keep these diagnostics on plain string operations. Clang 22 on Windows
+    // crashes during code generation for the formatted version in this module.
+    const auto skipped = tr({" is disabled, so this hop is skipped",
+                             " 已停用，这一跳会被跳过"});
     if (!target.provider.empty()) {
-        const auto found = std::ranges::find(providers, target.provider, &Provider::id);
+        const auto found = std::find_if(providers.begin(), providers.end(),
+                                        [&target](const Provider &provider) {
+                                            return provider.id == target.provider;
+                                        });
         if (found == providers.end()) {
-            return std::format("{}{}", tr({"no relay ", "没有中转站 "}), target.provider);
+            return std::string{tr({"no relay ", "没有中转站 "})} + target.provider;
         }
         if (!found->enabled) {
-            return std::format("{}{}{}", tr({"relay ", "中转站 "}), target.provider,
-                               tr({" is disabled, so this hop is skipped",
-                                   " 已停用，这一跳会被跳过"}));
+            return std::string{tr({"relay ", "中转站 "})} + target.provider + skipped;
         }
         return {};
     }
@@ -448,31 +453,32 @@ inline std::string targetProblem(const RouteTarget &target, const std::vector<Pr
         std::size_t members = 0;
         std::size_t enabled = 0;
         for (const auto &provider : providers) {
-            if (std::ranges::find(provider.groups, target.group) == provider.groups.end()) {
+            if (std::find(provider.groups.begin(), provider.groups.end(), target.group) ==
+                provider.groups.end()) {
                 continue;
             }
             ++members;
             enabled += provider.enabled ? 1 : 0;
         }
         if (members == 0) {
-            return std::format("{}@{}", tr({"no relay in ", "没有中转站属于 "}), target.group);
+            return std::string{tr({"no relay in ", "没有中转站属于 "})} + "@" + target.group;
         }
         if (enabled == 0) {
-            return std::format("{}@{}{}", tr({"every relay in ", ""}), target.group,
-                               tr({" is disabled, so this hop is skipped",
-                                   " 都已停用，这一跳会被跳过"}));
+            return std::string{tr({"every relay in ", ""})} + "@" + target.group +
+                   tr({" is disabled, so this hop is skipped", " 都已停用，这一跳会被跳过"});
         }
         return {};
     }
     if (!target.route.empty()) {
-        const auto found = std::ranges::find(routes, target.route, &Route::model);
+        const auto found = std::find_if(routes.begin(), routes.end(),
+                                        [&target](const Route &route) {
+                                            return route.model == target.route;
+                                        });
         if (found == routes.end()) {
-            return std::format("{}{}", tr({"no route ", "没有路由 "}), target.route);
+            return std::string{tr({"no route ", "没有路由 "})} + target.route;
         }
         if (!found->enabled) {
-            return std::format("{}{}{}", tr({"route ", "路由 "}), target.route,
-                               tr({" is disabled, so this hop is skipped",
-                                   " 已停用，这一跳会被跳过"}));
+            return std::string{tr({"route ", "路由 "})} + target.route + skipped;
         }
         return {};
     }
