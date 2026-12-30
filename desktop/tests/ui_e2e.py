@@ -1233,7 +1233,7 @@ def main():
         settle(display)
         if shots:
             screenshot(display, os.path.join(shots, "05-edit-dialog.png"))
-        x11.click(400, 297)          # the name field
+        x11.click(400, 277)          # the name field
         time.sleep(0.4)
         x11.key("End")               # clear from the end: a click may land mid-word
         for _ in range(32):
