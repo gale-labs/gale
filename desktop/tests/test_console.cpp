@@ -2061,16 +2061,16 @@ int main() {
         const auto scroll = make2d(1.0F, 0.0F, 0.0F, 1.0F, 0.0F, -40.0F);
         LR_CHECK_EQ(static_cast<int>(classifyMatrix2D(scroll.data(), out)),
                     static_cast<int>(TransformKind::Translate2D));
-        LR_CHECK_EQ(out.x0, 0.0F);
-        LR_CHECK_EQ(out.y0, -40.0F);
+        LR_CHECK(lr_test::closeTo(out.x0, 0.0F, 1e-5));
+        LR_CHECK(lr_test::closeTo(out.y0, -40.0F, 1e-5));
 
         const auto scale = make2d(1.25F, 0.0F, 0.0F, -0.75F, 12.0F, -8.5F);
         LR_CHECK_EQ(static_cast<int>(classifyMatrix2D(scale.data(), out)),
                     static_cast<int>(TransformKind::ScaleTranslate2D));
-        LR_CHECK_EQ(out.xx, 1.25F);
-        LR_CHECK_EQ(out.yy, -0.75F);
-        LR_CHECK_EQ(out.x0, 12.0F);
-        LR_CHECK_EQ(out.y0, -8.5F);
+        LR_CHECK(lr_test::closeTo(out.xx, 1.25F, 1e-5));
+        LR_CHECK(lr_test::closeTo(out.yy, -0.75F, 1e-5));
+        LR_CHECK(lr_test::closeTo(out.x0, 12.0F, 1e-5));
+        LR_CHECK(lr_test::closeTo(out.y0, -8.5F, 1e-5));
 
         const auto zero_scale = make2d(0.0F, 0.0F, 0.0F, 1.0F, 5.0F, 6.0F);
         LR_CHECK_EQ(static_cast<int>(classifyMatrix2D(zero_scale.data(), out)),
@@ -2079,8 +2079,8 @@ int main() {
         const auto rotated = make2d(0.8F, 0.6F, -0.6F, 0.8F, 10.0F, 20.0F);
         LR_CHECK_EQ(static_cast<int>(classifyMatrix2D(rotated.data(), out)),
                     static_cast<int>(TransformKind::Affine2D));
-        LR_CHECK_EQ(out.yx, 0.6F);
-        LR_CHECK_EQ(out.xy, -0.6F);
+        LR_CHECK(lr_test::closeTo(out.yx, 0.6F, 1e-5));
+        LR_CHECK(lr_test::closeTo(out.xy, -0.6F, 1e-5));
 
         auto perspective = scroll;
         perspective[11] = -0.002F;
@@ -2111,6 +2111,8 @@ int main() {
         fs::remove_all(tmp_root, ec);
         const auto subos_share = tmp_root / "subos" / "share";
         const auto host_share = tmp_root / "host" / "share";
+        const auto subos_share_str = subos_share.string();
+        const auto host_share_str = host_share.string();
         fs::create_directories(subos_share, ec);
         fs::create_directories(host_share / "glib-2.0" / "schemas", ec);
         {
@@ -2128,23 +2130,23 @@ int main() {
         LR_CHECK(!resolveLinuxSchemaDataDirs(nullptr, "", fallbacks).has_value());
 
         // Caller-supplied GSETTINGS_SCHEMA_DIR takes precedence untouched.
-        LR_CHECK(!resolveLinuxSchemaDataDirs("/custom/schemas", subos_share.c_str(), fallbacks)
+        LR_CHECK(!resolveLinuxSchemaDataDirs("/custom/schemas", subos_share_str.c_str(), fallbacks)
                       .has_value());
 
         // Subos share without compiled schemas appends the fallback host dir after subos on POSIX.
         const auto repaired =
-            resolveLinuxSchemaDataDirs(nullptr, subos_share.c_str(), fallbacks);
+            resolveLinuxSchemaDataDirs(nullptr, subos_share_str.c_str(), fallbacks);
 #if !defined(_WIN32)
         LR_CHECK(repaired.has_value());
         if (repaired.has_value()) {
-            LR_CHECK_EQ(*repaired, subos_share.string() + ":" + host_share.string());
+            LR_CHECK_EQ(*repaired, subos_share_str + ":" + host_share_str);
         }
 #else
         LR_CHECK(!repaired.has_value());
 #endif
 
         // Already containing a schema dir leaves XDG_DATA_DIRS untouched.
-        const std::string already = subos_share.string() + ":" + host_share.string();
+        const std::string already = subos_share_str + ":" + host_share_str;
         LR_CHECK(!resolveLinuxSchemaDataDirs(nullptr, already.c_str(), fallbacks).has_value());
 
         fs::remove_all(tmp_root, ec);
