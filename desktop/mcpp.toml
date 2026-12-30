@@ -58,3 +58,9 @@ jobs = "auto"
 # `tests/test_console.cpp` includes `console_logic.hpp` from `src/` and the
 # core assertion macros, which live in exactly one place in this repository.
 include_dirs = ["src", "../core/tests"]
+
+# GTK loads its own libz. Keep the embedded gateway's zlib private in the
+# Linux executable and tests. mcpp resolves -L. against this member, and
+# ld.lld also searches -L directories for the version script.
+[target.'cfg(os = "linux")'.build]
+ldflags = ["-L.", "-Wl,--version-script=zlib-symbols.map"]
