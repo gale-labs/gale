@@ -496,13 +496,9 @@ View UpdatesPanel(const UpdateSnapshot &update, const Setting *auto_check_settin
                       .Key("updates-checking"));
     } else if (update.checked && update.info.update_available) {
         Views avail;
-        avail.Add(Row {
-            SectionTitle(tr({"Update available", "发现新版本"}),
-                         std::format("{}  {}  ({})", current_ver, update.info.tag,
-                                     formatCalendarDate(update.info.published_at)))
-                .With(Grow()),
-            StatusTag(update.info.tag, ToneRole::Info),
-        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)));
+        avail.Add(SectionTitle(tr({"Update available", "发现新版本"}),
+                               std::format("{}  {}  ({})", current_ver, update.info.tag,
+                                           formatCalendarDate(update.info.published_at))));
         if (update.info.asset_available) {
             avail.Add(FactRow(tr({"Package", "安装包"}),
                               update.info.asset.size > 0

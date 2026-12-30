@@ -1101,8 +1101,7 @@ View PluginRow(const Plugin &plugin, State<std::string> key, State<LoginFlow> fl
 
     Views warnings;
     if (!plugin.management && !plugin.login_status.empty() && plugin.login_status != "connected") {
-        warnings.Add(StatusTag(plugin.login_status,
-                               plugin.login_status == "signed_out" ? ToneRole::Info : ToneRole::Warn));
+        warnings.Add(Caption(tr(relayLoginLabel(plugin.login_status))));
     }
     if (plugin.failures > 0) {
         warnings.Add(StatusTag(std::format("{} {}", plugin.failures,
@@ -1110,9 +1109,8 @@ View PluginRow(const Plugin &plugin, State<std::string> key, State<LoginFlow> fl
                                ToneRole::Error));
     }
     if (plugin.update_available && !plugin.latest_version.empty()) {
-        warnings.Add(StatusTag(std::format("{} {}", tr({"Update", "可更新"}),
-                                           plugin.latest_version),
-                               ToneRole::Info));
+        warnings.Add(Caption(std::format("{} {}", tr({"Update available", "可更新至"}),
+                                         plugin.latest_version)));
     }
 
     std::string subtitle = state;

@@ -396,12 +396,7 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                               ? std::string{tr({"Add the first relay to start routing.",
                                                 "添加第一个中转站才能开始路由。"})}
                               : std::string{tr({"Clear the search or pick another group.",
-                                                "清空搜索或换一个分组。"})},
-                          data->providers.empty()
-                              ? View{Button(tr({"Add relay", "新增中转站"})).OnClick([=] {
-                                    edit = ProviderEditor{.open = true, .creating = true};
-                                })}
-                              : View{})}
+                                                "清空搜索或换一个分组。"})})}
                     : StyledScroll(
                           Column { std::move(wall) }.With(
                               Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch),
@@ -482,15 +477,7 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                               ? std::string{tr({"Map a model name to one or more relays.",
                                                 "将模型名指向一个或多个中转站。"})}
                               : std::string{tr({"Clear search or status filter.",
-                                                "清空搜索或切换状态筛选。"})},
-                          data->routes.empty()
-                              ? View{Button(tr({"Add route", "新增路由"}))
-                                         .With(Enabled(!data->providers.empty()))
-                                         .OnClick([=] {
-                                             route_edit =
-                                                 RouteEditor{.open = true, .creating = true};
-                                         })}
-                              : View{})}
+                                                "清空搜索或切换状态筛选。"})})}
                     : View{StyledScroll(
                           Column { std::move(wall) }.With(
                               Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch),

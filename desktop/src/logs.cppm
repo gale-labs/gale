@@ -150,7 +150,8 @@ View LogDetailCard(const LogLine &line, std::function<void()> on_close,
 
     Views flags;
     if (is_error || is_warn) {
-        flags.Add(StatusTag(line.level, is_error ? ToneRole::Error : ToneRole::Warn));
+        flags.Add(StatusTag(is_error ? tr({"Error", "错误"}) : tr({"Warning", "警告"}),
+                            is_error ? ToneRole::Error : ToneRole::Warn));
     }
     if (http_bad) {
         flags.Add(StatusTag(std::format("HTTP {}", line.status), ToneRole::Error));
@@ -349,7 +350,7 @@ View LogFilters(State<std::string> query, State<std::string> level, State<std::s
                 .With(Frame{.width = 132.0F}),
             offline
                 ? View{StatusTag(tr({"Offline", "离线"}), ToneRole::Error)}
-                : (!live ? View{StatusTag(tr({"Paused", "已暂停"}), ToneRole::Warn)}
+                : (!live ? View{Caption(tr({"Paused", "已暂停"}))}
                          : View{Caption(tr({"Live", "实时"}))}),
         }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::End)),
         Row {

@@ -1191,22 +1191,46 @@ export [[huxerui::composable]]
 View PageSkeleton(std::size_t page) {
     Views rows;
     if (page == 0) {
-        Views kpis;
-        for (int i = 0; i < 4; ++i) {
-            kpis.Add(Card(Column {
-                skel::SkeletonBox(84.0F, 12.0F),
-                skel::SkeletonBox(108.0F, 22.0F),
-                skel::SkeletonBox(124.0F, 12.0F),
-            }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Start)))
-                         .With(Grow()));
-        }
-        rows.Add(Row { std::move(kpis) }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Start)));
+        rows.Add(Row {
+            skel::SkeletonBox(180.0F, 32.0F),
+            Spacer().With(Grow()),
+            skel::SkeletonBox(160.0F, 36.0F),
+        }.With(CrossAlign(CrossAxisAlignment::Center)));
+        rows.Add(skel::SkeletonBox(110.0F, 18.0F));
+        rows.Add(Row {
+            Card(Column {
+                skel::SkeletonBox(120.0F, 18.0F),
+                skel::SkeletonBox().With(Frame{.height = 42.0F}),
+                skel::SkeletonBox().With(Frame{.height = 36.0F}),
+                skel::SkeletonBox().With(Frame{.height = 84.0F}),
+            }.With(Spacing(14.0F), CrossAlign(CrossAxisAlignment::Stretch))).With(Grow(3)),
+            Card(Column {
+                skel::SkeletonBox(110.0F, 18.0F),
+                skel::SkeletonBox().With(Frame{.height = 90.0F}),
+            }.With(Spacing(14.0F), CrossAlign(CrossAxisAlignment::Stretch)))
+                .With(Frame{.width = 268.0F}),
+        }.With(Spacing(14.0F), CrossAlign(CrossAxisAlignment::Start)));
         rows.Add(Card(Column {
             skel::SkeletonBox(140.0F, 15.0F),
-            skel::SkeletonBox().With(Frame{.height = 96.0F}),
+            skel::SkeletonBox().With(Frame{.height = 148.0F}),
         }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch))));
-        rows.Add(SkeletonRowCard());
-        rows.Add(SkeletonRowCard());
+    } else if (page == 1) {
+        rows.Add(Row {
+            skel::SkeletonBox().With(Frame{.height = 36.0F}, Grow()),
+            skel::SkeletonBox(180.0F, 36.0F),
+            skel::SkeletonBox(96.0F, 34.0F),
+        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)));
+        rows.Add(skel::SkeletonBox(145.0F, 18.0F));
+        Views pair;
+        for (int i = 0; i < 2; ++i) {
+            pair.Add(Card(Column {
+                skel::SkeletonBox(145.0F, 34.0F),
+                skel::SkeletonBox().With(Frame{.height = 52.0F}),
+                skel::SkeletonBox().With(Frame{.height = 40.0F}),
+                skel::SkeletonBox(140.0F, 30.0F),
+            }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch))).With(Grow()));
+        }
+        rows.Add(Row { std::move(pair) }.With(Spacing(14.0F), CrossAlign(CrossAxisAlignment::Start)));
     } else if (page == 3) {
         rows.Add(Row {
             skel::SkeletonBox().With(Frame{.height = 36.0F}, Grow()),
