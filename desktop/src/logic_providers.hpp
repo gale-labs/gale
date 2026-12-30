@@ -740,8 +740,10 @@ inline RelaySuggestion suggestRelay(std::string_view url, const std::vector<Prov
     if (result.id.ends_with('-')) {
         result.id.pop_back();
     }
-    if (!result.id.empty() &&
-        std::ranges::find(providers, result.id, &Provider::id) != providers.end()) {
+    if (!result.id.empty() && std::any_of(providers.begin(), providers.end(),
+                                          [&result](const Provider &provider) {
+                                              return provider.id == result.id;
+                                          })) {
         result.id = uniqueProviderId(providers, result.id);
     }
     return result;
@@ -999,7 +1001,10 @@ inline MappingPreview buildMappingPreview(const std::vector<Provider> &providers
                 continue;
             }
             const detail::Identity id = detail::identity(model);
-            auto group = std::ranges::find(groups, id.key, &Group::key);
+            auto group = std::find_if(groups.begin(), groups.end(),
+                                      [&id](const Group &candidate) {
+                                          return candidate.key == id.key;
+                                      });
             if (group == groups.end()) {
                 groups.push_back({id.key, {}, {}});
                 group = std::prev(groups.end());

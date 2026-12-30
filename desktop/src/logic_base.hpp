@@ -846,7 +846,10 @@ inline Provider readProvider(const Json &entry) {
             provider.model_prices.push_back(std::move(price));
         }
         // Sorted so the editor's rows do not jump around between refreshes.
-        std::ranges::sort(provider.model_prices, {}, &ModelPrice::model);
+        std::sort(provider.model_prices.begin(), provider.model_prices.end(),
+                  [](const ModelPrice &left, const ModelPrice &right) {
+                      return left.model < right.model;
+                  });
     }
     return provider;
 }
