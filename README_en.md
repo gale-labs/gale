@@ -222,7 +222,12 @@ gale config validate       # Deep validation of configuration syntax and securit
 
 ## Building and Contributing
 
-This project is built with C++23 and [mcpp](https://github.com/mcpp-community/mcpp). The virtual workspace has three members: `core` (library), `cli` (command line), `desktop` (desktop app).
+Gale uses C++23. The virtual workspace has three members: `core` (library), `cli` (command line), `desktop` (desktop app).
+
+- [xlings](https://github.com/openxlings/xlings) is the package manager that installs the toolchain and dependency packages. Windows CI also uses it to install mcpp.
+- [mcpp](https://github.com/mcpp-community/mcpp) is the C++ build tool that resolves workspace dependencies, compiles and runs tests.
+
+Using a release build does not require installing either tool.
 
 ```bash
 # Full build (all three)

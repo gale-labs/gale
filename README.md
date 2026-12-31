@@ -234,7 +234,12 @@ mcpp build -p desktop
 
 ## 贡献与源码构建
 
-本项目采用 C++23 与 [mcpp](https://github.com/mcpp-community/mcpp) 构建。虚拟工作区包含三个成员：`core`（库）、`cli`（命令行）、`desktop`（桌面应用）。
+Gale 使用 C++23。虚拟工作区包含三个成员：`core`（库）、`cli`（命令行）、`desktop`（桌面应用）。
+
+- [xlings](https://github.com/openxlings/xlings) 是包管理器，用于安装编译工具链和依赖包。Windows CI 也用它安装 mcpp。
+- [mcpp](https://github.com/mcpp-community/mcpp) 是 C++ 构建工具，负责解析工作区依赖、编译和运行测试。
+
+直接使用发布版无需安装这两个工具。
 
 ```bash
 # 全量构建（三者都构建）
