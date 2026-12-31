@@ -218,11 +218,14 @@ the process.
 
 ## 6. Not verified (not written down as passing)
 
-1. **macOS and Windows are untested.** The code paths and manifests cover all
-   three platforms (HuxerUI's `platform/` implementations, per-platform autostart
-   directories), but no machine ran `mcpp build` on either and there are no
-   screenshots. CI is configured to build all three; this record does not claim a
-   pass on that basis.
+1. **macOS and Windows were not verified on site.** The code paths and manifests
+   cover all three platforms (HuxerUI's `platform/` implementations, per-platform
+   autostart directories), but this record's on-site `mcpp build` runs and
+   screenshots come from Linux only. CI coverage is recorded in
+   [run 52968198531](https://github.com/gale-labs/gale/actions/runs/52968198531)
+   (`355080d`): Linux and Windows x86_64 builds and desktop logic tests
+   (`mcpp test -p desktop`) pass; real-window and tray E2E run on Linux only;
+   macOS CI is suspended.
 2. **The file picker** is verified on Linux only, through the private portal;
    the native dialogs on macOS and Windows are untested.
 3. **The tray** is verified in a session that implements

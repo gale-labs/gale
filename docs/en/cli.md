@@ -338,6 +338,12 @@ gale bench --model gpt-4o --runs 3 --json
 > estimated cost, and ends with the fastest and — when prices are written down —
 > the cheapest. A relay with no price shows `—` for cost.
 
+**Scripting it**: use `--json` and read the JSON from stdout; the cost warning
+goes to stderr. When capturing output with Python, pass
+`subprocess.run(..., capture_output=True, text=True, encoding="utf-8")` so that
+Windows does not decode with the local code page and fail on characters such as
+`→` in the table.
+
 ## Replay (`replay`)
 
 Sends a saved request body again, which answers "what happens to *this* request":

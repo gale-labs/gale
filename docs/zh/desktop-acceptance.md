@@ -206,9 +206,11 @@ entry point that reproduces this launch」）。
 
 ## 6. 未验证项（不写成通过）
 
-1. **macOS 与 Windows 未实测**。代码路径与构建清单已覆盖（HuxerUI 的
-   `platform/` 三平台实现、自启目录按平台分支），但没有任何一台机器上跑过
-   `mcpp build`，也没有截图。CI 配置为三平台构建，但本记录不据此声称通过。
+1. **macOS 与 Windows 未做现场实测**。代码路径与构建清单已覆盖（HuxerUI 的
+   `platform/` 三平台实现、自启目录按平台分支），但本记录现场只在 Linux 上跑过
+   `mcpp build` 与截图。CI 覆盖范围见 [run 52968198531](https://github.com/gale-labs/gale/actions/runs/52968198531)（`355080d`）：
+   Linux 与 Windows x86_64 构建及桌面逻辑测试（`mcpp test -p desktop`）通过；
+   真实窗口与托盘 E2E 只在 Linux 上跑；macOS CI 已暂停。
 2. **文件选择器**只在 Linux 上通过私有 portal 验证；macOS/Windows 的原生
    对话框未测。
 3. **托盘**只在实现了 `StatusNotifierWatcher` 的会话中验证。GNOME 无扩展时
