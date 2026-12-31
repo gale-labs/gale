@@ -15,6 +15,7 @@ on:
       - 'LICENSE'
       - 'NOTICE'
       - 'THIRD_PARTY_NOTICES.md'
+      - 'docs/assets/**/*.png'
   pull_request:
     branches: [main]
     paths-ignore:
@@ -27,6 +28,7 @@ on:
       - 'LICENSE'
       - 'NOTICE'
       - 'THIRD_PARTY_NOTICES.md'
+      - 'docs/assets/**/*.png'
   workflow_dispatch:
 
 concurrency:
@@ -106,12 +108,14 @@ jobs:
             ~/.mcpp/registry
             ~/.mcpp/build-cache
             ~/.mcpp/cache
+            ~/.mcpp/provisioned
             ~/.mcpp/xpkgs
             ~/.mcpp/git
             ~/.mcpp/indices
-          key: mcpp-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock', 'build-support/**') }}
+            .mcpp/.xlings
+          key: mcpp-v5-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock', 'build-support/**') }}
           restore-keys: |
-            mcpp-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-
+            mcpp-v5-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-
 
       # Object files, module PCMs and linked images, so a run that changes only
       # sources rebuilds those sources instead of HuxerUI's 324 translation
@@ -127,11 +131,13 @@ jobs:
         id: build-tree
         uses: actions/cache/restore@v4
         with:
-          path: target
-          key: target-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock', '**/build.mcpp', 'build-support/**') }}-${{ hashFiles('shared/**', 'core/src/**', 'cli/src/**', 'desktop/src/**', 'desktop/assets/**', 'desktop/zlib-symbols.map', 'core/tests/**/*.cpp', 'core/tests/**/*.h', 'cli/tests/**/*.cpp', 'desktop/tests/**/*.cpp') }}
+          path: |
+            target
+            desktop/target
+          key: target-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock', '**/build.mcpp', 'build-support/**') }}-${{ hashFiles('shared/**', 'core/src/**', 'cli/src/**', 'desktop/src/**', 'desktop/assets/**', 'desktop/zlib-symbols.map', 'core/tests/**/*.cpp', 'core/tests/**/*.h', 'cli/tests/**/*.cpp', 'desktop/tests/**/*.cpp') }}
           restore-keys: |
-            target-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock', '**/build.mcpp', 'build-support/**') }}
-            target-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-
+            target-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-${{ hashFiles('mcpp.toml', '**/mcpp.toml', '**/mcpp.lock', '**/build.mcpp', 'build-support/**') }}
+            target-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.mcpp-info.outputs.version }}-
 
       # ninja decides staleness by mtime, and `actions/checkout` stamps every
       # file with the checkout time — newer than anything the restored tree
@@ -201,9 +207,11 @@ jobs:
             ~/.mcpp/registry
             ~/.mcpp/build-cache
             ~/.mcpp/cache
+            ~/.mcpp/provisioned
             ~/.mcpp/xpkgs
             ~/.mcpp/git
             ~/.mcpp/indices
+            .mcpp/.xlings
           key: ${{ steps.toolchain-cache.outputs.cache-primary-key }}
 
       - name: Test packaging helpers
@@ -317,20 +325,26 @@ jobs:
           wait "$serve_pid" 2>/dev/null || true
 
       - name: Test core
-        run: mcpp test -p core
+        run: mcpp test -p core --no-programs
 
       - name: Test cli
-        run: mcpp test -p cli
+        run: |
+          bin="$(python3 scripts/find_program.py)"
+          MCPP_BIN_GALE="$bin" mcpp test -p cli --no-programs
 
       - name: Test desktop logic
-        run: mcpp test -p desktop
+        run: |
+          desktop_bin="$(python3 scripts/find_program.py --member desktop --name gale-desktop)"
+          MCPP_BIN_GALE_DESKTOP="$desktop_bin" mcpp test -p desktop --no-programs
 
       # Keep the successful build even if a later test or smoke check fails.
       - name: Save build tree
         if: ${{ !cancelled() && steps.workspace-build.outcome == 'success' && steps.build-tree.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
-          path: target
+          path: |
+            target
+            desktop/target
           key: ${{ steps.build-tree.outputs.cache-primary-key }}
 
       - name: CLI harness merge smoke test
