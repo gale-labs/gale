@@ -646,9 +646,13 @@ def frame_value(display, *, region=None):
     return float(out.stdout.decode().strip())
 
 
+# Heading region; also used to detect the config dialog's dim overlay.
+TITLE_REGION = (245, 22, 185, 38)
+
+
 def title_pixels(display):
     """Capture the heading, which can change without changing its mean brightness."""
-    x, y, width, height = 245, 22, 185, 38
+    x, y, width, height = TITLE_REGION
     snap = _xget_bgrx(display)
     if snap is not None:
         stride = snap[0] * 4
@@ -1605,10 +1609,11 @@ def main():
                 assert_no_fallback_paint(display, f"{theme} {name}")
                 if shots:
                     screenshot(display, os.path.join(shots, f"theme-{theme}-{name}.png"))
-            before_dialog = frame_value(display)
+            # The modal dims the fixed heading; measure that region, not the whole window.
+            before_dialog = frame_value(display, region=TITLE_REGION)
             x11.click(798, 41)
             deadline = time.monotonic() + 20
-            while abs(frame_value(display) - before_dialog) < 200:
+            while frame_value(display, region=TITLE_REGION) > before_dialog - 200:
                 if time.monotonic() >= deadline:
                     raise AssertionError(f"{theme} config dialog did not paint")
                 time.sleep(0.3)
@@ -1616,15 +1621,16 @@ def main():
             assert_no_fallback_paint(display, f"{theme} config dialog")
             if shots:
                 screenshot(display, os.path.join(shots, f"theme-{theme}-dialog.png"))
-            modal_value = frame_value(display)
             for _ in range(3):
                 x11.click(782, 555)              # Explicit Cancel; Escape does not close this dialog
                 deadline = time.monotonic() + 6.0
-                while abs(frame_value(display) - modal_value) < 200 and time.monotonic() < deadline:
+                while abs(frame_value(display, region=TITLE_REGION) - before_dialog) > 200 \
+                        and time.monotonic() < deadline:
                     time.sleep(0.2)
-                if abs(frame_value(display) - modal_value) >= 200:
+                if abs(frame_value(display, region=TITLE_REGION) - before_dialog) <= 200:
                     break
-            assert abs(frame_value(display) - modal_value) >= 200, f"{theme} config dialog did not close"
+            assert abs(frame_value(display, region=TITLE_REGION) - before_dialog) <= 200, \
+                f"{theme} config dialog did not close"
             settle(display)
 
         # 14. A gateway that stops answering is reported, not silently blank —
