@@ -174,7 +174,7 @@ def main():
                     }), encoding='utf-8')
                     bench_reply = subprocess.run(
                         [str(binary), '--config', str(bench_cfg), '--json', 'bench', '--model', 'm', '--runs', '4'],
-                        env=env, capture_output=True, text=True, timeout=20,
+                        env=env, capture_output=True, text=True, encoding='utf-8', timeout=20,
                     )
                     assert bench_reply.returncode == 0, (bench_reply.returncode, bench_reply.stderr, bench_reply.stdout)
                     assert 'costs money' in bench_reply.stderr, bench_reply.stderr
@@ -188,7 +188,7 @@ def main():
                     calls['n'] = 0
                     html_reply = subprocess.run(
                         [str(binary), '--config', str(bench_cfg), '--json', 'bench', '--model', 'm', '--runs', '1'],
-                        env=env, capture_output=True, text=True, timeout=20,
+                        env=env, capture_output=True, text=True, encoding='utf-8', timeout=20,
                     )
                     assert html_reply.returncode == 1, (html_reply.returncode, html_reply.stdout)
                     html_doc = json.loads(html_reply.stdout)
@@ -240,7 +240,7 @@ def main():
                     # and each costs $0.02 vs $0.03 per successful request; p_bad fails.
                     human_reply = subprocess.run(
                         [str(binary), '--config', str(price_cfg), '--no-color', 'bench', '--model', 'm-alias', '--runs', '3'],
-                        env=env, capture_output=True, text=True, timeout=20,
+                        env=env, capture_output=True, text=True, encoding='utf-8', timeout=20,
                     )
                     assert human_reply.returncode == 0, (human_reply.returncode, human_reply.stdout, human_reply.stderr)
                     assert 'cheapest here: p_bulk → real-m ($0.0200/successful request)' in human_reply.stdout, human_reply.stdout
@@ -257,7 +257,7 @@ def main():
                     }), encoding='utf-8')
                     fail_reply = subprocess.run(
                         [str(binary), '--config', str(fail_cfg), '--json', 'bench', '--model', 'm', '--runs', '1'],
-                        env=env, capture_output=True, text=True, timeout=20,
+                        env=env, capture_output=True, text=True, encoding='utf-8', timeout=20,
                     )
                     assert fail_reply.returncode == 1, (fail_reply.returncode, fail_reply.stdout, fail_reply.stderr)
                 finally:
