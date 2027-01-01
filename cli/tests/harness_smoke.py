@@ -29,7 +29,7 @@ def main():
         def run(client, model="deepseek-flash", extra=(), expected=0):
             result = subprocess.run([str(gale), "--config", str(config), "--json", "harness", client,
                                      "--model", model, *extra], env=env, capture_output=True,
-                                    text=True, check=False)
+                                    text=True, encoding="utf-8", check=False)
             assert result.returncode == expected, (result.stdout, result.stderr)
             assert "must-not-be-written" not in result.stdout + result.stderr
             return json.loads(result.stdout) if expected == 0 else result
@@ -160,7 +160,7 @@ def main():
                                                  "system": "Be terse", "messages": [{"role": "user", "content": "hi"}]}))
             out = subprocess.run([str(gale), "--config", str(replay_cfg), "replay", "--file", str(anthropic_req),
                                   "--provider", "openai-stub", "--show", "--json"],
-                                 env=env, capture_output=True, text=True, check=True)
+                                 env=env, capture_output=True, text=True, encoding="utf-8", check=True)
             parsed = json.loads(out.stdout)
             assert parsed["protocol"] == "anthropic" and parsed["status"] == 200
             assert json.loads(parsed["body"])["type"] == "message"
@@ -172,14 +172,14 @@ def main():
                                                  "messages": [{"role": "user", "content": "hi"}]}))
             out_chat = subprocess.run([str(gale), "--config", str(replay_cfg), "replay", "--file", str(chat_with_max),
                                        "--provider", "openai-stub", "--show", "--json"],
-                                      env=env, capture_output=True, text=True, check=True)
+                                      env=env, capture_output=True, text=True, encoding="utf-8", check=True)
             assert json.loads(out_chat.stdout)["protocol"] == "chat"
 
             gemini_req = root / "gemini.json"
             gemini_req.write_text(json.dumps({"contents": [{"role": "user", "parts": [{"text": "ping"}]}]}))
             out_gem = subprocess.run([str(gale), "--config", str(replay_cfg), "replay", "--file", str(gemini_req),
                                       "--provider", "gemini-stub", "--model", "gemini-2.5-flash", "--show", "--json"],
-                                     env=env, capture_output=True, text=True, check=True)
+                                     env=env, capture_output=True, text=True, encoding="utf-8", check=True)
             parsed_gem = json.loads(out_gem.stdout)
             assert parsed_gem["protocol"] == "gemini" and parsed_gem["status"] == 200
             assert seen_paths[-1].endswith("/v1beta/models/gemini-2.5-flash:generateContent")

@@ -109,19 +109,7 @@ const char *metricValue(const PageData &page, std::string_view label) {
     return "<missing>";
 }
 
-} // namespace
-
-int main() {
-    // `tr()` resolves the language once per process, and this machine's LANG is
-    // zh_CN: pin English here so the expected strings below are the literal
-    // ones. The Chinese table is covered by the same `Label` values, which the
-    // compiler checks for presence.
-#ifdef _WIN32
-    _putenv_s("GALE_LANG", "en");
-#else
-    ::setenv("GALE_LANG", "en", 1);
-#endif
-
+void testProvidersAndParsing() {
     LR_GROUP("new relay defaults use only the URL host");
     {
         Provider existing;
@@ -217,7 +205,7 @@ int main() {
         LR_CHECK_EQ(o.bytes_out, std::uint64_t{5242880});
         LR_CHECK_EQ(o.tokens_prompt, std::uint64_t{40000});
         LR_CHECK_EQ(o.tokens_completion, std::uint64_t{12000});
-        LR_CHECK_EQ(o.cost_usd, 1.2345);
+        LR_CHECK(lr_test::closeTo(o.cost_usd, 1.2345));
         LR_CHECK_EQ(o.breakers_open, 1);
         LR_CHECK_EQ(o.cache_hits, std::uint64_t{700});
         LR_CHECK_EQ(o.cache_entries, std::uint64_t{12});
@@ -230,7 +218,7 @@ int main() {
         // Busiest first, whatever order the server sent.
         LR_CHECK_EQ(o.models[0].model, std::string{"claude-sonnet-4"});
         LR_CHECK_EQ(o.models[0].requests, std::uint64_t{40});
-        LR_CHECK_EQ(o.models[0].latency_ms_avg, 220.0);
+        LR_CHECK(lr_test::closeTo(o.models[0].latency_ms_avg, 220.0));
         LR_CHECK_MSG(o.models[0].last_used_unix == 9100.0, "last_used is read");
     }
 
@@ -518,7 +506,9 @@ int main() {
             LR_CHECK_EQ(joinPluginMapRows(maps), std::string{"c=d"});
         }
     }
+}
 
+void testSavesAndMappings() {
     // ── 8. save replies ────────────────────────────────────────────────────
     LR_GROUP("a save sends the config object, never the wrapper that carried it");
     {
@@ -645,7 +635,7 @@ int main() {
     LR_GROUP("targets order by priority, then descending weight, then declaration");
     {
         std::vector<Provider> providers(5);
-        const std::array<std::pair<const char *, int>, 5> spec{
+        const std::array<std::pair<std::string_view, int>, 5> spec{
             {{"last", 200}, {"tie-a", 1}, {"low-weight", 1}, {"tie-b", 1}, {"disabled", 0}}};
         for (std::size_t i = 0; i < spec.size(); ++i) {
             providers[i].id = spec[i].first;
@@ -896,7 +886,9 @@ int main() {
         const auto cancelled = parseLoginReply(200, R"({"status":"signed_out"})");
         LR_CHECK_EQ(cancelled.status, std::string{"signed_out"});
     }
+}
 
+void testSettingsLogsI18n() {
     // ── 16. settings ───────────────────────────────────────────────────────
     LR_GROUP("settings are read from the server block and keep their JSON type");
     {
@@ -1281,7 +1273,9 @@ int main() {
                     std::string{"未设置开机启动"});
         LR_CHECK(!std::string{tr(autostartLabel(AutostartState::Unsupported))}.empty());
     }
+}
 
+void testDraftsAndCrud() {
     // ── 24. provider add / remove / full-field edit ────────────────────────
     LR_GROUP("a provider draft round-trips through the editor unchanged");
     {
@@ -1340,8 +1334,8 @@ int main() {
         LR_CHECK_EQ(document["connect_timeout_sec"].get<int>(), 5);
         LR_CHECK_EQ(document["max_concurrent"].get<int>(), 8);
         LR_CHECK_EQ(document["requests_per_minute"].get<int>(), 120);
-        LR_CHECK_EQ(document["price_in_per_million"].get<double>(), 3.5);
-        LR_CHECK_EQ(document["price_out_per_million"].get<double>(), 7.25);
+        LR_CHECK(lr_test::closeTo(document["price_in_per_million"].get<double>(), 3.5));
+        LR_CHECK(lr_test::closeTo(document["price_out_per_million"].get<double>(), 7.25));
         LR_CHECK_EQ(document["note"].get<std::string>(), std::string{"primary relay"});
         LR_CHECK_EQ(document["chat_path"].get<std::string>(), std::string{"/v1/messages"});
         // The id is not editable: it is what the server matches a stored secret
@@ -1608,7 +1602,9 @@ int main() {
         const CacheReply broken = parseCacheReply(200, "not json");
         LR_CHECK_MSG(!broken.ok, "a body that is not JSON is not a success");
     }
+}
 
+void testPluginsImportAndMarket() {
     LR_GROUP("a plugin install request carries the files, never a path");
     {
         const std::string body = pluginInstallRequest(
@@ -2034,7 +2030,9 @@ int main() {
             }
         }
     }
+}
 
+void testTransformsSchemasAndHelpers() {
     LR_GROUP("2D transform decomposition avoids GTK Cairo matrix fallback while preserving 3D");
     {
         using lrdesktop::gtkfix::Matrix2D;
@@ -2450,5 +2448,26 @@ int main() {
         auth_page.status = 401;
         LR_CHECK(shouldPauseOverviewPoll(auth_page));
     }
+}
+
+} // namespace
+
+int main() {
+    // `tr()` resolves the language once per process, and this machine's LANG is
+    // zh_CN: pin English here so the expected strings below are the literal
+    // ones. The Chinese table is covered by the same `Label` values, which the
+    // compiler checks for presence.
+#ifdef _WIN32
+    _putenv_s("GALE_LANG", "en");
+#else
+    ::setenv("GALE_LANG", "en", 1);
+#endif
+
+    testProvidersAndParsing();
+    testSavesAndMappings();
+    testSettingsLogsI18n();
+    testDraftsAndCrud();
+    testPluginsImportAndMarket();
+    testTransformsSchemasAndHelpers();
     return LR_SUMMARY("desktop console logic");
 }
