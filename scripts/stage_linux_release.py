@@ -67,6 +67,19 @@ def gccRuntime(libc: Path):
     return found[-1].resolve(strict=True) if found else None
 
 
+def stripOptions(name: str):
+    """Strip options for a staged shared library; libc and the loader are left alone."""
+    if name in ('libc.so.6', 'ld-linux-x86-64.so.2'):
+        return []
+    return ['--strip-debug']
+
+
+def strip(path: Path, options):
+    """Strip a staged copy only; never touch the source build output."""
+    if options:
+        run('strip', *options, str(path))
+
+
 def relocate(binary: Path, rpath: str):
     if not patch_file(str(binary)):
         raise RuntimeError(f'could not relocate interpreter: {binary}')
@@ -105,6 +118,10 @@ def stage(cli: Path, desktop: Path, output: Path):
                                             for parent in source.parents if parent.name == 'xpkgs'),
                                            'workspace-built'),
                            'sha256_before_relocation': hashlib.sha256(source.read_bytes()).hexdigest()})
+        # Only debug info is removed from shared libraries: libc and the loader
+        # must stay byte-for-byte usable, and runtime libraries are not ours to
+        # shrink beyond debug sections.
+        strip(target, stripOptions(name))
         if name != 'ld-linux-x86-64.so.2':
             run('patchelf', '--set-rpath', '$ORIGIN', str(target))
         needed = run('patchelf', '--print-needed', str(target)).splitlines()
@@ -115,6 +132,7 @@ def stage(cli: Path, desktop: Path, output: Path):
                                 (desktop, 'lib/desktop/gale-desktop.bin', '$ORIGIN')]:
         target = output / name
         shutil.copy2(source, target)
+        strip(target, ['--strip-unneeded'])
         target.chmod(0o755)
         relocate(target, rpath)
         # Resolve using ONLY the relocatable search paths, not old registry

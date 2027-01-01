@@ -76,7 +76,7 @@ For manual installation, head over to the [GitHub Releases](https://github.com/g
 |---|---|---|
 | **macOS** | `gale-<version>-macos-arm64-app.zip` | A `.app` bundle: unzip, drag to Applications, double-click. Gets its own Dock icon and Gatekeeper identity |
 | **Windows** | `gale-<version>-windows-x86_64-setup.exe` | An installer: installs to `Program Files`, adds Start-menu entries, uninstalls from Apps & features |
-| **Linux** | `gale-<version>-linux-x86_64.tar.gz` | Contains `gale` (command line), the `gale-desktop` launcher, its private loader/libc closure, and a `gale.desktop.in` menu-entry template. Run `./gale-desktop` directly, or write a menu entry from the template (no AppImage) |
+| **Linux** | Prefer `gale-<version>-linux-x86_64.tar.xz` (if provided); `gale-<version>-linux-x86_64.tar.gz` and legacy download names stay available for compatibility | Contains `gale` (command line), the `gale-desktop` launcher, its private loader/libc closure, and a `gale.desktop.in` menu-entry template. Run `./gale-desktop` directly, or write a menu entry from the template (no AppImage) |
 
 The macOS and Windows install forms install the **desktop app** (tray icon with an embedded gateway). The Linux archive ships the same app but no installer to write the menu entry for you — which is why Option A is the recommended path. The bare `gale` binary inside the archive is what the container image and `--cli-only` consume.
 

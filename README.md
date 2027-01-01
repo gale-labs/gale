@@ -55,7 +55,7 @@
 |---|---|
 | macOS (Apple Silicon, 14+) | `gale-<版本>-macos-arm64-app.zip` |
 | Windows (x86_64) | `gale-<版本>-windows-x86_64-setup.exe` |
-| Linux (x86_64) | `gale-<版本>-linux-x86_64.tar.gz` |
+| Linux (x86_64) | 推荐 `gale-<版本>-linux-x86_64.tar.xz`（若提供）；兼容保留 `gale-<版本>-linux-x86_64.tar.gz` 与旧版下载名 |
 
 macOS 未做公证，首次打开前执行 `xattr -dr com.apple.quarantine /Applications/gale.app`。
 Linux 归档要整目录保留（`gale-desktop` 依赖 `lib/desktop/` 下的 loader 与共享库），CLI 要求 glibc 2.38+，托盘需要 StatusNotifierWatcher；没有托盘时关窗即退出进程。

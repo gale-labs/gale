@@ -266,7 +266,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq patchelf
+          sudo apt-get install -y -qq patchelf binutils xz-utils
 
       - name: Stage corresponding GNU and GLib runtime source
         if: runner.os == 'Linux'
@@ -333,6 +333,9 @@ jobs:
             (cd staging && 7z a -tzip "../dist-release/$package.zip" "$package")
           else
             (cd staging && tar -czf "../dist-release/$package.tar.gz" "$package")
+            if [ "$RUNNER_OS" = "Linux" ]; then
+              (cd staging && XZ_OPT=-9 tar -cJf "../dist-release/$package.tar.xz" "$package")
+            fi
           fi
           # install.sh asks for an unversioned name so `latest` needs no
           # version lookup. The versioned archive stays: that is what a person

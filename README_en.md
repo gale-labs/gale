@@ -55,7 +55,7 @@ Point clients, editor extensions or SDKs that support a custom API address and a
 |---|---|
 | macOS (Apple Silicon, 14+) | `gale-<version>-macos-arm64-app.zip` |
 | Windows (x86_64) | `gale-<version>-windows-x86_64-setup.exe` |
-| Linux (x86_64) | `gale-<version>-linux-x86_64.tar.gz` |
+| Linux (x86_64) | Prefer `gale-<version>-linux-x86_64.tar.xz` (if provided); `gale-<version>-linux-x86_64.tar.gz` and legacy download names stay available for compatibility |
 
 macOS builds are not notarized; run `xattr -dr com.apple.quarantine /Applications/gale.app` once before the first launch. On Linux keep the whole extracted directory (`gale-desktop` uses the loader and shared libraries under `lib/desktop/`); the CLI requires glibc 2.38+, and the tray needs a StatusNotifierWatcher — with no tray, closing the window exits the process.
 

@@ -29,6 +29,10 @@ CLI11 = { workspace = true }
 [target.x86_64-linux-gnu]
 sysroot = "xim:glibc@2.39"
 
+# Drop unreachable sections and fold identical ones; -O2 stays the default.
+[target.'cfg(os = "linux")'.build]
+ldflags = ["-Wl,--gc-sections,--icf=safe"]
+
 [build]
 bmi_schedule = "on"
 jobs = "auto"

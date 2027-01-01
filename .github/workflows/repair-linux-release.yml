@@ -53,7 +53,7 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq patchelf
+          sudo apt-get install -y -qq patchelf binutils xz-utils
           package="gale-${VERSION}-linux-x86_64"
           python3 scripts/stage_linux_release.py \
             --cli "$(python3 scripts/find_program.py)" \
@@ -69,6 +69,7 @@ jobs:
           cp "staging/$package/gale" "dist-release/gale-${VERSION}-linux-x86_64"
           cp "staging/$package/gale" dist-release/gale-linux-x86_64
           (cd staging && tar -czf "../dist-release/$package.tar.gz" "$package")
+          (cd staging && XZ_OPT=-9 tar -cJf "../dist-release/$package.tar.xz" "$package")
           (cd dist-release && for file in *; do sha256sum "$file" > "$file.sha256"; done)
       - name: Upload repaired Linux assets only
         env:

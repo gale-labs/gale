@@ -52,6 +52,59 @@ class ReleaseTools(unittest.TestCase):
             with patch.object(helper, 'run', commands), patch.object(Path, 'resolve', resolve):
                 self.assertEqual(helper.closure(root / 'program')['ld-linux-x86-64.so.2'], loader.resolve())
 
+    def test_staged_linux_copies_are_stripped_before_relocation(self):
+        helper = module('stage_linux_release')
+        self.assertEqual(helper.stripOptions('libc.so.6'), [])
+        self.assertEqual(helper.stripOptions('ld-linux-x86-64.so.2'), [])
+        self.assertEqual(helper.stripOptions('libglib-2.0.so.0'), ['--strip-debug'])
+        calls = []
+        def fake_run(*args):
+            calls.append(args)
+            if args[:2] == ('patchelf', '--print-interpreter'):
+                return '/lib64/ld-linux-x86-64.so.2'
+            return ''
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cli = root / 'cli'
+            desktop = root / 'desktop'
+            for path in (cli, desktop):
+                path.write_text('fixture')
+                path.chmod(0o755)
+            libc = root / 'libc.so.6'
+            libc.write_text('fixture')
+            loader = root / 'ld-linux-x86-64.so.2'
+            loader.write_text('fixture')
+            lib = root / 'libglib-2.0.so.0'
+            lib.write_text('fixture')
+            resources = root / 'desktop.resources/huxerui'
+            resources.mkdir(parents=True)
+            (resources / 'resources.bin').write_text('fixture')
+            libraries = {'libc.so.6': libc, 'ld-linux-x86-64.so.2': loader,
+                         'libglib-2.0.so.0': lib}
+            output = root / 'out'
+            with patch.object(helper, 'closure', return_value=libraries), \
+                 patch.object(helper, 'run', side_effect=fake_run), \
+                 patch.object(helper, 'patch_file', return_value=True), \
+                 patch.object(helper.subprocess, 'check_output', return_value=''), \
+                 patch.object(helper.subprocess, 'run'):
+                helper.stage(cli, desktop, output)
+            def index(entry):
+                return calls.index(entry)
+            glib_copy = output / 'lib/desktop/libglib-2.0.so.0'
+            self.assertIn(('strip', '--strip-debug', str(glib_copy)), calls)
+            self.assertNotIn(('strip', '--strip-debug', str(output / 'lib/desktop/libc.so.6')), calls)
+            self.assertNotIn(('strip', '--strip-debug', str(output / 'lib/desktop/ld-linux-x86-64.so.2')), calls)
+            for name in ('gale', 'lib/desktop/gale-desktop.bin'):
+                target = output / name
+                self.assertIn(('strip', '--strip-unneeded', str(target)), calls)
+                self.assertLess(index(('strip', '--strip-unneeded', str(target))),
+                                index(('patchelf', '--set-rpath', '$ORIGIN', str(target))))
+            # Provenance still describes the source payload, not the stripped copy.
+            provenance = json.loads((output / 'RUNTIME-LIBRARIES.json').read_text())
+            self.assertEqual({entry['name'] for entry in provenance},
+                             {'libc.so.6', 'ld-linux-x86-64.so.2', 'libglib-2.0.so.0'})
+            self.assertTrue(all('sha256_before_relocation' in entry for entry in provenance))
+
     def test_linux_installer_installs_the_desktop_app_and_a_menu_entry(self):
         # The Linux tarball has no installer of its own, so install.sh is the
         # only thing that turns it into something a person can launch from the

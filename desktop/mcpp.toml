@@ -63,4 +63,5 @@ include_dirs = ["src", "../core/tests"]
 # Linux executable and tests. mcpp resolves -L. against this member, and
 # ld.lld also searches -L directories for the version script.
 [target.'cfg(os = "linux")'.build]
-ldflags = ["-L.", "-Wl,--version-script=zlib-symbols.map"]
+# Drop unreachable sections and fold identical ones; -O2 stays the default.
+ldflags = ["-L.", "-Wl,--version-script=zlib-symbols.map", "-Wl,--gc-sections,--icf=safe"]

@@ -51,7 +51,10 @@ python3 scripts/stage_licenses.py --output staging/package/licenses \
   --runtime-sources staging/linux-runtime-sources.tar.xz
 ```
 
-- Requires `ldd` and `patchelf` on the Linux build host.
+- Requires `ldd`, `patchelf`, `strip` (binutils) and `xz` on the Linux build host.
+- Linux releases ship both `gale-<version>-linux-x86_64.tar.gz` and
+  `gale-<version>-linux-x86_64.tar.xz` (`XZ_OPT=-9 tar -cJf`); checksums cover
+  both archive formats.
 - Only **staged copies** are relocated; build and installed programs are untouched.
 - The CLI uses system glibc. The x86-64 CLI currently requires glibc **2.38+**;
   do not advertise compatibility with older distributions without building and

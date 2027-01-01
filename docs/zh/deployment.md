@@ -76,7 +76,7 @@ Linux 上脚本装的是**整包**：`PREFIX/bin/gale`（命令行）+ `PREFIX/l
 |---|---|---|
 | **macOS** | `gale-<版本>-macos-arm64-app.zip` | `.app` 应用包，解压后拖进「应用程序」即可。双击启动，有独立的 Dock 图标与 Gatekeeper 身份 |
 | **Windows** | `gale-<版本>-windows-x86_64-setup.exe` | 安装程序。装到 `Program Files`、生成开始菜单项、可在「应用和功能」里卸载 |
-| **Linux** | `gale-<版本>-linux-x86_64.tar.gz` | 归档内含 `gale`（命令行）、`gale-desktop`（桌面应用启动器）、私有 loader/libc 闭包和 `gale.desktop.in` 菜单项模板。解压后直接运行 `./gale-desktop`，或照 `gale.desktop.in` 里的 `@EXEC@` 自己写菜单项（AppImage 不再提供） |
+| **Linux** | 推荐 `gale-<版本>-linux-x86_64.tar.xz`（若提供）；兼容保留 `gale-<版本>-linux-x86_64.tar.gz` 与旧版下载名 | 归档内含 `gale`（命令行）、`gale-desktop`（桌面应用启动器）、私有 loader/libc 闭包和 `gale.desktop.in` 菜单项模板。解压后直接运行 `./gale-desktop`，或照 `gale.desktop.in` 里的 `@EXEC@` 自己写菜单项（AppImage 不再提供） |
 
 macOS 与 Windows 的安装形态装的是**桌面应用**（原生窗口 + 托盘 + 进程内网关）。Linux 归档同样包含桌面应用，只是没有安装器替你写菜单项——所以推荐用方式 A 的脚本。归档里的裸 `gale` 二进制供容器镜像和 `--cli-only` 使用。
 
