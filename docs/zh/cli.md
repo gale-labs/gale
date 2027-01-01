@@ -381,3 +381,5 @@ Pi 和 OpenCode 的 `--all-models` 与 `--model` 二选一。CLI 读取当前 Ga
 Pi 在 `models.json` 中保留已有模型并加入 `gale/<模型 ID>`，OpenCode 在模型选择器中加入同名目标。Codex 把 Gale 设为当前中转站并选择指定模型。Claude Code 更新网关地址和默认模型，并启用网关模型发现。用 `--file` 指定其他配置文件，或用 `--dry-run` 先检查。支持 OpenCode 的 JSONC 文件，已含 v1 `provider` 的配置会沿用 v1，创建 v1 文件可传 `--legacy`。
 
 现有文件会先备份。写回可能整理格式或去掉注释，原文保存在备份中。启用网关鉴权时，在客户端环境中设置 `GALE_API_KEY`。Claude Code 使用 `ANTHROPIC_AUTH_TOKEN`，请确保它是 Gale 的密钥，且没有同时设置其他 Anthropic 凭据。命令不会写入真实密钥。
+
+如果只想临时接入，可在桌面端的**客户端接入**卡片切换 OpenAI、Claude Code 或 cURL，复制地址或示例，不改客户端文件。启用鉴权时，先在当前终端设置 `GALE_API_KEY`；Claude Code 示例会用它设置 `ANTHROPIC_AUTH_TOKEN`。没有具体路由时，将示例中的 `MODEL_ID` 换成实际模型名。

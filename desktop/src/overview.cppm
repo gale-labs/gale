@@ -787,19 +787,18 @@ View HarnessConfigCard(const Overview &overview, State<std::string> key, State<b
 
 namespace {
 [[huxerui::composable]]
-View QuickConnectCard(const Overview &overview, State<bool> harness_open) {
+View QuickConnectCard(const Overview &overview, State<bool> harness_open, bool authenticated) {
     const ThemeSpec &theme = UseTheme();
     const auto clipboard = UseApplication().Clipboard();
     auto toast = UseToast();
     auto client_kind = UseState<std::size_t>(0);
-    const std::string url = consoleUrl(options.https, options.port, "/v1");
-    const std::string model = overview.models_available.empty()
-                                  ? std::string{"gpt-4o"}
-                                  : overview.models_available.front().id;
+    const auto models = harnessModelChoices(overview.available_models);
     const std::string kind = client_kind.Get() == 1 ? "claude"
                              : client_kind.Get() == 2 ? "curl"
                                                       : "openai";
-    const std::string snippet = clientConnectSnippet(kind, url, model);
+    const std::string url = clientConnectBase(kind, consoleUrl(options.https, options.port));
+    const std::string snippet = clientConnectSnippet(kind, url, models.empty() ? "MODEL_ID" : models.front(),
+                                                     authenticated);
     return Card(Column {
         Row {
             SectionTitle(tr({"Client setup", "客户端接入"}),
@@ -958,7 +957,7 @@ View OverviewPage(const PageData &data, State<std::string> key, State<bool> toke
                 std::move(header),
                 OnboardingCard(overview, navigate),
                 Row {
-                    QuickConnectCard(overview, harness_open).With(Grow(3)),
+                    QuickConnectCard(overview, harness_open, !key->empty()).With(Grow(3)),
                     GatewayStatusCard(overview, uptime_boost)
                         .With(Frame{.width = 268.0F}),
                 }.With(Spacing(14.0F), CrossAlign(CrossAxisAlignment::Start)),

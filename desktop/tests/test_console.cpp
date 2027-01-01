@@ -2297,6 +2297,10 @@ void testTransformsSchemasAndHelpers() {
             LR_CHECK_MSG(openai_custom.find("deepseek-chat") != std::string::npos,
                          openai_custom);
             LR_CHECK_MSG(openai_custom.find("/v1/v1") == std::string::npos, openai_custom);
+            LR_CHECK_EQ(clientConnectBase("openai", origin), std::string{"http://127.0.0.1:8787/v1"});
+            LR_CHECK_EQ(clientConnectBase("claude", origin), std::string{"http://127.0.0.1:8787"});
+            const auto authed_openai = clientConnectSnippet("openai", origin, "test", true);
+            LR_CHECK_MSG(authed_openai.contains("$GALE_API_KEY"), authed_openai);
 
             const std::string claude = clientConnectSnippet("claude", origin, "");
             LR_CHECK_MSG(claude.find("ANTHROPIC_BASE_URL=http://127.0.0.1:8787") !=
@@ -2304,6 +2308,8 @@ void testTransformsSchemasAndHelpers() {
                          claude);
             LR_CHECK_MSG(claude.find("ANTHROPIC_AUTH_TOKEN=none") != std::string::npos,
                          claude);
+            const auto authed_claude = clientConnectSnippet("claude", origin, "test", true);
+            LR_CHECK_MSG(authed_claude.contains("ANTHROPIC_AUTH_TOKEN=\"$GALE_API_KEY\""), authed_claude);
 
             const std::string curl_default = clientConnectSnippet("curl", origin, "");
             LR_CHECK_MSG(curl_default.find("curl http://127.0.0.1:8787/v1/chat/completions") !=
@@ -2312,6 +2318,15 @@ void testTransformsSchemasAndHelpers() {
             LR_CHECK_MSG(curl_default.find("\"model\":\"gpt-4o\"") != std::string::npos,
                          curl_default);
             LR_CHECK_MSG(curl_default.find("/v1/v1") == std::string::npos, curl_default);
+            LR_CHECK_MSG(!curl_default.contains("Authorization"), curl_default);
+            const std::string unusual = "team's/alias\"v1\\beta";
+            const auto authed_curl = clientConnectSnippet("curl", origin, unusual, true);
+            LR_CHECK_MSG(authed_curl.contains("Authorization: Bearer $GALE_API_KEY"), authed_curl);
+            LR_CHECK_MSG(std::ranges::count(authed_curl, '\'') == 2, authed_curl);
+            const auto payload = authed_curl.substr(authed_curl.find('\'') + 1,
+                authed_curl.rfind('\'') - authed_curl.find('\'') - 1);
+            const auto body = Json::parse(payload, nullptr, false);
+            LR_CHECK_MSG(body.is_object() && body.value("model", "") == unusual, authed_curl);
             const std::string curl_custom =
                 clientConnectSnippet("curl", origin, "gemini-2.5-flash");
             LR_CHECK_MSG(curl_custom.find("\"model\":\"gemini-2.5-flash\"") !=

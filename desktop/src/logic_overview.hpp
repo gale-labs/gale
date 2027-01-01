@@ -242,11 +242,9 @@ inline OnboardingStatus computeOnboarding(const Overview &overview) {
     return status;
 }
 
-// A copy-ready snippet for the client the operator picked. `origin_url` may be
-// either the bare origin or the `/v1` base the window displays; the snippet
-// normalizes it so the pasted URL never carries a doubled `/v1`.
-inline std::string clientConnectSnippet(std::string_view kind, std::string_view origin_url,
-                                        std::string_view model_name) {
+// Keep the copy-address action and the snippet in sync. Claude Code supplies
+// its own /v1 prefix, whereas OpenAI clients expect it in the base URL.
+inline std::string clientConnectBase(std::string_view kind, std::string_view origin_url) {
     std::string base{origin_url};
     while (!base.empty() && base.back() == '/') {
         base.pop_back();
@@ -257,19 +255,31 @@ inline std::string clientConnectSnippet(std::string_view kind, std::string_view 
             base.pop_back();
         }
     }
+    return kind == "claude" ? base : base + "/v1";
+}
+
+// Accept only an auth flag: the clipboard must never receive the gateway key.
+inline std::string clientConnectSnippet(std::string_view kind, std::string_view origin_url,
+                                        std::string_view model_name, bool authenticated = false) {
+    const auto base = clientConnectBase(kind, origin_url);
     const std::string_view model = model_name.empty() ? std::string_view{"gpt-4o"} : model_name;
     if (kind == "openai") {
-        return std::format("BASE_URL: {}/v1\nAPI_KEY:  none (or server.api_key)\nMODEL:    {}",
-                           base, model);
+        return std::format("BASE_URL: {}\nAPI_KEY:  {}\nMODEL:    {}",
+                           base, authenticated ? "$GALE_API_KEY" : "none", model);
     }
     if (kind == "claude") {
-        return std::format("export ANTHROPIC_BASE_URL={}\nexport ANTHROPIC_AUTH_TOKEN=none",
-                           base);
+        return std::format("export ANTHROPIC_BASE_URL={}\nexport ANTHROPIC_AUTH_TOKEN={}",
+                           base, authenticated ? "\"$GALE_API_KEY\"" : "none");
     }
+    // JSON quoting handles double quotes and backslashes; escape apostrophes
+    // as JSON as well so the entire payload remains one single-quoted argument.
+    auto quoted = Json(std::string{model}).dump();
+    for (auto at = quoted.find('\''); at != std::string::npos; at = quoted.find('\'', at + 6))
+        quoted.replace(at, 1, "\\u0027");
     return std::format(
-        "curl {}/v1/chat/completions \\\n  -H \"Content-Type: application/json\" \\\n"
-        "  -d '{{\"model\":\"{}\",\"messages\":[{{\"role\":\"user\",\"content\":\"Hello!\"}}]}}'",
-        base, model);
+        "curl {}/chat/completions \\\n  -H \"Content-Type: application/json\" \\\n{}"
+        "  -d '{{\"model\":{},\"messages\":[{{\"role\":\"user\",\"content\":\"Hello!\"}}]}}'",
+        base, authenticated ? "  -H \"Authorization: Bearer $GALE_API_KEY\" \\\n" : "", quoted);
 }
 
 // The width of a trend window: "24h" for hour-wide buckets, "2h" for
