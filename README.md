@@ -122,6 +122,8 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 
 ## 常用客户端与 AI 工具接入指南
 
+**Pi、Codex、Claude Code、OpenCode**：在桌面端打开 **概览 → 客户端接入 → 配置编程客户端**，选择模型，检查文件后写入。Pi 和 OpenCode 支持一次添加全部具体模型。CLI 可用 `gale harness pi --all-models --dry-run` 预览，去掉 `--dry-run` 写入。已有文件会先备份，网关密钥需在客户端环境中单独设置。详见[配置编程客户端](docs/zh/cli.md#配置编程客户端)。
+
 下表是支持自定义地址时的接入参考，不是所有客户端版本均通过实测的保证。设置了 `server.api_key` 时必须填写它；只有本地访问密钥为空时才可填任意占位符。
 
 | 客户端 / 工具 | 端点类型 | Base URL / 接口地址 | API Key 说明 |

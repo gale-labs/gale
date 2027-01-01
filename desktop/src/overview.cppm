@@ -615,8 +615,12 @@ export [[huxerui::composable]]
 View HarnessConfigCard(const Overview &overview, State<std::string> key, State<bool> open) {
     constexpr std::array<std::string_view, 4> ids{"pi", "codex", "claude", "opencode"};
     auto client = UseState<std::size_t>(0);
-    auto model = UseState(TextEditingValue::FromText(
-        overview.models_available.empty() ? "" : overview.models_available.front().id));
+    // Pin the advertised list for the dialog lifetime: a background overview
+    // refresh must not change the selection or the batch after preview.
+    auto choices = UseState(harnessModelChoices(overview.available_models));
+    auto selected = UseState<std::size_t>(0);
+    auto model = UseState(TextEditingValue::FromText(""));
+    auto all_models = UseState(false);
     auto file = UseState(TextEditingValue::FromText(gale::pathToUtf8(
         defaultHarnessPath(ids.front()))));
     auto legacy = UseState(false);
@@ -635,14 +639,19 @@ View HarnessConfigCard(const Overview &overview, State<std::string> key, State<b
     };
     const auto prepared = plan.Get();
     const auto client_id = std::string{ids[client.Get()]};
-    const auto description = client_id == "codex" || client_id == "claude"
-        ? tr({"Sets Gale and this model as the current default.", "将 Gale 和此模型设为当前默认选项。"})
-        : tr({"Adds the model to your picker and preserves the current default.",
-              "将模型加入选择列表，保留当前默认选项。"});
+    const bool multi = client_id == "pi" || client_id == "opencode";
+    const bool batch = multi && all_models.Get();
+    const bool manual = selected.Get() >= choices->size();
+    const auto current = manual ? gale::trim(model->text) : choices.Get()[selected.Get()];
+    auto labels = choices.Get();
+    labels.push_back(tr({"Enter a model ID…", "手动输入模型 ID…"}));
+    const auto description = multi
+        ? tr({"Adds models to your picker without changing the default.", "添加到模型列表，保留当前默认模型。"})
+        : tr({"Sets Gale and this model as the current default.", "将 Gale 和此模型设为当前默认选项。"});
     const auto verify = [=] {
         if (busy.Get()) return;
         clear();
-        const std::string requested = gale::trim(model->text);
+        const auto requested = batch ? choices.Get() : std::vector<std::string>{current};
         const std::string destination = gale::trim(file->text);
         const bool legacy_format = client_id == "opencode" && legacy.Get();
         busy = true;
@@ -674,11 +683,25 @@ View HarnessConfigCard(const Overview &overview, State<std::string> key, State<b
             client = choice;
             file = TextEditingValue::FromText(gale::pathToUtf8(defaultHarnessPath(ids[choice])));
             legacy = false;
+            all_models = false;
             clear();
         }),
         Caption(description),
-        TextField(model).Label(tr({"Model ID", "模型 ID"})).With(Enabled(!busy.Get()))
-            .OnChanged([=](const TextEditingValue &value) { model = value; clear(); }),
+        choices->empty() ? View{} : View{Row {
+            batch ? Caption(tr({"All listed models, excluding wildcard routes", "导入全部具体模型，跳过通配路由"})).With(Grow())
+                  : LabeledSelect(tr({"Gale model", "Gale 模型"}),
+                        Select(labels, selected.Get(), [](const std::string &item) { return Text(item); })
+                            .With(Enabled(!busy.Get())).OnChanged([=](std::size_t index) {
+                                selected = index;
+                                clear();
+                            })).With(Grow()),
+            multi && choices->size() > 1
+                ? View{Switch(std::format("{} ({})", tr({"All models", "全部模型"}), choices->size()), batch)
+                    .With(Enabled(!busy.Get())).OnChanged([=](bool on) { all_models = on; clear(); })}
+                : View{},
+        }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center))},
+        manual && !batch ? View{TextField(model).Label(tr({"Model ID", "模型 ID"})).With(Enabled(!busy.Get()))
+            .OnChanged([=](const TextEditingValue &value) { model = value; clear(); })} : View{},
         TextField(file).Label(tr({"Client configuration file", "客户端配置文件"})).With(Enabled(!busy.Get()))
             .OnChanged([=](const TextEditingValue &value) { file = value; clear(); }),
         client_id == "opencode"
@@ -739,7 +762,7 @@ View HarnessConfigCard(const Overview &overview, State<std::string> key, State<b
             OutlinedBtn(Button(tr({"Close", "关闭"})).OnClick([=] { open = false; })),
             Spacer().With(Grow()),
             OutlinedBtn(Button(busy.Get() ? tr({"Checking…", "检查中…"}) : tr({"Check file", "检查文件"}))
-                .With(Enabled(!busy.Get() && !gale::trim(model->text).empty())).OnClick(verify)),
+                .With(Enabled(!busy.Get() && (batch || !current.empty()))).OnClick(verify)),
             TonalBtn(Button(tr({"Apply to file", "写入文件"}))
                 .With(Enabled(!busy.Get() && prepared && prepared->wouldChange()))
                 .OnClick([=] {
@@ -751,10 +774,12 @@ View HarnessConfigCard(const Overview &overview, State<std::string> key, State<b
                         error = std::string{tr(harnessConfigError(saved.error()))};
                         return;
                     }
-                    report = saved->backup.empty()
-                        ? std::string{tr({"Client file saved.", "客户端配置已保存。"})}
-                        : std::format("{} {}", tr({"Backup saved to", "备份已保存至"}),
-                                      gale::pathToUtf8(saved->backup));
+                    std::string message = tr({"Saved. Restart the client to load the settings.",
+                                              "已保存，重启客户端后生效。"});
+                    if (!saved->backup.empty())
+                        message += std::format("\n{} {}", tr({"Backup saved to", "备份已保存至"}),
+                                               gale::pathToUtf8(saved->backup));
+                    report = std::move(message);
                 }), true),
         }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
     }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)));

@@ -121,6 +121,8 @@ Receiving a response confirms that `gale` successfully routed and dispatched you
 
 ## Client & AI Tool Integration Guide
 
+**Pi, Codex, Claude Code, OpenCode**: open **Overview → Client setup → Configure CLI clients** in the desktop app, choose a model, preview the changes and apply them. Pi and OpenCode can add all concrete models at once. Preview with `gale harness pi --all-models --dry-run` or omit `--dry-run` to write. Gale backs up existing files; set the gateway key separately in the client environment. See [Configure coding harnesses](docs/en/cli.md#configure-coding-harnesses).
+
 These are integration references for clients that support custom endpoints, not a guarantee for every client version. A configured `server.api_key` must be supplied; arbitrary placeholder strings work only while that local key is empty.
 
 | Client / Tool | Endpoint Dialect | Base URL / Server Address | API Key Notes |

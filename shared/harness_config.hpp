@@ -83,8 +83,33 @@ inline std::string normalizeJsonc(std::string_view source) {
     return result;
 }
 
+inline bool concreteModel(std::string_view model) {
+    return !gale::trim(model).empty() && !model.contains('*') &&
+        std::ranges::none_of(model, [](unsigned char ch) { return ch < 0x20 || ch == 0x7f; });
+}
+
+// A wildcard can be routed, but cannot be offered as a selectable model.
+inline std::vector<std::string> modelChoices(const std::vector<std::string> &advertised) {
+    std::vector<std::string> choices;
+    std::unordered_set<std::string_view> seen;
+    for (const auto &id : advertised) {
+        if (concreteModel(id) && seen.insert(id).second) choices.push_back(id);
+    }
+    return choices;
+}
+
+struct SettingSummary {
+    std::string scope;
+    std::string key;
+    std::string value;
+    bool operator==(const SettingSummary &) const = default;
+};
+
+// Build the redacted preview alongside the merge. A batch parses and serializes
+// the file only once, and never includes client-owned values in the preview.
 inline std::string mergeJson(std::string_view client, std::string_view original, const std::string &url,
-                      const std::string &model, bool authenticated, bool legacy_opencode) {
+                             const std::vector<std::string> &requested, bool authenticated,
+                             bool legacy_opencode, std::vector<SettingSummary> &entries) {
     auto doc = original.empty() ? json::object() : client == "opencode"
         ? json::parse(normalizeJsonc(original), nullptr, false, true)
         : json::parse(original, nullptr, false);
@@ -92,17 +117,26 @@ inline std::string mergeJson(std::string_view client, std::string_view original,
     const auto existing = doc;
     if (client == "claude") {
         auto &env = objectField(doc, "env");
-        env["ANTHROPIC_BASE_URL"] = url;
-        env["ANTHROPIC_MODEL"] = model;
-        env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = model;
-        env["ANTHROPIC_DEFAULT_SONNET_MODEL"] = model;
-        env["ANTHROPIC_DEFAULT_OPUS_MODEL"] = model;
-        env["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"] = "1";
-        if (!authenticated && !env.contains("ANTHROPIC_AUTH_TOKEN") && !env.contains("ANTHROPIC_API_KEY"))
-            env["ANTHROPIC_AUTH_TOKEN"] = "gale-local";
-        else if (authenticated && env.contains("ANTHROPIC_AUTH_TOKEN") &&
-                 env["ANTHROPIC_AUTH_TOKEN"] == "gale-local")
+        const auto set = [&](const char *key, const std::string &value) {
+            env[key] = value;
+            entries.push_back({"env", key, value});
+        };
+        set("ANTHROPIC_BASE_URL", url);
+        for (const auto *key : {"ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                                "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL"})
+            set(key, requested.front());
+        set("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", "1");
+        const bool had_token = env.contains("ANTHROPIC_AUTH_TOKEN");
+        const bool had_api_key = env.contains("ANTHROPIC_API_KEY");
+        if (!authenticated && !had_token && !had_api_key) {
+            set("ANTHROPIC_AUTH_TOKEN", "gale-local");
+        } else if (authenticated && had_token && env["ANTHROPIC_AUTH_TOKEN"] == "gale-local") {
             env.erase("ANTHROPIC_AUTH_TOKEN");
+            entries.push_back({"env", "ANTHROPIC_AUTH_TOKEN", "<removed>"});
+        } else if (had_token) {
+            entries.push_back({"env", "ANTHROPIC_AUTH_TOKEN", "<preserved>"});
+        }
+        if (had_api_key) entries.push_back({"env", "ANTHROPIC_API_KEY", "<preserved>"});
     } else if (client == "pi") {
         auto &provider = objectField(objectField(doc, "providers"), "gale");
         provider["baseUrl"] = url + "/v1";
@@ -111,35 +145,55 @@ inline std::string mergeJson(std::string_view client, std::string_view original,
         if (!provider.contains("models")) provider["models"] = json::array();
         auto &models = provider.at("models");
         if (!models.is_array()) throw std::runtime_error("shape");
-        if (std::ranges::none_of(models, [&](const json &entry) {
-            return entry.is_object() && entry.contains("id") && entry["id"] == model;
-        })) {
+        entries.push_back({"providers.gale", "baseUrl", url + "/v1"});
+        entries.push_back({"providers.gale", "api", "openai-completions"});
+        entries.push_back({"providers.gale", "apiKey", authenticated ? "$GALE_API_KEY" : "gale-local"});
+        std::unordered_set<std::string> ids;
+        for (const auto &entry : models) {
+            if (entry.contains("id") && entry["id"].is_string()) ids.insert(entry["id"].get<std::string>());
+        }
+        for (const auto &model : requested) {
+            const bool added = ids.insert(model).second;
+            entries.push_back({"providers.gale", "models", model + (added ? " (<added>)" : " (<preserved>)")});
+            if (!added) continue;
             models.push_back({{"type", "chat"}, {"id", model}, {"name", model},
                 {"reasoning", false}, {"input", {"text"}}, {"contextWindow", 32000}, {"maxTokens", 4096},
                 {"cost", {{"input", 0}, {"output", 0}, {"cacheRead", 0}, {"cacheWrite", 0}}}});
         }
     } else {
         const bool legacy = legacy_opencode || (doc.contains("provider") && !doc.contains("providers"));
+        const std::string prefix = legacy ? "provider.gale" : "providers.gale";
         auto &provider = objectField(objectField(doc, legacy ? "provider" : "providers"), "gale");
         if (!provider.contains("name")) provider["name"] = "Gale";
-        auto &model_config = objectField(objectField(provider, "models"), model.c_str());
-        if (!model_config.contains("name")) model_config["name"] = model;
         if (legacy) {
             provider["npm"] = "@ai-sdk/openai-compatible";
             auto &options = objectField(provider, "options");
             options["baseURL"] = url + "/v1";
             options["apiKey"] = authenticated ? "{env:GALE_API_KEY}" : "gale-local";
+            entries.push_back({prefix, "npm", "@ai-sdk/openai-compatible"});
+            entries.push_back({prefix + ".options", "baseURL", url + "/v1"});
+            entries.push_back({prefix + ".options", "apiKey", authenticated ? "{env:GALE_API_KEY}" : "gale-local"});
         } else {
             provider["package"] = "@opencode/ai/providers/openai-compatible";
             auto &settings = objectField(provider, "settings");
             settings["baseURL"] = url + "/v1";
+            entries.push_back({prefix, "package", "@opencode/ai/providers/openai-compatible"});
+            entries.push_back({prefix + ".settings", "baseURL", url + "/v1"});
             if (authenticated) {
                 provider["env"] = {"GALE_API_KEY"};
                 settings.erase("apiKey");
+                entries.push_back({prefix, "env", "[\"GALE_API_KEY\"]"});
             } else {
                 provider.erase("env");
                 settings["apiKey"] = "gale-local";
+                entries.push_back({prefix + ".settings", "apiKey", "gale-local"});
             }
+        }
+        auto &models = objectField(provider, "models");
+        for (const auto &model : requested) {
+            entries.push_back({prefix + ".models", model, models.contains(model) ? "<preserved>" : "<added>"});
+            auto &model_config = objectField(models, model.c_str());
+            if (!model_config.contains("name")) model_config["name"] = model;
         }
     }
     if (existing == doc) return std::string{original};
@@ -147,8 +201,10 @@ inline std::string mergeJson(std::string_view client, std::string_view original,
 }
 
 inline std::string mergeCodex(std::string_view original, const std::string &url,
-                       const std::string &model, bool authenticated) {
+                              const std::string &model, bool authenticated,
+                              std::vector<SettingSummary> &entries) {
     auto doc = toml::parse(original);
+    const auto existing = doc;
     if (!doc.contains("model_providers")) doc.insert("model_providers", toml::table{});
     auto *providers = doc["model_providers"].as_table();
     if (!providers) throw std::runtime_error("shape");
@@ -163,95 +219,15 @@ inline std::string mergeCodex(std::string_view original, const std::string &url,
     else provider->erase("env_key");
     doc.insert_or_assign("model_provider", "gale");
     doc.insert_or_assign("model", model);
+    entries = {{"root", "model_provider", "gale"}, {"root", "model", model},
+               {"model_providers.gale", "name", "Gale"}, {"model_providers.gale", "base_url", url + "/v1"},
+               {"model_providers.gale", "wire_api", "responses"},
+               {"model_providers.gale", "requires_openai_auth", "false"},
+               {"model_providers.gale", "env_key", authenticated ? "GALE_API_KEY" : "<removed>"}};
+    if (existing == doc) return std::string{original};
     std::ostringstream out;
     out << doc << '\n';
     return out.str();
-}
-
-struct SettingSummary {
-    std::string scope;
-    std::string key;
-    std::string value;
-    bool operator==(const SettingSummary &) const = default;
-};
-
-inline std::vector<SettingSummary> summarizeHarnessChanges(
-    std::string_view client, std::string_view original, const std::string &url,
-    const std::string &model, bool authenticated, bool legacy_opencode) {
-    std::vector<SettingSummary> entries;
-    const auto parseDoc = [&](std::string_view raw) {
-        if (raw.empty()) return json::object();
-        const auto text = client == "opencode" ? normalizeJsonc(raw) : std::string{raw};
-        auto parsed = json::parse(text, nullptr, false, client == "opencode");
-        return parsed.is_object() ? std::move(parsed) : json::object();
-    };
-    if (client == "claude") {
-        const auto prev = parseDoc(original);
-        const auto prev_env = prev.contains("env") && prev["env"].is_object() ? prev["env"] : json::object();
-        entries.push_back({"env", "ANTHROPIC_BASE_URL", url});
-        entries.push_back({"env", "ANTHROPIC_MODEL", model});
-        entries.push_back({"env", "ANTHROPIC_DEFAULT_HAIKU_MODEL", model});
-        entries.push_back({"env", "ANTHROPIC_DEFAULT_SONNET_MODEL", model});
-        entries.push_back({"env", "ANTHROPIC_DEFAULT_OPUS_MODEL", model});
-        entries.push_back({"env", "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", "1"});
-        const bool had_token = prev_env.contains("ANTHROPIC_AUTH_TOKEN");
-        const bool had_api_key = prev_env.contains("ANTHROPIC_API_KEY");
-        if (!authenticated && !had_token && !had_api_key) {
-            entries.push_back({"env", "ANTHROPIC_AUTH_TOKEN", "gale-local"});
-        } else if (authenticated && had_token && prev_env["ANTHROPIC_AUTH_TOKEN"] == "gale-local") {
-            entries.push_back({"env", "ANTHROPIC_AUTH_TOKEN", "<removed>"});
-        } else if (had_token || had_api_key) {
-            entries.push_back({"env", had_token ? "ANTHROPIC_AUTH_TOKEN" : "ANTHROPIC_API_KEY", "<preserved>"});
-        }
-    } else if (client == "pi") {
-        const auto prev = parseDoc(original);
-        bool had_model = false;
-        if (prev.contains("providers") && prev["providers"].is_object() &&
-            prev["providers"].contains("gale") && prev["providers"]["gale"].is_object() &&
-            prev["providers"]["gale"].contains("models") && prev["providers"]["gale"]["models"].is_array()) {
-            had_model = std::ranges::any_of(prev["providers"]["gale"]["models"], [&](const json &item) {
-                return item.is_object() && item.contains("id") && item["id"] == model;
-            });
-        }
-        entries.push_back({"providers.gale", "baseUrl", url + "/v1"});
-        entries.push_back({"providers.gale", "api", "openai-completions"});
-        entries.push_back({"providers.gale", "apiKey", authenticated ? "$GALE_API_KEY" : "gale-local"});
-        entries.push_back({"providers.gale", "models", had_model ? model + " (<preserved>)" : model + " (<added>)"});
-    } else if (client == "codex") {
-        entries.push_back({"root", "model_provider", "gale"});
-        entries.push_back({"root", "model", model});
-        entries.push_back({"model_providers.gale", "name", "Gale"});
-        entries.push_back({"model_providers.gale", "base_url", url + "/v1"});
-        entries.push_back({"model_providers.gale", "wire_api", "responses"});
-        entries.push_back({"model_providers.gale", "requires_openai_auth", "false"});
-        entries.push_back({"model_providers.gale", "env_key", authenticated ? "GALE_API_KEY" : "<removed>"});
-    } else {
-        const auto prev = parseDoc(original);
-        const bool legacy = legacy_opencode || (prev.contains("provider") && !prev.contains("providers"));
-        const std::string prefix = legacy ? "provider.gale" : "providers.gale";
-        bool had_model = false;
-        const std::string root_key = legacy ? "provider" : "providers";
-        if (prev.contains(root_key) && prev[root_key].is_object() &&
-            prev[root_key].contains("gale") && prev[root_key]["gale"].is_object() &&
-            prev[root_key]["gale"].contains("models") && prev[root_key]["gale"]["models"].is_object()) {
-            had_model = prev[root_key]["gale"]["models"].contains(model);
-        }
-        if (legacy) {
-            entries.push_back({prefix, "npm", "@ai-sdk/openai-compatible"});
-            entries.push_back({prefix + ".options", "baseURL", url + "/v1"});
-            entries.push_back({prefix + ".options", "apiKey", authenticated ? "{env:GALE_API_KEY}" : "gale-local"});
-        } else {
-            entries.push_back({prefix, "package", "@opencode/ai/providers/openai-compatible"});
-            entries.push_back({prefix + ".settings", "baseURL", url + "/v1"});
-            if (authenticated) {
-                entries.push_back({prefix, "env", "[\"GALE_API_KEY\"]"});
-            } else {
-                entries.push_back({prefix + ".settings", "apiKey", "gale-local"});
-            }
-        }
-        entries.push_back({prefix + ".models", model, had_model ? "<preserved>" : "<added>"});
-    }
-    return entries;
 }
 
 struct SavedConfig {
@@ -449,10 +425,10 @@ struct Plan {
 
 inline std::expected<Plan, std::string_view> prepare(
     std::string_view client, const std::string &file, const std::string &url,
-    const std::string &model, bool authenticated, const fs::path &protected_path,
+    const std::vector<std::string> &models, bool authenticated, const fs::path &protected_path,
     bool legacy_opencode = false) {
-    if (gale::trim(model).empty() || model.contains('*') ||
-        std::ranges::any_of(model, [](unsigned char ch) { return ch < 0x20 || ch == 0x7f; })) {
+    if (models.empty() || !std::ranges::all_of(models, concreteModel) ||
+        (models.size() > 1 && client != "pi" && client != "opencode")) {
         return std::unexpected("Choose a concrete Gale model ID");
     }
     auto path = file.empty() ? defaultHarnessPath(client) : gale::pathFromUtf8(file);
@@ -487,13 +463,13 @@ inline std::expected<Plan, std::string_view> prepare(
         }
     }
     std::string updated;
+    std::vector<SettingSummary> summary;
     try {
-        updated = client == "codex" ? mergeCodex(original, url, model, authenticated)
-            : mergeJson(client, original, url, model, authenticated, legacy_opencode);
+        updated = client == "codex" ? mergeCodex(original, url, models.front(), authenticated, summary)
+            : mergeJson(client, original, url, models, authenticated, legacy_opencode, summary);
     } catch (const std::exception &) {
         return std::unexpected("Invalid harness configuration. The file was left untouched.");
     }
-    auto summary = summarizeHarnessChanges(client, original, url, model, authenticated, legacy_opencode);
     return Plan{std::move(path), std::move(original), std::move(updated), exists, std::move(summary)};
 }
 

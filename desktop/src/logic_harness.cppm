@@ -52,12 +52,16 @@ std::filesystem::path defaultHarnessPath(std::string_view client) {
     return gale_harness::defaultHarnessPath(client);
 }
 
+std::vector<std::string> harnessModelChoices(const std::vector<std::string> &advertised) {
+    return gale_harness::modelChoices(advertised);
+}
+
 /// Computes a non-destructive configuration merge plan for a coding client.
 std::expected<HarnessPlan, std::string_view> prepareHarness(
     std::string_view client, const std::string &file, const std::string &url,
-    const std::string &model, bool authenticated, const std::filesystem::path &protected_path,
+    const std::vector<std::string> &models, bool authenticated, const std::filesystem::path &protected_path,
     bool legacy_opencode = false) {
-    auto res = gale_harness::prepare(client, file, url, model, authenticated, protected_path,
+    auto res = gale_harness::prepare(client, file, url, models, authenticated, protected_path,
                                      legacy_opencode);
     if (!res) return std::unexpected(res.error());
     std::vector<HarnessSettingSummary> summary;

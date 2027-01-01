@@ -361,7 +361,7 @@ gale replay --file request.json --provider openai-official --show
 
 ## 配置编程客户端
 
-桌面端也能完成同样的合并。在**概览 → 快速接入 → 配置客户端**中选择客户端，填写模型 ID 和文件路径，先点**检查文件**，再点**写入文件**。
+桌面端打开**概览 → 客户端接入 → 配置编程客户端**。从网关模型列表选择一个模型，或手动输入具体 ID。Pi 和 OpenCode 有多个可选模型时，还可以打开**全部模型**。确认客户端配置文件路径，点**检查文件**预览，再点**写入文件**。重启客户端加载配置。
 
 运行一次命令，把 Gale 模型加入客户端持久配置。之后按原来的方式启动客户端即可。
 
@@ -370,7 +370,13 @@ gale harness pi --model deepseek-flash
 gale harness codex --model gpt-5.2
 gale harness claude --model claude-sonnet-4-6
 gale harness opencode --model deepseek-flash
+
+# 先预览，再一次导入全部模型（Pi 也支持）
+gale harness opencode --all-models --dry-run
+gale harness opencode --all-models
 ```
+
+Pi 和 OpenCode 的 `--all-models` 与 `--model` 二选一。CLI 读取当前 Gale 配置中已启用的路由名，桌面端读取 `/v1/models`。两者都跳过通配符、去重，只补充模型，不删除已有选项。整批只写一次文件；没有具体模型时不写入。只有通配路由时，请用 `--model` 指定能匹配该路由的实际 ID。`--json` 的 `models` 列出所选 ID，单模型模式还会填充 `model`，批量模式下 `model` 为空字符串。
 
 Pi 在 `models.json` 中保留已有模型并加入 `gale/<模型 ID>`，OpenCode 在模型选择器中加入同名目标。Codex 把 Gale 设为当前中转站并选择指定模型。Claude Code 更新网关地址和默认模型，并启用网关模型发现。用 `--file` 指定其他配置文件，或用 `--dry-run` 先检查。支持 OpenCode 的 JSONC 文件，已含 v1 `provider` 的配置会沿用 v1，创建 v1 文件可传 `--legacy`。
 

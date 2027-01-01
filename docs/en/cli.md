@@ -375,7 +375,7 @@ one that was logged — worse than not replaying it at all.
 
 ## Configure coding harnesses
 
-To perform the same merge in the desktop app, open **Overview → Quick connect → Configure clients**. Select the client, enter the model ID and file path, then choose **Check file** followed by **Apply to file**.
+In the desktop app, open **Overview → Client setup → Configure CLI clients**. Pick an advertised model or enter a concrete ID manually. For Pi and OpenCode, choose **All models** when several are available. Confirm the client file path, choose **Check file** to preview, then **Apply to file**. Restart the client to load the settings.
 
 Run a command once to add a Gale model to the client configuration. Then start the client as usual.
 
@@ -384,7 +384,13 @@ gale harness pi --model deepseek-flash
 gale harness codex --model gpt-5.2
 gale harness claude --model claude-sonnet-4-6
 gale harness opencode --model deepseek-flash
+
+# Preview and import all models at once (also supported for Pi)
+gale harness opencode --all-models --dry-run
+gale harness opencode --all-models
 ```
+
+For Pi and OpenCode, choose either `--all-models` or `--model`. The CLI reads enabled route names from the selected Gale configuration; the desktop reads `/v1/models`. Both skip wildcard patterns and duplicates, add missing models without removing existing entries, and write the batch once. If no concrete models are available, nothing is written. For wildcard-only routes, specify an actual matching ID with `--model`. In `--json` output, `models` lists the selected IDs. `model` remains the single ID or an empty string in batch mode.
 
 Pi preserves existing models in `models.json` and adds `gale/<model-id>`. OpenCode adds the same entry to its model picker. Codex selects Gale as its active provider and sets the requested model. Claude Code updates its gateway URL and default model and enables gateway model discovery. Use `--file` to select a different configuration or `--dry-run` to check before writing. OpenCode JSONC is supported. Existing v1 `provider` files retain that format. Pass `--legacy` to create a v1 file.
 

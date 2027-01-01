@@ -126,6 +126,7 @@ class Mock:
         self.polls = None
         self.saved = None
         self.market_gate = None
+        self.models = ["gpt-4o"]
 
     def handle(self, handler):
         length = int(handler.headers.get("Content-Length") or 0)
@@ -203,7 +204,7 @@ class Mock:
         page = {"/__gale/status": STATUS, "/__gale/config": CONFIG,
                 "/__gale/plugins": PLUGINS,
                 "/__gale/plugins/market": MARKET,
-                "/v1/models": {"object": "list", "data": [{"id": "gpt-4o"}]}}
+                "/v1/models": {"object": "list", "data": [{"id": name} for name in self.models]}}
         if handler.path in page:
             return self.reply(handler, 200, page[handler.path])
         return self.reply(handler, 404, {"error": "not found"})
@@ -1089,6 +1090,8 @@ def main():
                                        "targets": [{"provider": "primary", "model": "gpt-4o"},
                                                    {"provider": "backup", "model": "gpt-4o"}]}]
     mock = Mock()
+    if args.harness_config_only:
+        mock.models = ["wild-*", "gpt-4o", "other/model", "gpt-4o"]
     server = ThreadingHTTPServer(("127.0.0.1", 0), type("H", (BaseHTTPRequestHandler,), {
         "do_GET": lambda self: mock.handle(self),
         "do_PUT": lambda self: mock.handle(self),
@@ -1115,6 +1118,8 @@ def main():
     original_models = '{"providers":{"existing":{"models":[{"id":"keep-me"}]}}}\n'
     if harness_dir:
         env["PI_CODING_AGENT_DIR"] = harness_dir.name
+        env["CODEX_HOME"] = env["CLAUDE_CONFIG_DIR"] = harness_dir.name
+        env["OPENCODE_CONFIG"] = str(Path(harness_dir.name) / "opencode.json")
         models_path = Path(harness_dir.name) / "models.json"
         models_path.write_text(original_models)
     window = subprocess.Popen([args.binary, "--port", str(port)], env=env,
@@ -1190,41 +1195,65 @@ def main():
             print("PASS: login-first provisioning, model removal, addition and refresh")
             return
         if args.harness_config_only:
-            before = frame_value(display)
-            x11.click(555, 236)
-            wait_frame_change(display, before)
+            # The overview can repaint while the dialog is opening. Only the
+            # dimmed title confirms the dialog, not a traffic chart refresh.
+            before = frame_value(display, region=TITLE_REGION)
+            for _ in range(3):
+                x11.click(555, 236)
+                deadline = time.monotonic() + 5
+                while frame_value(display, region=TITLE_REGION) > before - 200 and time.monotonic() < deadline:
+                    time.sleep(0.2)
+                if frame_value(display, region=TITLE_REGION) <= before - 200:
+                    break
+            else:
+                raise AssertionError("client configuration dialog did not open")
             settle(display)
             if shots:
                 screenshot(display, os.path.join(shots, "harness-config.png"))
-            assert models_path.read_text() == original_models
-            mark = len(mock.requests)
-            x11.click(742, 522)
-            mock.wait_for(lambda r: r["path"] == "/__gale/config" and r["method"] == "GET",
-                          after=mark, what="harness preview")
-            # Dialog{} grows vertically once the Planned settings preview appears,
-            # centering "Apply to file" lower down (~y=624 instead of y=565).
-            time.sleep(0.4)
+            x11.click(316, 375)  # Open the model picker and choose the second concrete ID.
+            settle(display)
+            if shots:
+                screenshot(display, os.path.join(shots, "harness-picker.png"))
+            x11.click(180, 447)
             settle(display)
             assert models_path.read_text() == original_models
-            if shots:
-                screenshot(display, os.path.join(shots, "harness-preview.png"))
-            for _ in range(3):
-                x11.click(853, 624)
-                deadline = time.monotonic() + 5.0
-                while models_path.read_text() == original_models and time.monotonic() < deadline:
-                    time.sleep(0.2)
-                if models_path.read_text() != original_models:
-                    break
-            assert models_path.read_text() != original_models, "Apply to file never updated models.json"
-            updated = json.loads(models_path.read_text())
-            assert updated["providers"]["existing"]["models"][0]["id"] == "keep-me"
-            gale = updated["providers"]["gale"]
-            assert gale["baseUrl"] == f"http://127.0.0.1:{port}/v1", gale
-            assert gale["models"][0]["id"] == "gpt-4o" and gale["apiKey"] == "$GALE_API_KEY"
-            backups = list(models_path.parent.glob("models.json.gale-backup-*"))
-            assert len(backups) == 1 and backups[0].read_text() == original_models
+            mark = len(mock.requests)
+
+            def verify_merge(check_y, apply_y, expected, name):
+                original = models_path.read_bytes()
+                backups = set(models_path.parent.glob("models.json.gale-backup-*"))
+                press(x11, display, mock, 742, check_y,
+                      lambda r: r["path"] == "/__gale/config" and r["method"] == "GET", "harness preview")
+                assert models_path.read_bytes() == original
+                if shots:
+                    screenshot(display, os.path.join(shots, name + "-preview.png"))
+                # The preview expands the centered dialog and moves the footer down.
+                for _ in range(3):
+                    x11.click(853, apply_y)
+                    deadline = time.monotonic() + 5.0
+                    while models_path.read_bytes() == original and time.monotonic() < deadline:
+                        time.sleep(0.2)
+                    if models_path.read_bytes() != original:
+                        break
+                assert models_path.read_bytes() != original, "Apply to file never updated models.json"
+                updated = json.loads(models_path.read_bytes())
+                assert updated["providers"]["existing"]["models"][0]["id"] == "keep-me"
+                gale = updated["providers"]["gale"]
+                assert gale["baseUrl"] == f"http://127.0.0.1:{port}/v1", gale
+                assert [m["id"] for m in gale["models"]] == expected, gale
+                assert gale["apiKey"] == "$GALE_API_KEY"
+                new_backups = set(models_path.parent.glob("models.json.gale-backup-*")) - backups
+                assert len(new_backups) == 1 and new_backups.pop().read_bytes() == original
+                settle(display)
+                if shots:
+                    screenshot(display, os.path.join(shots, name + "-saved.png"))
+
+            verify_merge(516, 619, ["other/model"], "harness")
+            x11.click(788, 343)  # All models: add only missing IDs, skipping duplicates and wildcards.
+            settle(display)
+            verify_merge(503, 606, ["other/model", "gpt-4o"], "harness-batch")
             assert all(r["method"] == "GET" for r in mock.requests[mark:])
-            print("PASS: desktop previews and merges a temporary Pi configuration with backup")
+            print("PASS: desktop selects a single model and imports all models with one backup per merge")
             return
         if args.route_preview_only:
             navigate(x11, display, mock, 218, "/__gale/config")

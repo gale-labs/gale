@@ -27,10 +27,14 @@ def main():
         env.pop("OPENCODE_CONFIG", None)
 
         def run(client, model="deepseek-flash", extra=(), expected=0):
+            selection = ("--model", model) if model is not None else ()
             result = subprocess.run([str(gale), "--config", str(config), "--json", "harness", client,
-                                     "--model", model, *extra], env=env, capture_output=True,
+                                     *selection, *extra], env=env, capture_output=True,
                                     text=True, encoding="utf-8", check=False)
-            assert result.returncode == expected, (result.stdout, result.stderr)
+            if expected is None:
+                assert result.returncode != 0, (result.stdout, result.stderr)
+            else:
+                assert result.returncode == expected, (result.stdout, result.stderr)
             assert "must-not-be-written" not in result.stdout + result.stderr
             return json.loads(result.stdout) if expected == 0 else result
 
@@ -109,6 +113,44 @@ def main():
         assert malformed_jsonc.read_text() == '{"providers":{},"bad":[,]}'
         run("pi", extra=("--file", str(config)), expected=3)
         assert config.read_bytes() == before
+
+        # Existing comments are not a reason to rewrite a configured Codex file.
+        codex = fixtures["codex"][0]
+        commented = "# retained\n" + codex.read_text()
+        codex.write_text(commented)
+        assert not run("codex")["changed"] and codex.read_text() == commented
+
+        batch = ("--all-models",)
+        run("pi", model=None, extra=batch, expected=3)  # no routes yet
+        config.write_text(json.dumps({**json.loads(before),
+            "providers": [{"id": "mock", "base_url": "http://127.0.0.1:8767/v1",
+                           "models": ["private-upstream-id"]}],
+            "routes": [{"model": name, "enabled": name != "disabled",
+                        "targets": [{"provider": "mock", "model": "private-upstream-id"}]}
+                       for name in ("z/new", "disabled", "deepseek-flash", "wild-*")]}))
+        run("pi", extra=batch, expected=None)  # mutually exclusive with --model
+        run("opencode", model=None, expected=None)
+        for client in ("claude", "codex"):
+            run(client, model=None, extra=batch, expected=None)
+        for client, path in (("pi", fixtures["pi"][0]), ("opencode", fixtures["opencode"][0]),
+                             ("opencode", legacy)):
+            original = path.read_bytes()
+            backups = set(path.parent.glob(path.name + ".gale-backup-*"))
+            flags = (*batch, "--file", str(path))
+            dry = run(client, model=None, extra=(*flags, "--dry-run"))
+            assert dry["models"] == ["deepseek-flash", "z/new"] and dry["would_change"], dry
+            assert path.read_bytes() == original and not dry["changed"]
+            saved = run(client, model=None, extra=flags)
+            assert saved["settings"] == dry["settings"] and saved["changed"]
+            assert Path(saved["backup"]).read_bytes() == original
+            doc = json.loads(path.read_text())
+            models = doc["provider" if path == legacy else "providers"]["gale"]["models"]
+            if client == "pi":
+                assert [m["id"] for m in models] == ["earlier", "deepseek-flash", "second-model", "z/new"]
+            else:
+                assert set(models) == set(dry["models"])
+            assert not run(client, model=None, extra=flags)["changed"]
+            assert set(path.parent.glob(path.name + ".gale-backup-*")) - backups == {Path(saved["backup"])}
 
         seen_paths = []
         seen_bodies = []

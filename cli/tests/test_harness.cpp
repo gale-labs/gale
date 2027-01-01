@@ -32,7 +32,7 @@ int main() {
             out << R"({"env":{"ANTHROPIC_AUTH_TOKEN":"sk-super-secret-existing"}})";
         }
         const auto plan = gale_harness::prepare("claude", gale::pathToUtf8(claude_cfg),
-                                                "http://127.0.0.1:8787", "claude-sonnet-4-6",
+                                                "http://127.0.0.1:8787", {"claude-sonnet-4-6"},
                                                 true, gale_cfg);
         LR_CHECK_MSG(plan.has_value(), plan ? "" : std::string{plan.error()});
         if (plan) {
@@ -68,12 +68,35 @@ int main() {
         }
     }
 
+    LR_GROUP("model choices follow the advertised order and batch validation is all-or-nothing");
+    {
+        const auto ids = gale_harness::modelChoices({"*", "", "b", "a", "b", "wild-*", "\n", "x\ty"});
+        LR_CHECK_MSG((ids == std::vector<std::string>{"b", "a"}), std::format("{} choices", ids.size()));
+        const auto file = tmp / "batch.json";
+        const auto prepare = [&](std::string_view client, const std::vector<std::string> &models) {
+            return gale_harness::prepare(client, gale::pathToUtf8(file), "http://127.0.0.1:8787",
+                                         models, false, tmp / "gale.json");
+        };
+        for (const auto *client : {"codex", "claude"}) {
+            LR_CHECK_MSG(!prepare(client, ids), client);
+        }
+        LR_CHECK_MSG(!prepare("pi", {}), "empty batch accepted");
+        LR_CHECK_MSG(!prepare("pi", {"b", "a*"}), "wildcard batch accepted");
+        const std::string malformed = R"({"providers":{"gale":{"models":{"a":false}}}})";
+        std::ofstream{file, std::ios::binary} << malformed;
+        const auto invalid = prepare("opencode", ids);
+        LR_CHECK_MSG(!invalid, "malformed second model did not abort the merge");
+        std::ifstream input{file, std::ios::binary};
+        const std::string actual{std::istreambuf_iterator<char>{input}, {}};
+        LR_CHECK_EQ(actual, malformed);
+    }
+
     LR_GROUP("first-time harness creation publishes cleanly and refuses concurrent creation");
     {
         const auto gale_cfg = tmp / "gale.json";
         const auto fresh_cfg = tmp / "fresh-pi.json";
         const auto plan = gale_harness::prepare("pi", gale::pathToUtf8(fresh_cfg),
-                                                "http://127.0.0.1:8787", "gpt-4o",
+                                                "http://127.0.0.1:8787", {"gpt-4o"},
                                                 false, gale_cfg);
         LR_CHECK_MSG(plan.has_value() && !plan->exists && plan->wouldChange(), "fresh plan prepared");
         if (plan) {
