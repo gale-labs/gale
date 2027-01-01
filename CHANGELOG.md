@@ -5,6 +5,24 @@
 
 ---
 
+## [0.9.5] - 2027-01-01
+
+详细说明见 [docs/release-notes/v0.9.5.md](docs/release-notes/v0.9.5.md)。
+
+### Added
+- **首次启动本地网关密钥引导**：配置文件不存在时，桌面 `--serve` 在监听前提供生成、复制、保存或明确跳过；CLI 在交互终端中隐藏输入，`--quiet` 与非交互启动不阻塞，已有配置保持不变。密钥保护本地模型和管理接口，以明文保存在 `server.api_key`，不是上游中转站密钥。
+
+### Changed
+- **Linux 发布包瘦身**：staging 副本移除调试信息（随包共享库 `strip --strip-debug`，跳过 libc 与 loader），可执行文件用 `--strip-unneeded` 并启用 `-Wl,--gc-sections,--icf=safe`；新增 `.tar.xz` 归档并保留 `.tar.gz`，Linux 下载约 18.2 MB（xz），解包体积实测 108.6 MB → 79.4 MB（−26.9%）。
+- **构建与 CI 缓存**：Linux 与 Windows 的测试复用已构建程序，缓存工具链与桌面构建目录，截图文档更新不再触发 CI。
+
+### Fixed
+- **网关大报文内存占用**：减少请求体与响应体复制、提前释放请求对象，缓冲用量统计合并为一次 JSON 解析；本地实测大响应峰值内存降低约 49%，大请求峰值降低约 30%。
+- **桌面后台资源占用**：隐藏时暂停概览和日志轮询，`--quiet` 静默启动延迟创建页面直到首次打开；Linux 私有 Xwayland/D-Bus 下静默启动 PSS 实测 61.5 MiB → 45.4 MiB（约 −26%）。再次隐藏仍保留页面与草稿。
+- **桌面弹窗检测与 Windows CLI 测试**：E2E 以弹窗遮罩下的固定标题区域判断开关，CLI 冒烟脚本显式使用 UTF-8 解码。
+
+---
+
 ## [0.9.4] - 2026-12-27
 
 详细说明见 [docs/release-notes/v0.9.4.md](docs/release-notes/v0.9.4.md)。
