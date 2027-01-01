@@ -263,5 +263,7 @@ mcpp test -p desktop
 
 ## 开源许可
 
+感谢 [LINUX DO 社区](https://linux.do/) 对 Gale 项目的关注与支持。
+
 本项目采用 [Apache-2.0 License](LICENSE) 协议开源。
 第三方依赖及其许可证详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

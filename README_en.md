@@ -251,5 +251,7 @@ mcpp test -p desktop
 
 ## License
 
+Thanks to the [LINUX DO community](https://linux.do/) for its interest in and support for Gale.
+
 Licensed under the [Apache-2.0 License](LICENSE).
 Third-party notices and licenses are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
