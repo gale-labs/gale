@@ -121,8 +121,12 @@ bool darkMode = false;
 //     takes down a service it does not own.
 struct ShellModel {
     std::optional<WindowHandle> window;
+    // Set by Console once the window exists: reveals a deferred console so the
+    // first tray activation can materialize it.
+    std::function<void()> revealConsole;
 
     void ShowWindow() const {
+        if (revealConsole) revealConsole();
         if (!window) return;
         window->Show();
         window->Activate();
@@ -395,6 +399,10 @@ View Console(State<bool> dark, State<bool> chinese) {
     const WindowHandle window = UseWindow();
     const auto model = UseService<ShellModel>();
     const bool tray_available = application.SystemTray().IsAvailable();
+    // `--quiet` with a tray starts hidden; defer building the sidebar and pages
+    // until the first reveal so the native initial hide is not fighting heavy
+    // composition. Once true it stays true, so drafts survive hide/show.
+    auto ready = UseState(!last_args.quiet || !tray_available);
 
     const auto watchUpdate = [=]() {
         const auto runtime = update_runtime.Get();
@@ -457,9 +465,13 @@ View Console(State<bool> dark, State<bool> chinese) {
 
     // The tray handler has no composition context, so the handle it needs is
     // published here for the lifetime of this window and cleared on unmount.
-    Lifecycle([model, window] {
+    Lifecycle([model, window, ready] {
         model->window = window;
-        return [model] { model->window.reset(); };
+        model->revealConsole = [ready] { ready = true; };
+        return [model] {
+            model->window.reset();
+            model->revealConsole = nullptr;
+        };
     });
 
     // Close hides instead of quitting, but only while there is an icon to come
@@ -487,6 +499,12 @@ View Console(State<bool> dark, State<bool> chinese) {
             }
         },
         tray_available);
+
+    // Deferred while hidden behind a tray; without a tray the window is the
+    // only surface, so never return blank in that case.
+    if (!ready.Get() && tray_available) {
+        return View{};
+    }
 
     // Reading `chinese` is what subscribes this scope to the language toggle:
     // every page below is re-invoked with fresh `tr()` results when it changes.
