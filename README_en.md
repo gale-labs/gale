@@ -82,13 +82,15 @@ Windows CLI install, systemd / launchd services, Nginx reverse proxy, upgrades a
 
 ### Step 1: Start the Gateway
 
-**With the desktop app**: just double-click it. The gateway starts in the same process, the console window opens, and the icon appears in the tray — skip to step 2.
+**With the desktop app**: just double-click it. The gateway starts in the same process, the console window opens, and the icon appears in the tray.
 
 **With the command-line build**:
 ```bash
 gale serve
 ```
-> The gateway will listen on `http://127.0.0.1:8787`. On its first run, it automatically creates a default seed config file (`~/.config/gale/config.json` on Linux/macOS, `%APPDATA%\gale\config.json` on Windows).
+> The gateway listens on `http://127.0.0.1:8787` by default. **If the config file is missing**, the desktop app shows key setup before listening, even with `--quiet`. Interactive `gale serve` hides your input; press Enter to skip. The CLI skips the prompt and leaves the key unset for `--quiet` or non-interactive first runs. The default config path is `~/.config/gale/config.json` on Linux/macOS and `%APPDATA%\gale\config.json` on Windows.
+
+> The **local gateway key** protects only gale's model and management endpoints; it is not an upstream provider API key. In the setup page, click "Generate key", then "Copy key" to keep it before clicking "Save and start"; saving stores it in plaintext as `server.api_key` in `config.json`. The setup page cannot take a `${VAR}` reference (keys must not start with `$`); edit the config file by hand to use one. Skipping leaves it unset, so local model and management endpoints are unauthenticated; do that only in a trusted environment.
 
 ### Step 2: Configure Providers in the Desktop Console
 
@@ -106,8 +108,11 @@ Token counts use `K/M/B/T` abbreviations (`B` means billion). Hover or focus a d
 
 ### Step 3: Send a Test Request
 ```bash
+# Enter your local gateway key (hidden input, not written to shell history); omit Authorization if you skipped the key
+read -rs -p "Gateway key: " GALE_API_KEY && echo
 curl http://127.0.0.1:8787/v1/chat/completions \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $GALE_API_KEY" \
   -d '{"model":"gpt-4o","messages":[{"role":"user","content":"Hello!"}]}'
 ```
 Receiving a response confirms that `gale` successfully routed and dispatched your request!

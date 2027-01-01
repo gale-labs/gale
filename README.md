@@ -83,13 +83,15 @@ Windows 命令行安装、systemd / launchd 服务、Nginx 反向代理、升级
 
 ### 第 1 步：启动网关
 
-**装了桌面应用**：双击图标即可。网关会在同一进程内启动，控制台窗口直接打开，图标进入托盘——直接跳到第 2 步。
+**装了桌面应用**：双击图标即可。网关会在同一进程内启动，控制台窗口直接打开，图标进入托盘。
 
 **装的命令行版本**：
 ```bash
 gale serve
 ```
-> 服务将在 `http://127.0.0.1:8787` 启动监听。如果是首次运行，它会自动在默认路径创建配置模板（Linux/macOS 为 `~/.config/gale/config.json`，Windows 为 `%APPDATA%\gale\config.json`）。
+> 网关默认监听 `http://127.0.0.1:8787`。**仅当配置文件不存在时**，桌面应用会在监听前显示密钥引导页（包括 `--quiet` 启动）。交互式 `gale serve` 会隐藏密钥输入，直接回车可跳过。命令行使用 `--quiet` 或非交互启动时不提示，默认不设密钥。Linux/macOS 配置默认位于 `~/.config/gale/config.json`，Windows 位于 `%APPDATA%\gale\config.json`。
+
+> **本地网关密钥**只保护 gale 的模型接口与管理接口，不是上游中转站 API Key。在引导界面点击「生成密钥」后，先点「复制密钥」留存，再点「保存并启动」；保存后会以明文写入 `config.json` 的 `server.api_key`。引导界面不能输入 `${VAR}` 引用（密钥不能以 `$` 开头），需要环境变量引用时请手工编辑配置文件。跳过则保持未设置，本机模型与管理接口将不鉴权，请只在可信环境这样做。
 
 ### 第 2 步：在桌面控制台里配置中转站
 
@@ -107,8 +109,11 @@ Token 数以 `K/M/B/T` 简写（`B` 为十亿）。在总览、模型表、中�
 
 ### 第 3 步：发送测试请求
 ```bash
+# 输入本地网关密钥（隐藏输入，不写入 shell 历史）；若启动时跳过了密钥，可去掉 Authorization 行
+read -rs -p "Gateway key: " GALE_API_KEY && echo
 curl http://127.0.0.1:8787/v1/chat/completions \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $GALE_API_KEY" \
   -d '{"model":"gpt-4o","messages":[{"role":"user","content":"Hello!"}]}'
 ```
 看到模型应答，说明网关已成功调度并完成了中转！
