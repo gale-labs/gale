@@ -23,6 +23,8 @@ using json = nlohmann::json;
 struct HarnessOptions {
     std::string model;
     std::string file;
+    bool restore = false;
+    std::string from;
     bool all_models = false;
     bool dry_run = false;
     bool legacy_opencode = false;
@@ -33,28 +35,27 @@ void configureHarness(Context &ctx, std::string_view client, const HarnessOption
         printError(std::string{tr(message)});
         ctx.exitCode = kExitConfig;
     };
-    const auto store = loadStore(ctx);
-    if (!store) {
-        ctx.exitCode = kExitConfig;
-        return;
-    }
-    const auto url = gale::runningServerBaseUrl(store->config().server, store->path());
-    if (!url) {
-        fail("Could not find the Gale endpoint. Start Gale first.");
-        return;
-    }
-    const bool authenticated = !store->config().server.api_key.empty();
-    const auto models = options.all_models
-        ? gale_harness::modelChoices(store->config().logicalModels())
-        : std::vector<std::string>{options.model};
-    if (models.empty()) {
-        fail("No concrete models to import. Add a route or use --model.");
-        return;
-    }
-    const auto plan = gale_harness::prepare(client, options.file, *url, models, authenticated,
-                                            store->path(), options.legacy_opencode);
+    bool authenticated = false;
+    std::vector<std::string> models;
+    const auto plan = [&]() -> std::expected<gale_harness::Plan, std::string_view> {
+        if (options.restore) {
+            return gale_harness::prepareRestore(client, options.file, configPathFor(ctx),
+                                                 gale::pathFromUtf8(options.from));
+        }
+        const auto store = loadStore(ctx);
+        if (!store) return std::unexpected(""); // loadStore already printed the error.
+        const auto url = gale::runningServerBaseUrl(store->config().server, store->path());
+        if (!url) return std::unexpected("Could not find the Gale endpoint. Start Gale first.");
+        authenticated = !store->config().server.api_key.empty();
+        models = options.all_models ? gale_harness::modelChoices(store->config().logicalModels())
+                                    : std::vector<std::string>{options.model};
+        if (models.empty()) return std::unexpected("No concrete models to import. Add a route or use --model.");
+        return gale_harness::prepare(client, options.file, *url, models, authenticated,
+                                     store->path(), options.legacy_opencode);
+    }();
     if (!plan) {
-        fail(plan.error());
+        if (plan.error().empty()) ctx.exitCode = kExitConfig;
+        else fail(plan.error());
         return;
     }
     gale_harness::SavedConfig result;
@@ -68,17 +69,20 @@ void configureHarness(Context &ctx, std::string_view client, const HarnessOption
     }
     const auto name = gale::pathToUtf8(plan->path);
     const auto backup = gale::pathToUtf8(result.backup);
+    const auto source = gale::pathToUtf8(plan->restore_source);
     if (ctx.json) {
         json settings = json::array();
         for (const auto &item : plan->summary) {
             settings.push_back({{"scope", item.scope}, {"key", item.key}, {"value", item.value}});
         }
         std::println("{}", dumpJson(json{{"file", name}, {"model", options.model}, {"models", models}, {"backup", backup},
-            {"changed", result.changed}, {"dry_run", options.dry_run},
+            {"changed", result.changed}, {"dry_run", options.dry_run}, {"restore_source", source},
             {"would_change", plan->wouldChange()}, {"settings", std::move(settings)}}));
         return;
     }
-    std::println("{} {}", tr(options.dry_run ? "Harness file to configure" :
+    if (options.restore) std::println("{} {}", tr("Restore from:"), source);
+    std::println("{} {}", tr(options.restore && options.dry_run ? "Client file to restore:" :
+        options.restore && result.changed ? "Restored client file:" : options.dry_run ? "Harness file to configure" :
         result.changed ? "Updated harness file" : "Harness file is already configured"), name);
     if (options.all_models) std::println("{} {}", tr("Selected models:"), models.size());
     if (options.dry_run && !plan->summary.empty()) {
@@ -121,19 +125,19 @@ void register_harness(CLI::App &root, Context &ctx) {
     for (const auto *name : {"pi", "codex", "claude", "opencode"}) {
         auto *command = harness->add_subcommand(name, std::string{tr("Add a Gale model to the harness configuration")});
         auto options = std::make_shared<HarnessOptions>();
+        auto *selection = command->add_option_group(std::string{tr("Configure or restore")});
+        selection->require_option(1);
+        selection->add_option("--model", options->model, std::string{tr("Model ID exposed by Gale")});
+        auto *restore = selection->add_flag("--restore", options->restore, std::string{tr("Restore the latest client backup")});
+        command->add_option("--from", options->from, std::string{tr("Choose an older backup for --restore")})->needs(restore);
         if (std::string_view{name} == "pi" || std::string_view{name} == "opencode") {
-            auto *selection = command->add_option_group(std::string{tr("Model selection")});
-            selection->require_option(1);
-            selection->add_option("--model", options->model, std::string{tr("Model ID exposed by Gale")});
             selection->add_flag("--all-models", options->all_models,
                                 std::string{tr("Add all enabled Gale models except wildcard routes")});
-        } else {
-            command->add_option("--model", options->model, std::string{tr("Model ID exposed by Gale")})->required();
         }
         command->add_option("--file", options->file, std::string{tr("Override the harness configuration path")});
         command->add_flag("--dry-run", options->dry_run, std::string{tr("Check the merge without writing files")});
         if (std::string_view{name} == "opencode")
-            command->add_flag("--legacy", options->legacy_opencode, std::string{tr("Use OpenCode v1 provider format")});
+            command->add_flag("--legacy", options->legacy_opencode, std::string{tr("Use OpenCode v1 provider format")})->excludes(restore);
         command->callback([&, name, options] { configureHarness(ctx, name, *options); });
     }
 }

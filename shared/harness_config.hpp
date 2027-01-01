@@ -280,8 +280,21 @@ inline ExclusiveCreateResult writeExclusiveNewFile(const fs::path &path, std::st
 #endif
 }
 
+inline std::optional<std::string> readRegularFile(const fs::path &path) {
+    std::error_code error;
+    if (!fs::is_regular_file(fs::symlink_status(path, error))) return std::nullopt;
+    const auto size = fs::file_size(path, error);
+    if (error || size > 4 * 1024 * 1024) return std::nullopt;
+    std::ifstream input{path, std::ios::binary};
+    std::string bytes(static_cast<std::size_t>(size), '\0');
+    input.read(bytes.data(), static_cast<std::streamsize>(size));
+    if (!input || input.peek() != std::char_traits<char>::eof()) return std::nullopt;
+    return bytes;
+}
+
 inline std::expected<SavedConfig, std::string_view> saveHarnessFile(
-    const fs::path &path, const std::string &before, const std::string &after, bool exists) {
+    const fs::path &path, const std::string &before, const std::string &after, bool exists,
+    const fs::path &restore_source = {}) {
     if (exists && before == after) return SavedConfig{};
     std::error_code error;
     fs::create_directories(path.parent_path(), error);
@@ -319,13 +332,13 @@ inline std::expected<SavedConfig, std::string_view> saveHarnessFile(
     } lock_guard{lock_dir};
 
     // Re-verify target under lock before staging or replacing.
+    if (!restore_source.empty() && readRegularFile(restore_source) != after)
+        return std::unexpected("The backup changed. Preview it again before restoring.");
     const auto target_status = fs::symlink_status(path, error);
     if (exists) {
         if (error || !fs::is_regular_file(target_status))
             return std::unexpected("The harness configuration changed while it was being read");
-        std::ifstream current{path, std::ios::binary};
-        const std::string actual{std::istreambuf_iterator<char>{current}, {}};
-        if (!current || actual != before)
+        if (readRegularFile(path) != before)
             return std::unexpected("The harness configuration changed while it was being read");
     } else if (error != std::errc::no_such_file_or_directory || fs::exists(target_status)) {
         return std::unexpected("The harness configuration changed while it was being read");
@@ -418,19 +431,15 @@ struct Plan {
     std::string updated;
     bool exists = false;
     std::vector<SettingSummary> summary;
+    fs::path restore_source;
+    std::vector<fs::path> backups;
 
     bool wouldChange() const { return !exists || original != updated; }
     bool operator==(const Plan &) const = default;
 };
 
-inline std::expected<Plan, std::string_view> prepare(
-    std::string_view client, const std::string &file, const std::string &url,
-    const std::vector<std::string> &models, bool authenticated, const fs::path &protected_path,
-    bool legacy_opencode = false) {
-    if (models.empty() || !std::ranges::all_of(models, concreteModel) ||
-        (models.size() > 1 && client != "pi" && client != "opencode")) {
-        return std::unexpected("Choose a concrete Gale model ID");
-    }
+inline std::expected<Plan, std::string_view> readTarget(
+    std::string_view client, const std::string &file, const fs::path &protected_path) {
     auto path = file.empty() ? defaultHarnessPath(client) : gale::pathFromUtf8(file);
     std::error_code error;
     if (!path.empty()) {
@@ -441,40 +450,92 @@ inline std::expected<Plan, std::string_view> prepare(
         return std::unexpected("Could not determine the harness configuration path");
     }
     const auto gale_path = protected_path.empty() ? fs::path{} : fs::weakly_canonical(protected_path, error);
-    if (error || path == gale_path) {
+    if (error || path == gale_path || (!gale_path.empty() && fs::equivalent(path, gale_path, error))) {
         return std::unexpected("Choose a harness file separate from the Gale configuration");
     }
     const bool exists = fs::exists(path, error);
     if (error || (exists && !fs::is_regular_file(path, error))) {
         return std::unexpected("Could not read the harness configuration");
     }
-    std::string original;
+    Plan plan{.path = path, .exists = exists};
     if (exists) {
-        constexpr auto max_size = 4 * 1024 * 1024;
-        const auto size = fs::file_size(path, error);
-        std::ifstream input{path, std::ios::binary};
-        if (error || size > max_size || !input) {
-            return std::unexpected("Could not read the harness configuration");
-        }
-        original.resize(static_cast<std::size_t>(size));
-        input.read(original.data(), static_cast<std::streamsize>(size));
-        if (!input || input.peek() != std::char_traits<char>::eof()) {
-            return std::unexpected("Could not read the harness configuration");
-        }
+        auto bytes = readRegularFile(path);
+        if (!bytes) return std::unexpected("Could not read the harness configuration");
+        plan.original = std::move(*bytes);
     }
-    std::string updated;
-    std::vector<SettingSummary> summary;
+    return plan;
+}
+
+inline std::expected<Plan, std::string_view> prepare(
+    std::string_view client, const std::string &file, const std::string &url,
+    const std::vector<std::string> &models, bool authenticated, const fs::path &protected_path,
+    bool legacy_opencode = false) {
+    if (models.empty() || !std::ranges::all_of(models, concreteModel) ||
+        (models.size() > 1 && client != "pi" && client != "opencode")) {
+        return std::unexpected("Choose a concrete Gale model ID");
+    }
+    auto plan = readTarget(client, file, protected_path);
+    if (!plan) return plan;
     try {
-        updated = client == "codex" ? mergeCodex(original, url, models.front(), authenticated, summary)
-            : mergeJson(client, original, url, models, authenticated, legacy_opencode, summary);
+        plan->updated = client == "codex" ? mergeCodex(plan->original, url, models.front(), authenticated, plan->summary)
+            : mergeJson(client, plan->original, url, models, authenticated, legacy_opencode, plan->summary);
     } catch (const std::exception &) {
         return std::unexpected("Invalid harness configuration. The file was left untouched.");
     }
-    return Plan{std::move(path), std::move(original), std::move(updated), exists, std::move(summary)};
+    return plan;
+}
+
+// Only consider sibling snapshots named by saveHarnessFile. Never follow a
+// backup symlink, or accept an arbitrary source passed through the CLI.
+inline std::expected<Plan, std::string_view> prepareRestore(
+    std::string_view client, const std::string &file, const fs::path &protected_path,
+    const fs::path &source = {}) {
+    auto plan = readTarget(client, file, protected_path);
+    if (!plan) return plan;
+    const auto prefix = gale::pathToUtf8(plan->path.filename()) + ".gale-backup-";
+    std::error_code error;
+    std::vector<std::pair<fs::file_time_type, fs::path>> found;
+    fs::directory_iterator it{plan->path.parent_path(), error};
+    if (error == std::errc::no_such_file_or_directory)
+        return std::unexpected("No Gale backups found for this client file");
+    for (; !error && it != fs::directory_iterator{}; it.increment(error)) {
+        const auto name = gale::pathToUtf8(it->path().filename());
+        if (!name.starts_with(prefix) || name.size() != prefix.size() + 12 ||
+            name.find_first_not_of("0123456789abcdef", prefix.size()) != std::string::npos) continue;
+        if (!fs::is_regular_file(it->symlink_status(error))) continue;
+        const auto modified = it->last_write_time(error);
+        if (error) break;
+        if (!protected_path.empty() && fs::equivalent(it->path(), protected_path, error)) continue;
+        error.clear(); // A missing gateway config is allowed for offline restore.
+        found.emplace_back(modified, it->path());
+    }
+    if (error) return std::unexpected("Could not read the harness configuration");
+    if (found.empty()) return std::unexpected("No Gale backups found for this client file");
+    std::ranges::sort(found, std::greater<>{});
+    for (const auto &item : found) plan->backups.push_back(item.second);
+    plan->restore_source = source.empty() ? plan->backups.front() : fs::absolute(source, error).lexically_normal();
+    if (error || std::ranges::find(plan->backups, plan->restore_source) == plan->backups.end())
+        return std::unexpected("Choose a valid Gale backup for this client file");
+    auto bytes = readRegularFile(plan->restore_source);
+    if (!bytes) return std::unexpected("Choose a valid Gale backup for this client file");
+    // Validate without reserializing: restore original comments, CRLFs and spacing.
+    try {
+        if (client == "codex") {
+            (void)toml::parse(*bytes);
+        } else if (!bytes->empty()) {
+            const bool jsonc = client == "opencode";
+            if (!json::parse(jsonc ? normalizeJsonc(*bytes) : *bytes, nullptr, false, jsonc).is_object())
+                return std::unexpected("Choose a valid Gale backup for this client file");
+        }
+    } catch (const std::exception &) {
+        return std::unexpected("Choose a valid Gale backup for this client file");
+    }
+    plan->updated = std::move(*bytes);
+    return plan;
 }
 
 inline std::expected<SavedConfig, std::string_view> apply(const Plan &plan) {
-    return saveHarnessFile(plan.path, plan.original, plan.updated, plan.exists);
+    return saveHarnessFile(plan.path, plan.original, plan.updated, plan.exists, plan.restore_source);
 }
 
 } // namespace gale_harness

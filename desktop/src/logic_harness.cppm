@@ -42,6 +42,9 @@ struct HarnessPlan {
     std::string updated;
     bool exists = false;
     std::vector<HarnessSettingSummary> summary;
+    std::filesystem::path restore_source;
+    std::vector<std::filesystem::path> backups;
+    std::vector<std::string> backup_labels;
 
     bool wouldChange() const { return !exists || original != updated; }
     bool operator==(const HarnessPlan &) const = default;
@@ -60,20 +63,35 @@ std::vector<std::string> harnessModelChoices(const std::vector<std::string> &adv
 std::expected<HarnessPlan, std::string_view> prepareHarness(
     std::string_view client, const std::string &file, const std::string &url,
     const std::vector<std::string> &models, bool authenticated, const std::filesystem::path &protected_path,
-    bool legacy_opencode = false) {
-    auto res = gale_harness::prepare(client, file, url, models, authenticated, protected_path,
-                                     legacy_opencode);
+    bool legacy_opencode = false, bool restore = false, const std::filesystem::path &source = {}) {
+    auto res = restore ? gale_harness::prepareRestore(client, file, protected_path, source)
+                       : gale_harness::prepare(client, file, url, models, authenticated, protected_path,
+                                               legacy_opencode);
     if (!res) return std::unexpected(res.error());
     std::vector<HarnessSettingSummary> summary;
     summary.reserve(res->summary.size());
     for (const auto &entry : res->summary) {
         summary.push_back(HarnessSettingSummary{entry.scope, entry.key, entry.value});
     }
+    std::vector<std::string> labels;
+    for (const auto &backup : res->backups) {
+        std::error_code ec;
+        const auto modified = std::filesystem::last_write_time(backup, ec);
+        std::string label = gale::pathToUtf8(backup.filename());
+        if (!ec) {
+            const auto time = std::chrono::file_clock::to_sys(modified);
+            label = std::format("{:%F %T} UTC   ·   {}", std::chrono::floor<std::chrono::seconds>(time), label);
+        }
+        labels.push_back(std::move(label));
+    }
     return HarnessPlan{.path = std::move(res->path),
                        .original = std::move(res->original),
                        .updated = std::move(res->updated),
                        .exists = res->exists,
-                       .summary = std::move(summary)};
+                       .summary = std::move(summary),
+                       .restore_source = std::move(res->restore_source),
+                       .backups = std::move(res->backups),
+                       .backup_labels = std::move(labels)};
 }
 
 /// Atomically writes a prepared harness configuration plan and optional backup.
@@ -81,7 +99,8 @@ std::expected<HarnessSavedConfig, std::string_view> applyHarness(const HarnessPl
     gale_harness::Plan prepared{.path = plan.path,
                                 .original = plan.original,
                                 .updated = plan.updated,
-                                .exists = plan.exists};
+                                .exists = plan.exists,
+                                .restore_source = plan.restore_source};
     auto res = gale_harness::apply(prepared);
     if (!res) return std::unexpected(res.error());
     return HarnessSavedConfig{.changed = res->changed, .backup = std::move(res->backup)};

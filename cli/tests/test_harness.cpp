@@ -91,6 +91,38 @@ int main() {
         LR_CHECK_EQ(actual, malformed);
     }
 
+    LR_GROUP("restore verifies both files and preserves exact snapshot bytes");
+    {
+        const auto file = tmp / "editor.jsonc";
+        const auto source = tmp / "editor.jsonc.gale-backup-abcdef123456";
+        const auto restore = [&] {
+            return gale_harness::prepareRestore("opencode", gale::pathToUtf8(file), tmp / "gale.json");
+        };
+        const std::string before = "{// keep\r\n\"model\":\"old\",}\r\n";
+        std::ofstream{file} << "{}";
+        std::ofstream{source} << "not-json";
+        LR_CHECK_MSG(!restore(), "invalid JSONC accepted");
+        std::ofstream{source, std::ios::binary} << before;
+        std::ofstream{tmp / "editor.jsonc.gale-backup-not-a-snapshot"} << "bad";
+        const auto preview = restore();
+        LR_CHECK_MSG(preview && preview->backups.size() == 1 && preview->updated == before,
+                     preview ? "wrong preview" : std::string{preview.error()});
+        if (preview) {
+            std::ofstream{source} << "{}";
+            LR_CHECK_MSG(!gale_harness::apply(*preview), "source was changed");
+            std::ofstream{source, std::ios::binary} << before;
+            std::ofstream{file} << "{\"changed\":true}";
+            LR_CHECK_MSG(!gale_harness::apply(*preview), "target was changed");
+            fs::remove(file, ec);
+            const auto missing = restore();
+            LR_CHECK_MSG(missing && gale_harness::apply(*missing) && gale_harness::readRegularFile(file) == before,
+                         "missing target was not recreated byte-for-byte");
+            fs::remove(source, ec);
+            fs::create_symlink(file, source, ec);
+            if (!ec) LR_CHECK_MSG(!restore(), "symlink backup accepted");
+        }
+    }
+
     LR_GROUP("first-time harness creation publishes cleanly and refuses concurrent creation");
     {
         const auto gale_cfg = tmp / "gale.json";

@@ -591,6 +591,12 @@ View EndpointCard(std::string config_path) {
 // Quick-start card: the local URL plus a ready-to-paste snippet for the client
 // the user picked. Copy actions report through a toast.
 Label harnessConfigError(std::string_view error) {
+    if (error == "No Gale backups found for this client file")
+        return {"No Gale backups found for this client file", "未找到此客户端文件的 Gale 备份"};
+    if (error == "Choose a valid Gale backup for this client file")
+        return {"Choose a valid Gale backup for this client file", "请选择此客户端文件对应的有效 Gale 备份"};
+    if (error == "The backup changed. Preview it again before restoring.")
+        return {"The backup changed. Preview it again before restoring.", "备份已变更，请重新预览后再恢复。"};
     if (error == "Choose a concrete Gale model ID")
         return {"Choose a concrete Gale model ID", "请选择具体的 Gale 模型 ID"};
     if (error == "Could not determine the harness configuration path")
@@ -638,6 +644,7 @@ View HarnessConfigCard(const Overview &overview, State<std::string> key, State<b
         error = std::string{};
     };
     const auto prepared = plan.Get();
+    const bool restoring = prepared && !prepared->restore_source.empty();
     const auto client_id = std::string{ids[client.Get()]};
     const bool multi = client_id == "pi" || client_id == "opencode";
     const bool batch = multi && all_models.Get();
@@ -648,7 +655,7 @@ View HarnessConfigCard(const Overview &overview, State<std::string> key, State<b
     const auto description = multi
         ? tr({"Adds models to your picker without changing the default.", "添加到模型列表，保留当前默认模型。"})
         : tr({"Sets Gale and this model as the current default.", "将 Gale 和此模型设为当前默认选项。"});
-    const auto verify = [=] {
+    const auto verify = [=](bool restore, std::filesystem::path source) {
         if (busy.Get()) return;
         clear();
         const auto requested = batch ? choices.Get() : std::vector<std::string>{current};
@@ -665,7 +672,7 @@ View HarnessConfigCard(const Overview &overview, State<std::string> key, State<b
                 co_return;
             }
             const auto next = prepareHarness(client_id, destination, url, requested,
-                !credential.empty(), gale::pathFromUtf8(config_path), legacy_format);
+                !credential.empty(), gale::pathFromUtf8(config_path), legacy_format, restore, source);
             if (!next) {
                 error = std::string{tr(harnessConfigError(next.error()))};
                 co_return;
@@ -686,8 +693,8 @@ View HarnessConfigCard(const Overview &overview, State<std::string> key, State<b
             all_models = false;
             clear();
         }),
-        Caption(description),
-        choices->empty() ? View{} : View{Row {
+        restoring ? View{} : Caption(description),
+        restoring || choices->empty() ? View{} : View{Row {
             batch ? Caption(tr({"All listed models, excluding wildcard routes", "导入全部具体模型，跳过通配路由"})).With(Grow())
                   : LabeledSelect(tr({"Gale model", "Gale 模型"}),
                         Select(labels, selected.Get(), [](const std::string &item) { return Text(item); })
@@ -700,15 +707,32 @@ View HarnessConfigCard(const Overview &overview, State<std::string> key, State<b
                     .With(Enabled(!busy.Get())).OnChanged([=](bool on) { all_models = on; clear(); })}
                 : View{},
         }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center))},
-        manual && !batch ? View{TextField(model).Label(tr({"Model ID", "模型 ID"})).With(Enabled(!busy.Get()))
+        !restoring && manual && !batch ? View{TextField(model).Label(tr({"Model ID", "模型 ID"})).With(Enabled(!busy.Get()))
             .OnChanged([=](const TextEditingValue &value) { model = value; clear(); })} : View{},
         TextField(file).Label(tr({"Client configuration file", "客户端配置文件"})).With(Enabled(!busy.Get()))
             .OnChanged([=](const TextEditingValue &value) { file = value; clear(); }),
-        client_id == "opencode"
+        !restoring && client_id == "opencode"
             ? View{Switch(tr({"Use OpenCode v1 format", "使用 OpenCode v1 格式"}), legacy.Get())
                 .With(Enabled(!busy.Get())).OnChanged([=](bool on) { legacy = on; clear(); })}
             : View{},
     prepared ? [&] {
+        if (restoring) {
+            const auto backups = prepared->backups;
+            const auto index = std::ranges::find(backups, prepared->restore_source) - backups.begin();
+            return View{Column {
+                LabeledSelect(tr({"Restore from (newest first)", "恢复来源（最新在前）"}),
+                    Select(prepared->backup_labels, static_cast<std::size_t>(index), [](const std::string &label) {
+                        return Text(label);
+                    }).OnChanged([backups, verify](std::size_t pos) {
+                        if (pos < backups.size()) verify(true, backups[pos]);
+                    })),
+                FactRow(tr({"Destination", "恢复到"}), gale::pathToUtf8(prepared->path)),
+                Caption(!prepared->wouldChange() ? tr({"Already identical to this backup.", "当前文件与此备份一致。"})
+                    : prepared->exists ? tr({"This replaces the entire file. Gale will back up the current version first.",
+                                             "将替换整个文件，恢复前会先备份当前版本。"})
+                                       : tr({"This recreates the missing client file.", "将从备份重新创建客户端文件。"})),
+            }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch))};
+        }
         const ThemeSpec &theme = UseTheme();
         Views summary_rows;
         const auto localizeValue = [](std::string value) {
@@ -753,17 +777,22 @@ View HarnessConfigCard(const Overview &overview, State<std::string> key, State<b
                               "写入可能重新排版或移除注释，备份保留原文。"})) : View{},
         }.With(Spacing(5.0F), CrossAlign(CrossAxisAlignment::Stretch))};
     }() : View{},
-        credential.empty() ? View{} : Caption(client_id == "claude"
+        restoring || credential.empty() ? View{} : Caption(client_id == "claude"
             ? tr({"Set ANTHROPIC_AUTH_TOKEN in the client environment.", "请在客户端环境中设置 ANTHROPIC_AUTH_TOKEN。"})
             : tr({"Set GALE_API_KEY in the client environment.", "请在客户端环境中设置 GALE_API_KEY。"})),
         error->empty() ? View{} : ErrorText(error.Get()),
         report->empty() ? View{} : Caption(report.Get()),
         Row {
             OutlinedBtn(Button(tr({"Close", "关闭"})).OnClick([=] { open = false; })),
+            TextBtn(Button(restoring ? tr({"Cancel restore", "取消恢复"}) : tr({"Restore backup…", "恢复备份…"}))
+                .With(Enabled(!busy.Get())).OnClick([=] {
+                    if (restoring) clear();
+                    else verify(true, {});
+                })),
             Spacer().With(Grow()),
-            OutlinedBtn(Button(busy.Get() ? tr({"Checking…", "检查中…"}) : tr({"Check file", "检查文件"}))
-                .With(Enabled(!busy.Get() && (batch || !current.empty()))).OnClick(verify)),
-            TonalBtn(Button(tr({"Apply to file", "写入文件"}))
+            restoring ? View{} : OutlinedBtn(Button(busy.Get() ? tr({"Checking…", "检查中…"}) : tr({"Check file", "检查文件"}))
+                .With(Enabled(!busy.Get() && (batch || !current.empty()))).OnClick([=] { verify(false, {}); })),
+            TonalBtn(Button(restoring ? tr({"Confirm restore", "确认恢复"}) : tr({"Apply to file", "写入文件"}))
                 .With(Enabled(!busy.Get() && prepared && prepared->wouldChange()))
                 .OnClick([=] {
                     const auto ready = plan.Get();
@@ -774,8 +803,10 @@ View HarnessConfigCard(const Overview &overview, State<std::string> key, State<b
                         error = std::string{tr(harnessConfigError(saved.error()))};
                         return;
                     }
-                    std::string message = tr({"Saved. Restart the client to load the settings.",
-                                              "已保存，重启客户端后生效。"});
+                    std::string message = restoring ? tr({"Restored. Restart the client to load the settings.",
+                                                          "已恢复，重启客户端后生效。"})
+                                                    : tr({"Saved. Restart the client to load the settings.",
+                                                          "已保存，重启客户端后生效。"});
                     if (!saved->backup.empty())
                         message += std::format("\n{} {}", tr({"Backup saved to", "备份已保存至"}),
                                                gale::pathToUtf8(saved->backup));

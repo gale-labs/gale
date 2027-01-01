@@ -1249,11 +1249,22 @@ def main():
                     screenshot(display, os.path.join(shots, name + "-saved.png"))
 
             verify_merge(516, 619, ["other/model"], "harness")
+            single = models_path.read_bytes()
             x11.click(788, 343)  # All models: add only missing IDs, skipping duplicates and wildcards.
             settle(display)
             verify_merge(503, 606, ["other/model", "gpt-4o"], "harness-batch")
+            batch = models_path.read_bytes()
+            press(x11, display, mock, 164, 527,
+                  lambda r: r["path"] == "/__gale/config" and r["method"] == "GET", "restore preview")
+            assert models_path.read_bytes() == batch
+            if shots:
+                screenshot(display, os.path.join(shots, "harness-restore.png"))
+            x11.click(830, 522)  # Confirm restore
+            settle(display)
+            assert models_path.read_bytes() == single, "restore did not load the latest snapshot"
+            assert any(p.read_bytes() == batch for p in models_path.parent.glob("models.json.gale-backup-*"))
             assert all(r["method"] == "GET" for r in mock.requests[mark:])
-            print("PASS: desktop selects a single model and imports all models with one backup per merge")
+            print("PASS: desktop single model, batch import and reversible restore")
             return
         if args.route_preview_only:
             navigate(x11, display, mock, 218, "/__gale/config")

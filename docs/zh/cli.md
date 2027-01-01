@@ -383,3 +383,15 @@ Pi 在 `models.json` 中保留已有模型并加入 `gale/<模型 ID>`，OpenCod
 现有文件会先备份。写回可能整理格式或去掉注释，原文保存在备份中。启用网关鉴权时，在客户端环境中设置 `GALE_API_KEY`。Claude Code 使用 `ANTHROPIC_AUTH_TOKEN`，请确保它是 Gale 的密钥，且没有同时设置其他 Anthropic 凭据。命令不会写入真实密钥。
 
 如果只想临时接入，可在桌面端的**客户端接入**卡片切换 OpenAI、Claude Code 或 cURL，复制地址或示例，不改客户端文件。启用鉴权时，先在当前终端设置 `GALE_API_KEY`；Claude Code 示例会用它设置 `ANTHROPIC_AUTH_TOKEN`。没有具体路由时，将示例中的 `MODEL_ID` 换成实际模型名。
+
+### 恢复客户端配置
+
+在同一个窗口选择客户端和配置文件，点**恢复备份…**，从列表里选备份（按修改时间从新到旧），核对目标路径后点**确认恢复**。恢复会替换整个文件，包括接入后手动编辑的部分；Gale 会先备份当前版本，便于撤销。多次接入后，最近的备份不一定是最初的版本。
+
+```bash
+gale harness pi --restore --dry-run       # 只看来源和目标，不写文件
+gale harness pi --restore                 # 恢复最近的备份
+gale harness pi --restore --from /path/to/models.json.gale-backup-012345abcdef
+```
+
+四种客户端均可离线使用 CLI 恢复，无需指定模型。自定义配置路径时仍需传 `--file`。只能使用同目录内匹配该文件名的 Gale 备份。首次接入新建的文件没有旧版本，不会被自动删除。备份可能含原客户端凭据，请勿公开分享。

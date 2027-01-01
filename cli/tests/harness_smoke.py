@@ -152,6 +152,30 @@ def main():
             assert not run(client, model=None, extra=flags)["changed"]
             assert set(path.parent.glob(path.name + ".gale-backup-*")) - backups == {Path(saved["backup"])}
 
+        # Recovery must work with no running gateway, even if its config is unreadable.
+        config.write_text("not JSON")
+        for client, (path, _) in fixtures.items():
+            configured = path.read_bytes()
+            snapshots = set(path.parent.glob(path.name + ".gale-backup-*"))
+            preview = run(client, None, ("--restore", "--dry-run"))
+            source = Path(preview["restore_source"])
+            assert source in snapshots and not preview["changed"] and not preview["settings"]
+            assert path.read_bytes() == configured and "sk-existing-secret" not in json.dumps(preview)
+            restored = run(client, None, ("--restore",))
+            assert restored["changed"] and source.read_bytes() == path.read_bytes()
+            undo = Path(restored["backup"])
+            assert undo.read_bytes() == configured and undo not in snapshots
+            same = run(client, None, ("--restore", "--from", str(source)))
+            assert not same["changed"] and not same["backup"]
+            run(client, None, ("--restore", "--from", str(undo)))
+            assert path.read_bytes() == configured
+        run("pi", None, ("--restore", "--from", str(undo)), expected=3)
+        run("pi", None, ("--restore", "--file", str(config)), expected=3)
+        run("pi", None, ("--restore", "--file", str(root / "missing.json")), expected=3)
+        run("pi", extra=("--restore",), expected=None)
+        run("pi", extra=("--from", str(undo)), expected=None)
+        assert config.read_text() == "not JSON"
+
         seen_paths = []
         seen_bodies = []
 
@@ -230,7 +254,7 @@ def main():
             relay.shutdown()
             relay.server_close()
 
-    print("PASS: persistent Pi, Codex, Claude Code, OpenCode merge and multi-protocol replay")
+    print("PASS: Pi, Codex, Claude Code, OpenCode merge, offline restore, undo and multi-protocol replay")
 
 
 if __name__ == "__main__":

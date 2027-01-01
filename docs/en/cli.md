@@ -397,3 +397,15 @@ Pi preserves existing models in `models.json` and adds `gale/<model-id>`. OpenCo
 Existing files are backed up before replacement. Writing may reformat the file and remove comments. The backup retains the original text. When gateway authentication is enabled, set `GALE_API_KEY` in the client environment. Claude Code uses `ANTHROPIC_AUTH_TOKEN`. Set it to the Gale key and clear conflicting Anthropic credentials. The command never writes the actual key.
 
 For a temporary setup, choose OpenAI, Claude Code or cURL in the desktop **Client setup** card and copy the address or snippet without editing any client files. When authentication is enabled, set `GALE_API_KEY` in the current shell first. The Claude Code snippet uses it to set `ANTHROPIC_AUTH_TOKEN`. If no concrete route is available, replace `MODEL_ID` with an actual model name.
+
+### Restore a client configuration
+
+Choose the client and file in the same dialog, select **Restore backup…**, pick a snapshot (newest modification time first), check the destination and choose **Confirm restore**. This replaces the entire file, including manual edits. Gale backs up the current file first so you can undo the restore. After several changes, the latest backup may not be the original version.
+
+```bash
+gale harness pi --restore --dry-run       # Show source and destination without writing
+gale harness pi --restore                 # Restore the latest backup
+gale harness pi --restore --from /path/to/models.json.gale-backup-012345abcdef
+```
+
+CLI restore works offline for all four clients without a model. Pass `--file` again for a custom destination. Only matching Gale backups in the same directory are accepted. A newly created file has no prior version and is never automatically deleted. Backups may contain existing client credentials; keep them private.
