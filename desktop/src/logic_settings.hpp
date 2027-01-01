@@ -249,11 +249,10 @@ inline SettingsSection settingsSectionForIssue(std::string_view path) {
 
 inline std::string generateAdminKey() {
     std::random_device device;
-    std::mt19937_64 generator((std::uint64_t{device()} << 32) ^ device());
     std::uniform_int_distribution<int> digit(0, 9);
     std::string out{"lr_"};
     for (int i = 0; i < 32; ++i) {
-        out.push_back(static_cast<char>('0' + digit(generator)));
+        out.push_back(static_cast<char>('0' + digit(device)));
     }
     return out;
 }

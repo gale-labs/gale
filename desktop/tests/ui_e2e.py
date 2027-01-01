@@ -5,8 +5,8 @@ sends when a person clicks, and whether a save carries what the gateway needs.
 The mock is the observation point — it records method, path, headers and body,
 so "renaming a relay keeps its key" is checked on the wire, not inferred.
 
-Everything is private: a random port, a temporary X display, and a mock that
-never leaves 127.0.0.1. No real gateway, no upstream, no credentials.
+First-run checks use an isolated in-process gateway; the remaining tests use
+a mock. Only loopback, temporary configs and a private display are used.
 
     python3 tests/ui_e2e.py /path/to/gale-desktop --shots /tmp/lr-shots
 
@@ -16,6 +16,7 @@ libXtst for synthetic input.
 
 import argparse
 import ctypes
+import http.client
 import json
 import os
 import re
@@ -1017,6 +1018,48 @@ def verify_plugin_login(x11, display, mock, shots):
 
 
 
+def verify_first_key(binary, display):
+    for skip in (False, True):
+        with tempfile.TemporaryDirectory(prefix="gale-first-key-") as work:
+            env = window_env(display, "zh", work)
+            env["GALE_NO_PLUGIN_AUTO_UPDATE"] = "1"
+            config = Path(env["GALE_CONFIG"])
+            state = Path(env["GALE_STATE_DIR"])
+            process = subprocess.Popen([binary, "--serve", "--quiet", "--port", "0"],
+                                       env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                x11 = X11(display)
+                settle(display)
+                assert not config.exists() and not list(state.glob("gale-*.pid"))
+                if skip:
+                    x11.click(468, 503)
+                else:
+                    x11.click(292, 382)  # Generate
+                    settle(display)
+                    x11.click(468, 456)  # Save and start
+                deadline = time.monotonic() + 10
+                while not (config.exists() and list(state.glob("gale-*.pid"))):
+                    assert process.poll() is None and time.monotonic() < deadline, "first-run startup failed"
+                    time.sleep(0.1)
+                server = json.loads(config.read_text())["server"]
+                assert server["port"] == 8787, "temporary port persisted"
+                key = server.get("api_key", "")
+                assert bool(key) != skip, "gateway key choice not saved"
+                port = json.loads(next(state.glob("gale-*.pid")).read_text())["port"]
+                for path in ("/v1/models", "/__gale/status"):
+                    for token in ("", key) if key else ("",):
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                        try:
+                            headers = {"Authorization": f"Bearer {token}"} if token else {}
+                            conn.request("GET", path, headers=headers)
+                            assert conn.getresponse().status == (200 if skip or token else 401), path
+                        finally:
+                            conn.close()
+            finally:
+                process.terminate()
+                process.wait(timeout=10)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary")
@@ -1056,6 +1099,15 @@ def main():
     port = server.server_port
 
     display_process, display = start_display()
+    if not any(value for name, value in vars(args).items() if name.endswith("_only")):
+        try:
+            verify_first_key(args.binary, display)
+        except BaseException:
+            if display_process:
+                display_process.terminate()
+                display_process.wait(timeout=5)
+            server.shutdown()
+            raise
     state_dir = tempfile.TemporaryDirectory(prefix="gale-ui-e2e-")
     lang = "en" if args.harness_config_only else "zh"
     env = window_env(display, lang, state_dir.name)

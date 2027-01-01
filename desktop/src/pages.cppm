@@ -59,6 +59,61 @@ View KeyPrompt(State<std::string> key, std::function<void()> on_connected, std::
 } // namespace
 
 export [[huxerui::composable]]
+View FirstKey(std::function<void(std::string)> start, std::string error) {
+    auto input = UseState(TextEditingValue::FromText(""));
+    auto reveal = UseState(false);
+    const auto clipboard = UseApplication().Clipboard();
+    auto toast = UseToast();
+    const std::string &text = input->text;
+    const bool valid = !text.empty() && text.front() != '$' &&
+        std::all_of(text.begin(), text.end(),
+                    [](unsigned char c) { return c > 0x20 && c < 0x7f; });
+    const std::string hint = tr({"Protect the model and admin APIs with a local key, not your provider key. Saved in plain text in config.json.",
+                                 "本地模型与管理接口使用此密钥，不是上游中转站凭据。密钥以明文保存在本地配置文件。"});
+    return Column {
+        Spacer(),
+        Row {
+            Spacer(),
+            Card(Column {
+                SectionTitle(tr({"Set local gateway key", "设置本地网关密钥"}), hint),
+                TextField(input)
+                    .Secure(!reveal.Get())
+                    .Label(tr({"Gateway API key", "网关密钥"}))
+                    .TrailingIcon(ImageVariant{icon(reveal.Get() ? Ico::EyeOff : Ico::Eye)},
+                                  reveal.Get() ? tr({"Hide key", "隐藏密钥"})
+                                               : tr({"Show key", "显示密钥"}))
+                    .OnTrailingIconClick([reveal] { reveal = !reveal.Get(); })
+                    .OnChanged([input](const TextEditingValue &value) { input = value; }),
+                Row {
+                    OutlinedBtn(Button(tr({"Generate key", "生成密钥"}))
+                                    .OnClick([input] { input = TextEditingValue::FromText(generateAdminKey()); }),
+                                true),
+                    OutlinedBtn(Button(tr({"Copy key", "复制密钥"}))
+                                    .With(Enabled(valid && clipboard->SupportsSynchronousText()))
+                                    .OnClick([clipboard, toast, input] {
+                                        if (clipboard->WriteText(input->text)) {
+                                            toast.Show(tr({"Key copied", "已复制密钥"}));
+                                        }
+                                    }),
+                                true),
+                }.With(Spacing(8.0F)),
+                Caption(tr({"Printable ASCII only, no spaces, must not start with '$'.",
+                            "仅允许可打印 ASCII 字符，不能含空格，且不能以 '$' 开头。"})),
+                error.empty() ? View{} : Caption(error),
+                Button(tr({"Save and start", "保存并启动"}))
+                    .With(Enabled(valid), Align(HorizontalAlignment::Stretch))
+                    .OnClick([start, input] { start(input->text); }),
+                TextBtn(Button(tr({"Skip: allow access without a key", "跳过，允许无密钥访问"}))
+                            .OnClick([start] { start(std::string{}); })),
+            }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch)))
+                .With(Frame{.width = 440.0F, .max_width = 440.0F}),
+            Spacer(),
+        }.With(CrossAlign(CrossAxisAlignment::Center)),
+        Spacer(),
+    }.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch));
+}
+
+export [[huxerui::composable]]
 View PageView(std::size_t index, State<std::string> key, State<std::array<std::size_t, 3>> counts,
               State<int> warnings, State<std::vector<PluginPage>> plugin_page_list,
               State<GatewayState> gateway,

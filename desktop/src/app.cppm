@@ -51,6 +51,30 @@ AutostartState autostart_state = AutostartState::Disabled;
 // The arguments this process was launched with, kept so the autostart button
 // writes an entry that reproduces this launch instead of a bare default one.
 DesktopArgs last_args;
+bool needs_gateway_key = false;
+
+// First-run setup and normal startup share the same listener path. In
+// particular, --port 0 is never copied back into the saved configuration.
+std::expected<void, std::string> startGateway(const gale::ConfigStore &store) {
+    auto config = store.config();
+    if (last_args.port_given) config.server.port = last_args.port;
+    if (const auto report = gale::validate(config); !report.ok()) {
+        return std::unexpected(report.summary());
+    }
+    auto hosted = std::make_unique<Gateway>();
+    hosted->server = std::make_unique<gale::ProxyServer>();
+    hosted->server->setConfigPath(gale::pathToUtf8(gale::defaultConfigPath()));
+    if (auto started = hosted->server->start(config); !started) {
+        return std::unexpected(started.error());
+    }
+    if (!store.existsOnDisk()) {
+        if (auto saved = store.save(); !saved) return std::unexpected(saved.error());
+    }
+    options.port = hosted->server->boundPort();
+    options.serving = true;
+    gateway = std::move(hosted);
+    return {};
+}
 
 // Core resolves the config and state paths from the environment, which is what
 // makes `--config` behave exactly like the CLI's flag instead of growing a
@@ -381,6 +405,8 @@ View ServiceCard(State<bool> open, State<std::string> key, std::function<void()>
 
 [[huxerui::composable]]
 View Console(State<bool> dark, State<bool> chinese) {
+    auto setup = UseState(needs_gateway_key);
+    auto setup_error = UseState(std::string{});
     auto selected = UseState<std::size_t>(0);
     auto settings_section = UseState<std::size_t>(
         static_cast<std::size_t>(SettingsSection::Connection));
@@ -480,8 +506,8 @@ View Console(State<bool> dark, State<bool> chinese) {
     // crash. Returning false lets the platform close for real, which stops the
     // gateway this process started.
     window.OnCloseRequest(
-        [window, tray_available] {
-            if (!tray_available) {
+        [window, tray_available, setup] {
+            if (!tray_available || setup.Get()) {
                 return false;
             }
             window.Hide();
@@ -499,6 +525,27 @@ View Console(State<bool> dark, State<bool> chinese) {
             }
         },
         tray_available);
+
+    if (setup.Get()) {
+        return FirstKey([=](std::string chosen) {
+            if (!setup.Get()) return;
+            // The prompt may have been open while another instance started.
+            auto store = gale::ConfigStore::load(gale::defaultConfigPath());
+            if (!store || store->existsOnDisk()) {
+                setup_error = tr({"Configuration changed. Restart Gale to reload it.",
+                                  "配置已变更，请重启 Gale 重新加载。"});
+                return;
+            }
+            store->config().server.api_key = chosen;
+            if (auto result = startGateway(*store); !result) {
+                setup_error = tr({"Could not start the gateway: ", "网关启动失败："}) + result.error();
+                return;
+            }
+            key = std::move(chosen);
+            needs_gateway_key = false;
+            setup = false;
+        }, setup_error.Get());
+    }
 
     // Deferred while hidden behind a tray; without a tray the window is the
     // only surface, so never return blank in that case.
@@ -616,43 +663,21 @@ export int configureDesktop(int argc, char **argv) {
     }
 
     // ── host the gateway ──────────────────────────────────────────────────
-    auto store = gale::ConfigStore::loadOrSeed(config_path);
+    auto store = gale::ConfigStore::load(config_path);
     if (!store) {
         std::fprintf(stderr, "gale: %s\n", store.error().c_str());
         return 1;
     }
-    gale::AppConfig config = store->config();
-    options.auto_check_updates = config.server.check_updates;
-    // `--port` is an override for this run only, exactly as the CLI's flag is:
-    // it must reach the listener, not just the address the window prints. The
-    // flag was parsed and then dropped, so `--serve --port 0` probed the
-    // configured port and refused to start beside a live instance.
-    if (args.port_given) {
-        config.server.port = args.port;
-    }
-    if (const auto validation = gale::validate(config); !validation.ok()) {
-        std::fprintf(stderr, "gale: %s\n", validation.summary().c_str());
-        return 1;
-    }
+    options.auto_check_updates = store->config().server.check_updates;
     if (!store->existsOnDisk()) {
-        if (const auto saved = store->save(); !saved) {
-            std::fprintf(stderr, "gale: %s\n", saved.error().c_str());
-            return 1;
-        }
+        needs_gateway_key = true;
+        last_args.quiet = false;
+        return -1;
     }
-
-    auto hosted = std::make_unique<Gateway>();
-    hosted->server = std::make_unique<gale::ProxyServer>();
-    hosted->server->setConfigPath(gale::pathToUtf8(config_path));
-    if (const auto started = hosted->server->start(config); !started) {
+    if (const auto started = startGateway(*store); !started) {
         std::fprintf(stderr, "gale: %s\n", started.error().c_str());
         return 1;
     }
-    // The bound port, not the requested one: with `--port 0` the kernel chose,
-    // and only the server knows which.
-    options.port = hosted->server->boundPort();
-    options.serving = true;
-    gateway = std::move(hosted);
     return -1;
 }
 
