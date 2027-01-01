@@ -8,9 +8,103 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+
+
+def check_interactive_pty(binary, config, state, env, timeout=20.0):
+    """Linux pty first-run key prompt: no echo, saved, port override not saved."""
+    import pty
+    import select
+    import termios
+
+    key = 'fake-pty-only-key-9f3a2c'
+    deadline = time.monotonic() + timeout
+    master, slave = pty.openpty()
+    process = None
+    output = bytearray()
+
+    def drain(wait):
+        ready, _, _ = select.select([master], [], [], wait)
+        if not ready:
+            return
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            return
+        if chunk:
+            output.extend(chunk)
+
+    def text():
+        return output.decode('utf-8', 'replace')
+
+    def wait_for(predicate, what):
+        while time.monotonic() < deadline:
+            drain(0.05)
+            if predicate():
+                return
+            assert process.poll() is None, (what, text())
+        raise AssertionError(f'timed out waiting for {what}: {text()}')
+
+    try:
+        process = subprocess.Popen(
+            [str(binary), 'serve', '--port', '0', '--no-persist'],
+            stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True)
+
+        def echo_disabled():
+            try:
+                return not (termios.tcgetattr(slave)[3] & termios.ECHO)
+            except termios.error:
+                return False
+
+        wait_for(echo_disabled, 'slave termios ECHO to be disabled')
+        os.write(master, key.encode('utf-8') + b'\n')
+        wait_for(lambda: bool(list(state.glob('gale-*.pid'))), 'ephemeral listener')
+        drain(0.05)
+
+        assert key not in text(), f'key was echoed on the pty: {text()}'
+        seed = json.loads(config.read_text(encoding='utf-8'))
+        assert seed['server']['api_key'] == key, seed['server']['api_key']
+        assert seed['server']['port'] == 8787, 'one-off --port override was persisted'
+        port = json.loads(next(state.glob('gale-*.pid')).read_text(encoding='utf-8'))['port']
+        assert port and port != 8787, port
+
+        def request(path, headers):
+            connection = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+            try:
+                connection.request('GET', path, headers=headers)
+                response = connection.getresponse()
+                return response.status, response.read()
+            finally:
+                connection.close()
+
+        status, _ = request('/v1/models', {})
+        assert status == 401, status
+        status, body = request('/v1/models', {'Authorization': f'Bearer {key}'})
+        assert status == 200, (status, body)
+
+        connection = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+        try:
+            connection.request('POST', '/__gale/shutdown',
+                               headers={'Authorization': f'Bearer {key}'})
+            response = connection.getresponse()
+            assert response.status == 200, response.status
+            response.read()
+        finally:
+            connection.close()
+        assert process.wait(timeout=10) == 0
+    finally:
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+        os.close(master)
+        os.close(slave)
 
 
 def main():
@@ -106,6 +200,14 @@ def main():
                 config.write_text('{broken')
                 run('serve', '--port', '0', code=3)
                 assert config.read_text() == '{broken'
+
+                if sys.platform == 'linux':
+                    interactive_config = root / 'interactive' / 'config.json'
+                    interactive_state = root / 'interactive-state'
+                    check_interactive_pty(binary, interactive_config, interactive_state,
+                        env | {'GALE_CONFIG': str(interactive_config),
+                               'GALE_STATE_DIR': str(interactive_state)})
+                    print('interactive pty key prompt, no echo, 401/200: PASS')
 
                 # `bench` must warn to stderr in JSON mode, validate completion bodies,
                 # reject 200 HTML/invalid responses with fabricated usage, price via routed

@@ -1,5 +1,20 @@
 #include <CLI/CLI.hpp>
 #include <csignal>
+#include <cstdio>
+
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#  include <io.h>
+#else
+#  include <termios.h>
+#  include <unistd.h>
+#endif
 
 #include "cli_context.hpp"
 #include "cli_ui.hpp"
@@ -14,6 +29,109 @@ namespace {
 std::atomic<bool> g_stop_requested{false};
 
 extern "C" void handleSignal(int) { g_stop_requested.store(true); }
+
+bool streamIsTty(FILE *stream) {
+#if defined(_WIN32)
+    return _isatty(_fileno(stream)) != 0;
+#else
+    return isatty(fileno(stream)) != 0;
+#endif
+}
+
+#if !defined(_WIN32)
+// Ctrl-C must still cancel the key prompt immediately while echo is off.
+// SIGINT without SA_RESTART makes read() fail with EINTR; the handler only
+// records the request so the default terminate still happens on restore.
+volatile std::sig_atomic_t g_key_prompt_interrupted = 0;
+
+extern "C" void handleKeyPromptInterrupt(int) { g_key_prompt_interrupted = 1; }
+#endif
+
+// Disables terminal echo for the lifetime of the guard and restores the saved
+// mode unconditionally, including on early returns and read failures.
+class EchoGuard {
+public:
+    EchoGuard() { disable(); }
+    ~EchoGuard() { restore(); }
+    EchoGuard(const EchoGuard &) = delete;
+    EchoGuard &operator=(const EchoGuard &) = delete;
+
+    bool disabled() const { return active_; }
+
+#if !defined(_WIN32)
+    bool interrupted() const { return g_key_prompt_interrupted != 0; }
+#endif
+
+private:
+    void disable() {
+#if defined(_WIN32)
+        handle_ = GetStdHandle(STD_INPUT_HANDLE);
+        if (handle_ == INVALID_HANDLE_VALUE || handle_ == nullptr) {
+            return;
+        }
+        if (!GetConsoleMode(handle_, &saved_)) {
+            return;
+        }
+        DWORD mode = saved_ & ~static_cast<DWORD>(ENABLE_ECHO_INPUT);
+        if (SetConsoleMode(handle_, mode)) {
+            active_ = true;
+        }
+#else
+        if (tcgetattr(STDIN_FILENO, &saved_) != 0) {
+            return;
+        }
+        termios mode = saved_;
+        mode.c_lflag &= ~static_cast<tcflag_t>(ECHO);
+        g_key_prompt_interrupted = 0;
+        struct sigaction action {};
+        action.sa_handler = handleKeyPromptInterrupt;
+        sigemptyset(&action.sa_mask);
+        action.sa_flags = 0;
+        if (sigaction(SIGINT, &action, &saved_sigint_) != 0) return;
+        if (tcsetattr(STDIN_FILENO, TCSANOW, &mode) != 0) {
+            sigaction(SIGINT, &saved_sigint_, nullptr);
+            return;
+        }
+        active_ = true;
+#endif
+    }
+
+    void restore() {
+        if (!active_) {
+            return;
+        }
+        active_ = false;
+#if defined(_WIN32)
+        SetConsoleMode(handle_, saved_);
+#else
+        tcsetattr(STDIN_FILENO, TCSANOW, &saved_);
+        sigaction(SIGINT, &saved_sigint_, nullptr);
+#endif
+    }
+
+#if defined(_WIN32)
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+    DWORD saved_ = 0;
+#else
+    termios saved_{};
+    struct sigaction saved_sigint_ {};
+#endif
+    bool active_ = false;
+};
+
+// The key is a literal local gateway secret: printable ASCII, no whitespace,
+// and not starting with '$' so it can never be mistaken for an env reference.
+bool isValidLocalKey(const std::string &key) {
+    if (key.empty() || key.front() == '$') {
+        return false;
+    }
+    for (const unsigned char c : key) {
+        if (c < 0x21 || c > 0x7e) {
+            return false;
+        }
+    }
+    return true;
+}
 
 struct ServeOptions {
     std::string host;
@@ -86,6 +204,68 @@ void runServe(Context &ctx, const ServeOptions &opts) {
     }
 
     if (!store.existsOnDisk()) {
+        // Real first run only: --check / --print-config have already returned.
+        // The key is written into the stored model and the live config, never
+        // into a command-line override.
+        const bool interactive =
+            !ctx.quiet && streamIsTty(stdin) && streamIsTty(stderr);
+        bool keyChosen = false;
+        if (interactive) {
+            std::string line;
+            bool read_ok = false;
+            bool interrupted = false;
+            {
+                EchoGuard guard;
+                if (!guard.disabled()) {
+                    printError(tr("cannot disable terminal echo; refusing to read the API key "
+                                  "in the open"));
+                    ctx.exitCode = kExitFail;
+                    return;
+                }
+                std::cerr << '\n' << tr("first run: choose a local gateway API key") << '\n'
+                          << tr("this key is for gale's own model and admin endpoints, not an upstream provider key") << '\n'
+                          << tr("it is saved in plain text in the local config file") << '\n'
+                          << tr("enter a key (printable ASCII, no spaces, must not start with '$'), or press Enter to skip: ")
+                          << std::flush;
+                read_ok = std::getline(std::cin, line) && !std::cin.eof();
+#if !defined(_WIN32)
+                interrupted = guard.interrupted();
+#endif
+            }
+            std::cerr << "\n";
+            if (interrupted) {
+                // Terminal mode is restored; re-raise so Ctrl-C still ends the
+                // process with the default SIGINT behaviour.
+                std::raise(SIGINT);
+            }
+            if (!read_ok || interrupted) {
+                printError(tr("cannot read the API key from standard input; aborting without "
+                              "creating the configuration"));
+                ctx.exitCode = kExitFail;
+                return;
+            }
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            if (line.empty()) {
+                std::cerr << tr("skipped: local programs can access this gateway without a key")
+                          << "\n";
+            } else if (!isValidLocalKey(line)) {
+                printError(tr("invalid API key: use printable ASCII without spaces and do not "
+                              "start with '$'"));
+                ctx.exitCode = kExitConfig;
+                return;
+            } else {
+                store.config().server.api_key = line;
+                config.server.api_key = line;
+                keyChosen = true;
+            }
+        } else if (!ctx.quiet) {
+            std::cerr << tr("no interactive terminal: the initial configuration has no "
+                            "server.api_key, so local programs can access this gateway without "
+                            "a key")
+                      << "\n";
+        }
         // A real first run creates the editable seed. Check/print above stay
         // read-only; command-line listener overrides are never saved here.
         const auto saved = store.save();
@@ -95,6 +275,9 @@ void runServe(Context &ctx, const ServeOptions &opts) {
             return;
         }
         store.setExistsOnDisk(true);
+        if (keyChosen) {
+            std::cerr << tr("API key saved to the local configuration") << "\n";
+        }
         printNote(std::string{gale::i18n::tr("created the initial configuration")}, ctx.quiet);
     }
 
