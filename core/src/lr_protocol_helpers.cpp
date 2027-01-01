@@ -873,41 +873,6 @@ TokenUsage StreamUsageObserver::usage() const {
     return TokenUsage{.prompt = prompt_, .completion = completion_, .reported = reported_};
 }
 
-bool tokenUsageReported(std::string_view body) {
-    const auto root = json::parse(body, nullptr, false);
-    // Buffered accounting only reads these top-level envelopes. Stream events
-    // have additional nesting; recognizing it here would refund an uncounted
-    // response as though it explicitly reported zero tokens.
-    const auto reported = [](const json &node) {
-        if (!node.is_object()) return false;
-        if (const auto usage = node.find("usage"); usage != node.end() && usage->is_object()) {
-            for (const auto *key : {"prompt_tokens", "input_tokens", "completion_tokens", "output_tokens"}) {
-                const auto value = usage->find(key);
-                if (value == usage->end()) continue;
-                if (value->is_number_unsigned()) return true;
-                if (value->is_number_float()) {
-                    const double n = value->get<double>();
-                    if (n >= 0 && n < 18446744073709551616.0 && std::floor(n) == n) return true;
-                }
-            }
-        }
-        if (const auto usage = node.find("usageMetadata"); usage != node.end() && usage->is_object()) {
-            for (const auto *key : {"promptTokenCount", "candidatesTokenCount"}) {
-                const auto value = usage->find(key);
-                if (value != usage->end() && value->is_number_unsigned()) return true;
-            }
-        }
-        return false;
-    };
-    if (root.is_object()) return reported(root);
-    if (root.is_array()) {
-        for (const auto &item : root) {
-            if (reported(item)) return true;
-        }
-    }
-    return false;
-}
-
 namespace detail {
 
 void rememberThoughtSignature(std::string_view call_id, std::string_view signature) {

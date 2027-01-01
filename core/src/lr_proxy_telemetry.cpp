@@ -1062,15 +1062,18 @@ std::string ProxyServer::adminUrl(const ServerConfig &server, std::string_view p
     return serverBaseUrl(server, path);
 }
 
-void ProxyServer::accumulateUsage(std::string_view body, ProviderStat &stat) {
+namespace proxy_detail {
+
+bool accumulateBufferedUsage(std::string_view body, ProviderStat &stat) {
     const json root = json::parse(body, nullptr, false);
     if (root.is_discarded()) {
-        return;
+        return false;
     }
     const auto add = [](std::uint64_t a, std::uint64_t b) {
         return b > std::numeric_limits<std::uint64_t>::max() - a
             ? std::numeric_limits<std::uint64_t>::max() : a + b;
     };
+    bool reported = false;
     const auto pull = [&](const json &node) {
         if (!node.is_object()) {
             return;
@@ -1080,11 +1083,16 @@ void ProxyServer::accumulateUsage(std::string_view body, ProviderStat &stat) {
             const auto number = [&](const char *key) -> std::uint64_t {
                 const auto value = it->find(key);
                 if (value == it->end()) return 0;
-                if (value->is_number_unsigned()) return value->get<std::uint64_t>();
+                if (value->is_number_unsigned()) {
+                    reported = true;
+                    return value->get<std::uint64_t>();
+                }
                 if (value->is_number_float()) {
                     const double n = value->get<double>();
-                    if (n >= 0 && n < 18446744073709551616.0 && std::floor(n) == n)
+                    if (n >= 0 && n < 18446744073709551616.0 && std::floor(n) == n) {
+                        reported = true;
                         return static_cast<std::uint64_t>(n);
+                    }
                 }
                 return 0;
             };
@@ -1098,6 +1106,7 @@ void ProxyServer::accumulateUsage(std::string_view body, ProviderStat &stat) {
             const auto number = [&](const char *key) -> std::uint64_t {
                 const auto value = it_gemini->find(key);
                 if (value == it_gemini->end() || !value->is_number_unsigned()) return 0;
+                reported = true;
                 return value->get<std::uint64_t>();
             };
             stat.tokens_prompt = add(stat.tokens_prompt, number("promptTokenCount"));
@@ -1105,6 +1114,9 @@ void ProxyServer::accumulateUsage(std::string_view body, ProviderStat &stat) {
         }
     };
 
+    // Buffered accounting only reads these top-level envelopes. Stream events
+    // have additional nesting; recognizing it here would refund an uncounted
+    // response as though it explicitly reported zero tokens.
     if (root.is_object()) {
         pull(root);
     } else if (root.is_array()) {
@@ -1112,6 +1124,18 @@ void ProxyServer::accumulateUsage(std::string_view body, ProviderStat &stat) {
             pull(item);
         }
     }
+    return reported;
+}
+
+} // namespace proxy_detail
+
+void ProxyServer::accumulateUsage(std::string_view body, ProviderStat &stat) {
+    (void)accumulateBufferedUsage(body, stat);
+}
+
+bool tokenUsageReported(std::string_view body) {
+    ProviderStat stat;
+    return accumulateBufferedUsage(body, stat);
 }
 
 } // namespace gale

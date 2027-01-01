@@ -321,16 +321,20 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
     }
 
     const auto &request_body = *request_source;
-    std::string effective_req_body = ctx.body;
+    std::string adapted_req_body;
+    const std::string *effective_req_body = &ctx.body;
     if (ingress_protocol == "openai_responses") {
-        effective_req_body = adaptResponsesToChat(request_body);
+        adapted_req_body = adaptResponsesToChat(request_body);
+        effective_req_body = &adapted_req_body;
     } else if (ingress_protocol == "anthropic") {
-        effective_req_body = adaptAnthropicToChat(request_body);
+        adapted_req_body = adaptAnthropicToChat(request_body);
+        effective_req_body = &adapted_req_body;
     } else if (ingress_protocol == "gemini") {
-        effective_req_body = adaptGeminiToChat(request_body, ctx.model);
+        adapted_req_body = adaptGeminiToChat(request_body, ctx.model);
+        effective_req_body = &adapted_req_body;
     }
 
-    const json body = json::parse(effective_req_body, nullptr, false);
+    json body = json::parse(*effective_req_body, nullptr, false);
     if (body.is_discarded() || !body.is_object()) {
         sendError(res, 400, "request body is not a JSON object");
         finish(ctx, {.status = res.status, .message = "malformed JSON body"});
@@ -371,6 +375,9 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
         const auto key = sessionKey(body);
         if (!key.empty()) ctx.affinity_key = key;
     }
+    // Release the parsed request DOM before routing unless embeddings still
+    // need it for per-candidate model mapping.
+    if (kind != "embeddings") body = json();
 
     // ── conversation compaction ────────────────────────────────────────
     // Runs before protocol adaptation and before the response cache: the
@@ -583,7 +590,7 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
         std::map<std::string, std::string> attempt_plugin_headers = request_plugin_headers;
         std::string edited_attempt_body, edited_canonical_body;
         const std::string *attempt_source = &request_body;
-        const std::string *canonical_source = &effective_req_body;
+        const std::string *canonical_source = effective_req_body;
         if (ctx.js) {
             js_context["provider"] = {{"id", provider->id}, {"name", provider->name}, {"model", upstream_model}};
             if (ctx.js->has("onProvider")) {
@@ -631,7 +638,7 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
                 }
             }
         }
-        std::string payload = attempt_body;
+        std::string payload;
         // Headers an `encode` hook added. Applied once the forwarded config
         // exists, so a per-request value (a session id, a per-call Accept)
         // wins over a static provider.headers default.
@@ -707,18 +714,16 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
                 // Direct passthrough! When model renaming is configured, rewrite model only if not Gemini (Gemini embeds in path)
                 if (!candidate.model.empty() && candidate.model != ctx.model &&
                     wireShapeOf(egress_protocol) != WireShape::Gemini) {
-                    const json parsed_req = json::parse(attempt_body, nullptr, false);
+                    json parsed_req = json::parse(attempt_body, nullptr, false);
                     if (!parsed_req.is_discarded() && parsed_req.is_object()) {
-                        json patched = parsed_req;
-                        patched["model"] = upstream_model;
-                        payload = dumpJson(patched);
+                        parsed_req["model"] = upstream_model;
+                        payload = detail::sanitizeRequestToolNames(dumpJson(parsed_req), wireShapeOf(egress_protocol));
                     } else {
-                        payload = attempt_body;
+                        payload = detail::sanitizeRequestToolNames(attempt_body, wireShapeOf(egress_protocol));
                     }
                 } else {
-                    payload = attempt_body;
+                    payload = detail::sanitizeRequestToolNames(attempt_body, wireShapeOf(egress_protocol));
                 }
-                payload = detail::sanitizeRequestToolNames(payload, wireShapeOf(egress_protocol));
             } else if (wireShapeOf(egress_protocol) == WireShape::Gemini) {
                 payload = adaptChatRequest(*provider, upstream_model,
                                            detail::enrichChatThoughtSignatures(canonical_request),
@@ -726,6 +731,8 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
             } else {
                 payload = adaptChatRequest(*provider, upstream_model, canonical_request, effective_stream);
             }
+        } else {
+            payload = attempt_body;
         }
         // Only a relay that speaks the Responses wire shape can be holding
         // the state, and only when it asked for this: the flag is a
@@ -892,8 +899,7 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
 
         ProviderStat usage;
         const std::string &usage_body = plugin && good ? decoded : result.body;
-        ProxyServer::accumulateUsage(usage_body, usage);
-        const bool usage_reported = tokenUsageReported(usage_body);
+        const bool usage_reported = accumulateBufferedUsage(usage_body, usage);
         const auto [p_in, p_out] = provider->pricesFor(upstream_model, ctx.model);
         const double attempt_cost =
             estimateCost(p_in, p_out, usage.tokens_prompt, usage.tokens_completion);
@@ -910,7 +916,8 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
             noteAbsorbed(provider->id);
         }
 
-        std::string out_body = result.body;
+        const std::size_t original_body_size = result.body.size();
+        std::string out_body;
         std::string out_content_type = contentTypeOf(result);
         if (is_html_err) {
             const std::string msg = summarizeHtmlError(provider->id, result.status,
@@ -924,7 +931,7 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
                 response["model"] = ctx.model;
                 out_body = dumpJson(response);
             } else if (same_protocol) {
-                out_body = result.body;
+                out_body = std::move(result.body);
                 out_content_type = contentTypeOf(result);
             } else {
                 std::string canonical_resp = plugin ? std::move(decoded)
@@ -933,7 +940,7 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
                     detail::rememberChatThoughtSignatures(canonical_resp);
                 }
                 if (ingress_protocol == "openai") {
-                    out_body = canonical_resp;
+                    out_body = std::move(canonical_resp);
                 } else if (ingress_protocol == "openai_responses") {
                     out_body = adaptChatToResponses(canonical_resp, ctx.model);
                 } else if (ingress_protocol == "anthropic") {
@@ -943,10 +950,12 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
                 }
                 out_content_type = "application/json";
             }
+        } else {
+            out_body = std::move(result.body);
         }
 
         res.status = client_status;
-        if (ctx.js && ctx.js->has("onResponse") && !is_html_err && result.body.size() <= 4 * 1024 * 1024) {
+        if (ctx.js && ctx.js->has("onResponse") && !is_html_err && original_body_size <= 4 * 1024 * 1024) {
             auto original = json::parse(out_body, nullptr, false);
             if (original.is_object()) {
                 js_context["status"] = client_status;
@@ -959,13 +968,13 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
                 res.set_header(name, value);
             }
         }
-        res.set_content(out_body, out_content_type);
+        res.set_content(std::move(out_body), out_content_type);
         if (cacheable && good && response_cache.enabled()) {
             // Stored after the client-facing transformation, not before: the
             // cache must hold what this client would have been sent, or a
             // later hit would hand an Anthropic client an OpenAI body.
             response_cache.store(cache_key,
-                                 CachedResponse{client_status, out_content_type, out_body},
+                                 CachedResponse{client_status, out_content_type, res.body},
                                  nowUnix());
             // Marked only when the cache actually stored something. A
             // disabled cache that still answered "miss" would be claiming a
@@ -977,7 +986,7 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
         finish(ctx, {.provider = provider->id,
                      .upstream_model = upstream_model,
                      .status = client_status,
-                     .bytes = out_body.size(),
+                     .bytes = res.body.size(),
                      .prompt_tokens = usage.tokens_prompt,
                      .completion_tokens = usage.tokens_completion,
                      .cost_usd = attempt_cost,
@@ -991,7 +1000,7 @@ void ProxyServer::Impl::serveJson(const h::Request &req, h::Response &res, std::
                      // time to first byte and there is no streaming phase to report.
                      .wait_ms = waited_ms(),
                      .ttfb_ms = result.latency_ms,
-                     .response_body = logged_body(ctx, out_body),
+                     .response_body = logged_body(ctx, res.body),
                      .failover = attempt_index > 0,
                      .attempt = static_cast<int>(attempt_index) + 1,
                      .attempts_total = static_cast<int>(budget)});

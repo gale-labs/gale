@@ -474,6 +474,73 @@ void testAccumulateUsage() {
         LR_CHECK_EQ(promptOf(stat), 0);
         LR_CHECK_EQ(completionOf(stat), 0);
     }
+    {
+        // tokenUsageReported: an explicit zero is a real report, not a missing
+        // usage block — the relay said "counted, and it was 0".
+        LR_CHECK_MSG(gale::tokenUsageReported(R"({"usage":{"prompt_tokens":0,"completion_tokens":0}})"),
+                     "explicit zero prompt/completion tokens must count as reported");
+        LR_CHECK_MSG(gale::tokenUsageReported(R"({"usage":{"input_tokens":0}})"),
+                     "explicit zero input_tokens must count as reported");
+        LR_CHECK_MSG(gale::tokenUsageReported(R"({"usage":{"output_tokens":0.0}})"),
+                     "integral float zero output_tokens must count as reported");
+        LR_CHECK_MSG(gale::tokenUsageReported(R"({"usageMetadata":{"promptTokenCount":0}})"),
+                     "explicit zero Gemini promptTokenCount must count as reported");
+        // A body with no usage block at all is unreported.
+        LR_CHECK_MSG(!gale::tokenUsageReported(R"({"id":"x","choices":[]})"),
+                     "a body without usage must not be reported");
+        LR_CHECK_MSG(!gale::tokenUsageReported(R"({"usage":{}})"),
+                     "an empty usage object must not be reported");
+        LR_CHECK_MSG(!gale::tokenUsageReported("not json at all"),
+                     "garbage must not be reported");
+        LR_CHECK_MSG(!gale::tokenUsageReported(""),
+                     "an empty body must not be reported");
+    }
+    {
+        // tokenUsageReported: illegal numbers (strings, negatives, fractional
+        // or out-of-range floats, booleans) are not token counts.
+        LR_CHECK_MSG(!gale::tokenUsageReported(R"({"usage":{"prompt_tokens":"11"}})"),
+                     "a string counter must not be reported");
+        LR_CHECK_MSG(!gale::tokenUsageReported(R"({"usage":{"prompt_tokens":-1}})"),
+                     "a negative counter must not be reported");
+        LR_CHECK_MSG(!gale::tokenUsageReported(R"({"usage":{"prompt_tokens":1.5}})"),
+                     "a fractional float counter must not be reported");
+        LR_CHECK_MSG(!gale::tokenUsageReported(R"({"usage":{"prompt_tokens":1e30}})"),
+                     "an out-of-range float counter must not be reported");
+        LR_CHECK_MSG(!gale::tokenUsageReported(R"({"usage":{"prompt_tokens":null,"completion_tokens":true}})"),
+                     "null/boolean counters must not be reported");
+        LR_CHECK_MSG(!gale::tokenUsageReported(R"({"usageMetadata":{"promptTokenCount":"0"}})"),
+                     "a string Gemini counter must not be reported");
+        LR_CHECK_MSG(!gale::tokenUsageReported(R"({"usageMetadata":{"promptTokenCount":-3}})"),
+                     "a negative Gemini counter must not be reported");
+        LR_CHECK_MSG(!gale::tokenUsageReported(R"({"usageMetadata":{"promptTokenCount":1.5}})"),
+                     "a fractional Gemini counter must not be reported");
+    }
+    {
+        // tokenUsageReported: a Gemini-shaped answer can arrive as an array of
+        // candidates' envelopes; any element reporting counts wins.
+        LR_CHECK_MSG(gale::tokenUsageReported(
+                         R"([{"usageMetadata":{"promptTokenCount":0}},{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}])"),
+                     "an array element with explicit zero usageMetadata must be reported");
+        LR_CHECK_MSG(gale::tokenUsageReported(
+                         R"([{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]},{"usageMetadata":{"candidatesTokenCount":4}}])"),
+                     "an array element with candidatesTokenCount must be reported");
+        LR_CHECK_MSG(!gale::tokenUsageReported(
+                         R"([{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]},{"candidates":[]}])"),
+                     "an array without usageMetadata must not be reported");
+        LR_CHECK_MSG(!gale::tokenUsageReported(R"([{"usageMetadata":{"promptTokenCount":"5"}}])"),
+                     "an array with an illegal counter must not be reported");
+    }
+    {
+        // tokenUsageReported: only the top-level envelope counts. Nested usage
+        // blocks (inside a message or a choice) do not.
+        LR_CHECK_MSG(!gale::tokenUsageReported(
+                         R"({"choices":[{"message":{"usage":{"prompt_tokens":5,"completion_tokens":2}}}]})"),
+                     "usage nested inside a choice must not be reported");
+        LR_CHECK_MSG(!gale::tokenUsageReported(R"({"usage":{"usage":{"prompt_tokens":5}}})"),
+                     "a usage nested inside usage must not be reported");
+        LR_CHECK_MSG(!gale::tokenUsageReported(R"({"response":{"usageMetadata":{"promptTokenCount":5}}})"),
+                     "usageMetadata nested inside a response object must not be reported");
+    }
 }
 
 void testSeedConfigJsonKeepsSecretReferences() {

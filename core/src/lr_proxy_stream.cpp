@@ -451,7 +451,7 @@ int ProxyServer::Impl::relayStream(const RequestContext &ctx, h::Response &res, 
                                  retryAfterSeconds(error_headers));
         }
         ProviderStat error_usage;
-        ProxyServer::accumulateUsage(body, error_usage);
+        const bool error_usage_reported = accumulateBufferedUsage(body, error_usage);
         const auto [p_in, p_out] = provider.pricesFor(upstream_model, ctx.model);
         const double error_cost = estimateCost(p_in, p_out, error_usage.tokens_prompt, error_usage.tokens_completion);
         recordAttempt(*ctx.config.provider(provider.id), ctx.model,
@@ -506,7 +506,7 @@ int ProxyServer::Impl::relayStream(const RequestContext &ctx, h::Response &res, 
                      .prompt_tokens = error_usage.tokens_prompt,
                      .completion_tokens = error_usage.tokens_completion,
                      .cost_usd = error_cost,
-                     .usage_reported = tokenUsageReported(body),
+                     .usage_reported = error_usage_reported,
                      .request_bytes = payload.size(),
                      .message = html_2xx
                                     ? std::format("stream rejected with HTTP {} (unexpected HTML response) — returned as JSON error", status)

@@ -314,6 +314,12 @@ struct RequestContext {
 };
 
 
+// Parses one buffered response body and does both jobs at once: folds its
+// usage counters into `stat` and reports whether a valid token count (an
+// explicit zero included) was present. Kept here so the public wrappers
+// `ProxyServer::accumulateUsage` and `tokenUsageReported` share one parse.
+bool accumulateBufferedUsage(std::string_view body, ProviderStat &stat);
+
 } // namespace proxy_detail
 
 struct ProxyServer::Impl {

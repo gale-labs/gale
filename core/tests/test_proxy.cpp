@@ -3317,7 +3317,12 @@ void group36EmbeddingAlias(StubRelay &relay) {
     gale::RouteConfig route;
     route.model = "embedding-alias";
     route.targets = {gale::RouteTarget{.provider = provider.id, .model = "text-embedding-3-small"}};
-    config.routes = {route};
+    // A second route whose target keeps the caller's model name: no rename is
+    // configured, so the request body must reach the relay byte-for-byte.
+    gale::RouteConfig plain_route;
+    plain_route.model = "embedding-plain";
+    plain_route.targets = {gale::RouteTarget{.provider = provider.id, .model = {}}};
+    config.routes = {route, plain_route};
     relay.setMode(StubRelay::Mode::Normal);
 
     gale::ProxyServer proxy;
@@ -3336,6 +3341,18 @@ void group36EmbeddingAlias(StubRelay &relay) {
                  std::format("embedding alias/input mismatch: actual={} expected={}", forwarded_body, expected.dump()));
     LR_CHECK_MSG(relay.lastChatPath().ends_with("/embeddings"),
                  "embedding request reached " + relay.lastChatPath());
+
+    // Unrenamed embeddings: the original bytes (spacing included) are kept.
+    const std::string plain_body =
+        R"({"model": "embedding-plain", "input": ["one", "two"], "encoding_format": "base64", "dimensions": 256})";
+    const Hit plain_hit = postJson(proxy.boundPort(), "/v1/embeddings", plain_body);
+    LR_CHECK_MSG(plain_hit.status == 200,
+                 std::format("plain embedding request failed: status={} body={}", plain_hit.status, plain_hit.body));
+    const std::string plain_forwarded = relay.lastChatBody();
+    LR_CHECK_MSG(plain_forwarded == plain_body,
+                 std::format("unrenamed embedding body changed: actual={} expected={}", plain_forwarded, plain_body));
+    LR_CHECK_MSG(relay.lastChatPath().ends_with("/embeddings"),
+                 "plain embedding request reached " + relay.lastChatPath());
     proxy.stop();
 }
 
