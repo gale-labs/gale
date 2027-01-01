@@ -116,6 +116,9 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
     // Resolved during composition, not inside the coroutine: UseService reads the
     // composition context, which a resumed Task no longer has.
     const auto http = UseService<HttpClient>();
+    // Subscribed during composition so a background/foreground switch restarts
+    // the timers below. Inactive windows keep polling: they are still visible.
+    const bool background = UseWindow().LifecycleState() == WindowLifecycleState::Background;
     const auto picker = UseService<FilePicker>();
     const auto clipboard = UseApplication().Clipboard();
     const std::string credential = key;
@@ -188,7 +191,8 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
     // a manual refresh. Stopped while another page is open: nothing on screen
     // would change, and the gateway is not asked for numbers nobody reads.
     Lifecycle(
-        [=] {
+        [=]() -> std::function<void()> {
+            if (background) return [] {};
             auto job = tasks.Launch([=]() -> Task<void> {
                 if (index != 0) co_return;
                 while (true) {
@@ -201,30 +205,31 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                             data.Update([&fresh](PageData &state) { state.stale_error = fresh.error; });
                         } else {
                             publish(fresh);
-                            data = fresh;
+                            data = std::move(fresh);
                         }
                         continue;
                     }
                     if (!fresh.valid) {
                         publish(fresh);
-                        data = fresh;
+                        data = std::move(fresh);
                         continue;
                     }
                     fresh.stale_error.clear();
                     publish(fresh);
-                    data = fresh;
+                    data = std::move(fresh);
                     uptime_boost = 0.0;
                 }
             });
             return [job] { job.Cancel(); };
         },
-        index, credential);
+        index, credential, background);
 
     // Uptime between polls. `uptime_sec` arrives once every 2.5 s, which makes
     // the runtime card look frozen; this ticks it forward each second locally so
     // the number moves without asking the gateway anything.
     Lifecycle(
-        [=] {
+        [=]() -> std::function<void()> {
+            if (background) return [] {};
             auto job = tasks.Launch([=]() -> Task<void> {
                 if (index != 0) co_return;
                 while (true) {
@@ -237,7 +242,7 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
             });
             return [job] { job.Cancel(); };
         },
-        index);
+        index, background);
 
     // Cancel the timer and any in-flight read on pause, navigation or key change.
     // Poll in place so a refresh does not unmount the filter input or list.
@@ -246,7 +251,8 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
     // this window holds, and merges the answer into that ring. Re-reading
     // `since=0` every three seconds would re-send the whole buffer and, worse,
     // replace the list under a reader who is scrolling it.
-    Lifecycle([=] {
+    Lifecycle([=]() -> std::function<void()> {
+        if (background) return [] {};
         auto job = tasks.Launch([=]() -> Task<void> {
             if (index != 3 || logs_paused.Get()) co_return;
             while (true) {
@@ -278,15 +284,14 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                 // A page whose seqs are all behind what is held means the
                 // gateway restarted and began numbering again; `appendLogs`
                 // replaces the ring in that case instead of appending.
-                const std::vector<LogLine> incoming = fresh.logs;
-                data.Update([&incoming](PageData &state) {
-                    state.logs = appendLogs(std::move(state.logs), incoming, 200);
+                data.Update([&fresh](PageData &state) {
+                    state.logs = appendLogs(std::move(state.logs), fresh.logs, 200);
                 });
                 log_seq = nextLogCursor(since, fresh);
             }
         });
         return [job] { job.Cancel(); };
-    }, index, credential, logs_paused.Get());
+    }, index, credential, logs_paused.Get(), background);
 
     const auto refresh = [revision] { ++revision; };
     const auto saved = [=] {
