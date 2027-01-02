@@ -1,0 +1,87 @@
+name: xlings index PR
+
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published Gale tag (vX.Y.Z)
+        required: true
+        type: string
+      publish:
+        description: Open PRs after verification (otherwise produce a patch only)
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xlings-gale-index
+  cancel-in-progress: false
+
+jobs:
+  propose:
+    if: >-
+      github.repository == 'gale-labs/gale' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+        (github.event.workflow_run.conclusion == 'success' &&
+         github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Select the published release, not a newer main commit
+        env:
+          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$INPUT_TAG"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
+            tag=$(git tag --points-at "$RELEASE_SHA" | grep -Ex 'v[0-9]+\.[0-9]+\.[0-9]+')
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ $(gh release view "$tag" --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease') == false ]]
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          gh release download "$tag" --dir assets -p SHA256SUMS -p SHA256SUMS.sig \
+            -p "gale-$tag-linux-x86_64.tar.gz" -p "gale-$tag-macos-arm64.tar.gz" -p "gale-$tag-windows-x86_64.zip"
+      - uses: actions/checkout@v4
+        with:
+          repository: openxlings/xim-pkgindex
+          ref: main
+          path: index
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify signed assets and prepare the recipe and tests
+        id: prepare
+        run: |
+          set -euo pipefail
+          python3 scripts/bump_xlings.py "$TAG" assets index
+          git -C index diff --check
+          git -C index diff -- pkgs/g/gale.lua tests/g/test_gale.py > gale.patch
+          if [[ -s gale.patch ]]; then echo 'changed=true' >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/upload-artifact@v4
+        if: steps.prepare.outputs.changed == 'true'
+        with:
+          name: xlings-${{ env.TAG }}
+          path: gale.patch
+      - name: Open a fork PR and wait for required checks before proposing upstream
+        if: steps.prepare.outputs.changed == 'true' && (github.event_name == 'workflow_run' || inputs.publish)
+        env:
+          GH_TOKEN: ${{ secrets.XLINGS_PR_TOKEN }}
+          FORK_OWNER: ${{ vars.XLINGS_FORK_OWNER || 'YangQi0408' }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo '::warning::XLINGS_PR_TOKEN is not configured. Patch available; no PR opened.'
+            exit 0
+          fi
+          gh auth setup-git
+          bash scripts/propose_xlings.sh "$TAG" assets index "$FORK_OWNER"

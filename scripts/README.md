@@ -108,6 +108,27 @@ platform CI matrix must pass and native qualification must cover:
 Do not create version tags or edit `CHANGELOG.md` / `docs/release-notes/` merely
 to record routine fixes: those paths can trigger the actual release workflow.
 
+## xlings package index PRs
+
+`.github/workflows/xlings.yml` runs separately after a successful `release` on
+`main`. It resolves the tag on the release commit, verifies the signed manifest
+and all three archives, and uploads `gale.patch` when `xim:gale` needs updating.
+It never publishes a release, edits an old entry, force-pushes or merges a PR.
+
+1. Enable Actions in a personal fork of `openxlings/xim-pkgindex`. The default
+   owner is `YangQi0408`; set the repository variable `XLINGS_FORK_OWNER` to
+   use another personal fork. The fork's `main` is not changed.
+2. For automatic PRs, provision `XLINGS_PR_TOKEN` in the Gale repository's
+   Actions secrets. Use a dedicated, expiring credential able to push branches
+   to the fork, create PRs there and upstream, and read fork checks. The Gale
+   `GITHUB_TOKEN` cannot do this across repositories. Do not reuse the signing
+   key or a local CLI login. Without this secret only the patch is generated.
+3. To verify or retry a published tag, run `gh workflow run xlings.yml -f tag=v0.9.6`
+   (patch only). Add `-f publish=true` to submit. The same head must pass the
+   fork's `CI / required` and other checks before the upstream PR is opened.
+   A changed recipe format or failed checks require review. After the upstream
+   merge, close the fork PR. See the [contributor rules](https://github.com/openxlings/xim-pkgindex/blob/main/.agents/skills/pr-workflow/SKILL.md).
+
 ## Packaging-only repair of an existing release
 
 `repair-linux-release.yml` is an explicit operator action. It refuses core,
