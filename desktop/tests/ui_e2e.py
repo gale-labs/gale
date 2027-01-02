@@ -1130,6 +1130,7 @@ def main():
     parser.add_argument("--relay-status-only", action="store_true")
     parser.add_argument("--route-preview-only", action="store_true")
     parser.add_argument("--harness-config-only", action="store_true")
+    parser.add_argument("--model-prices-only", action="store_true")
     args = parser.parse_args()
     shots = args.shots
     if shots:
@@ -1149,6 +1150,9 @@ def main():
     mock = Mock()
     if args.harness_config_only:
         mock.models = ["wild-*", "gpt-4o", "other/model", "gpt-4o"]
+    if args.model_prices_only:
+        CONFIG["config"]["providers"][0]["model_prices"] = {
+            "openai/gpt-4.1": {"price_in_per_million": 1.1, "price_out_per_million": 3.2}}
     server = ThreadingHTTPServer(("127.0.0.1", 0), type("H", (BaseHTTPRequestHandler,), {
         "do_GET": lambda self: mock.handle(self),
         "do_PUT": lambda self: mock.handle(self),
@@ -1179,6 +1183,12 @@ def main():
         env["OPENCODE_CONFIG"] = str(Path(harness_dir.name) / "opencode.json")
         models_path = Path(harness_dir.name) / "models.json"
         models_path.write_text(original_models)
+    if args.harness_config_only or args.model_prices_only:
+        catalog = Path(state_dir.name) / "catalog.json"
+        catalog.write_text(json.dumps({"openai": {"models": {"gpt-4.1": {"cost": {"input": 2, "output": 8}}, "gpt-4o": {
+            "name": "GPT-4o", "limit": {"context": 128000, "output": 16384},
+            "modalities": {"input": ["text", "image"]}, "cost": {"input": 2.5, "output": 10}}}}}))
+        env["GALE_MODELS_DEV_FILE"] = str(catalog)
     window = subprocess.Popen([args.binary, "--port", str(port)], env=env,
                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
@@ -1251,6 +1261,39 @@ def main():
                 settle(display)
             print("PASS: login-first provisioning, model removal, addition and refresh")
             return
+        if args.model_prices_only:
+            navigate(x11, display, mock, 182, "/__gale/config")
+            settle(display)
+            before = frame_value(display, region=TITLE_REGION)
+            x11.click(388, 406)  # Edit the first relay.
+            wait_frame_change(display, before, region=TITLE_REGION)
+            settle(display)
+            fields = (40, 211, 240, 99)
+            before = frame_value(display, region=fields)
+            x11.click(142, 160)  # Models & pricing.
+            wait_frame_change(display, before, region=fields)
+            settle(display)
+            if shots:
+                screenshot(display, os.path.join(shots, "prices-before.png"))
+            mark = len(mock.requests)
+            rows = (39, 451, 520, 137)
+            before = frame_value(display, region=rows)
+            x11.click(818, 424)  # Fill missing from models.dev.
+            wait_frame_change(display, before, region=rows)
+            settle(display)
+            x11.mouse_wheel(500, 510, 12)
+            settle(display)
+            if shots:
+                screenshot(display, os.path.join(shots, "prices-draft.png"))
+            assert all(r["method"] == "GET" for r in mock.requests[mark:]), "autofill must only edit the draft"
+            saved = press(x11, display, mock, 851, 638, lambda r: r["method"] == "PUT", "save model prices")
+            primary = json.loads(saved["body"])["config"]["providers"][0]
+            assert primary["model_prices"] == {
+                "openai/gpt-4.1": {"price_in_per_million": 1.1, "price_out_per_million": 3.2},
+                "gpt-4o": {"price_in_per_million": 2.5, "price_out_per_million": 10},
+            }, primary.get("model_prices")
+            print("PASS: models.dev draft fills only missing prices and preserves relay overrides")
+            return
         if args.harness_config_only:
             # The overview can repaint while the dialog is opening. Only the
             # dimmed title confirms the dialog, not a traffic chart refresh.
@@ -1307,10 +1350,16 @@ def main():
 
             verify_merge(516, 619, ["other/model"], "harness")
             single = models_path.read_bytes()
-            x11.click(788, 343)  # All models: add only missing IDs, skipping duplicates and wildcards.
+            x11.click(710, 294)  # Autofill from models.dev (offline fixture).
             settle(display)
-            verify_merge(503, 606, ["other/model", "gpt-4o"], "harness-batch")
+            x11.click(788, 374)  # Autofill clears the save message and recenters the dialog.
+            settle(display)
+            verify_merge(512, 615, ["other/model", "gpt-4o"], "harness-batch")
             batch = models_path.read_bytes()
+            models = json.loads(batch)["providers"]["gale"]["models"]
+            assert models[0]["contextWindow"] == 32000, "unmatched model changed"
+            assert models[1]["contextWindow"] == 128000 and models[1]["maxTokens"] == 16384, models
+            assert models[1]["cost"]["input"] == 2.5 and "image" in models[1]["input"]
             press(x11, display, mock, 164, 527,
                   lambda r: r["path"] == "/__gale/config" and r["method"] == "GET", "restore preview")
             assert models_path.read_bytes() == batch
