@@ -6040,7 +6040,7 @@ void group48LargeStreamErrorFailover(StubRelay &relay_b) {
     LR_GROUP("48. streamed failover does not stall when an error or HTML body exceeds 64 KiB");
 
     httplib::Server huge_err_relay;
-    std::atomic<int> mode{0}; // 0: 502 huge body, 1: 200 HTML, 2: 400 huge JSON, 3: 400 slow JSON, 4: huge SSE frame
+    std::atomic<int> mode{0}; // 0: 502 huge body, 1: 200 HTML, 2: 400 huge JSON, 3: 400 slow JSON, 4: exact cap
     std::atomic<int> hits{0};
     const std::string filler(262144, 'x');
     huge_err_relay.Post("/v1/chat/completions", [&](const httplib::Request &, httplib::Response &res) {
@@ -6057,6 +6057,10 @@ void group48LargeStreamErrorFailover(StubRelay &relay_b) {
             res.status = 400;
             res.set_content(std::string{R"({"error":{"message":")"} + filler + R"("}})",
                             "application/json");
+        } else if (cur == 4) {
+            // A complete document that ends on the drain limit is still valid.
+            res.status = 400;
+            res.set_content("\"" + std::string(65534, 'x') + "\"", "application/json");
         } else if (cur == 3) {
             res.status = 400;
             res.set_chunked_content_provider(
@@ -6156,8 +6160,13 @@ void group48LargeStreamErrorFailover(StubRelay &relay_b) {
         const json parsed_400 = json::parse(hit_400.body, nullptr, false);
         LR_CHECK_MSG(parsed_400.is_object() && parsed_400.contains("error") &&
                          parsed_400["error"].value("code", "") == "truncated_error_body",
-                     hit_400.body);
+                     hit_400.body.substr(0, 256));
         LR_CHECK_MSG(elapsed_400_ms < 2500, std::format("huge 400 error took {} ms", elapsed_400_ms));
+
+        mode.store(4);
+        const Hit exact = postJson(proxy.boundPort(), "/v1/chat/completions", chatRequest(kRouteModel, true));
+        LR_CHECK_EQ(exact.status, 400);
+        LR_CHECK_MSG(exact.body == "\"" + std::string(65534, 'x') + "\"", std::to_string(exact.body.size()));
 
         // Slow incomplete JSON error below 64 KiB still returns valid structured JSON on drain timeout.
         config.server.request_deadline_sec = 1;

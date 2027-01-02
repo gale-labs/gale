@@ -211,13 +211,12 @@ int ProxyServer::Impl::relayStream(const RequestContext &ctx, h::Response &res, 
                         std::min(length, kMaxErrorBody - bridge->queued_bytes);
                     bridge->queue.emplace_back(data, take);
                     bridge->queued_bytes += take;
-                    if (take < length) {
-                        bridge->error_truncated = true;
-                    }
-                } else if (length > 0) {
-                    bridge->error_truncated = true;
                 }
                 const bool full = bridge->queued_bytes >= kMaxErrorBody;
+                // Returning false stops the reader even when this chunk ends
+                // exactly at the cap. It may publish `finished` before the
+                // consumer wakes; that does not prove we received the tail.
+                bridge->error_truncated = full;
                 bridge->cv.notify_all();
                 return !full;
             }
