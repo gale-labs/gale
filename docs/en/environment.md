@@ -12,6 +12,7 @@ This document lists all environment variables supported by `gale`, their default
 | `GALE_STATE_DIR` | Absolute path override for runtime state (persisted telemetry, etc.) | `~/.local/state/gale` | Core / CLI |
 | `GALE_LANG` | Terminal language override (`auto`, `zh`, `en`) | `auto` (system locale) | CLI |
 | `GALE_CA_BUNDLE` | Custom CA bundle for upstream and management-client HTTPS verification | Auto-detected system CA trust store | Core |
+| `GALE_MODELS_DEV_FILE` | Read a local models.dev `api.json` snapshot (up to 16 MiB) for autofill; no network fallback on failure | Unset (download on demand) | CLI / Desktop |
 | `GALE_PROXY` | HTTP proxy for upstream requests; takes precedence over `HTTPS_PROXY` / `HTTP_PROXY` | Unset (direct) | Core |
 | `HTTPS_PROXY` / `HTTP_PROXY` etc. | Standard proxy variables: an `https` upstream uses `HTTPS_PROXY`, falling back to `HTTP_PROXY` | Unset (direct) | Core |
 | `NO_PROXY` / `no_proxy` | Comma-separated bypass list (domain suffixes, IPs, CIDR); matches connect directly | Unset (everything proxied) | Core |

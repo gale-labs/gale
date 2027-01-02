@@ -12,6 +12,7 @@
 | `GALE_STATE_DIR` | 覆盖运行时状态目录（持久化遥测等） | `~/.local/state/gale` | 核心 / CLI |
 | `GALE_LANG` | 强制指定终端输出语言（`auto`, `zh`, `en`） | `auto` (跟随系统) | CLI |
 | `GALE_CA_BUNDLE` | 指定用于上游与管理客户端 HTTPS 校验的自定义 CA 根证书包绝对路径 | 自动探测系统 CA 信任库 | 核心 |
+| `GALE_MODELS_DEV_FILE` | 自动填充时改读本地 models.dev `api.json` 文件（最大 16 MiB），失败不回退联网 | 未设置，按需下载 | CLI / 桌面端 |
 | `GALE_PROXY` | 指定上游请求经过的 HTTP 代理，优先级高于 `HTTPS_PROXY` / `HTTP_PROXY` | 未设置 (直连) | 核心 |
 | `HTTPS_PROXY` / `HTTP_PROXY` 等 | 标准代理环境变量，`https` 上游走 `HTTPS_PROXY`，未设时回退 `HTTP_PROXY` | 未设置 (直连) | 核心 |
 | `NO_PROXY` / `no_proxy` | 逗号分隔的直连名单（域名后缀、IP、CIDR），命中者不经过代理 | 未设置 (全部走代理) | 核心 |

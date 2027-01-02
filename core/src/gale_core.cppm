@@ -50,6 +50,22 @@ struct ModelPricing {
     auto operator<=>(const ModelPricing &) const = default;
 };
 
+// Optional models.dev metadata. Limits are in tokens, prices in USD per
+// million tokens. Missing data is distinct from false capabilities / free use.
+struct CatalogModel {
+    std::string name;
+    std::optional<int> context, output;
+    std::optional<bool> reasoning, tool_call;
+    std::vector<std::string> inputs, outputs;
+    std::optional<double> price_in, price_out, cache_read, cache_write;
+};
+
+using ModelCatalog = std::unordered_map<std::string, CatalogModel>;
+
+// Match locally against the public catalog (or GALE_MODELS_DEV_FILE). Keys
+// retain the caller's spelling; unknown and ambiguous IDs are omitted.
+std::expected<ModelCatalog, std::string_view> lookupModelsDev(const std::vector<std::string> &ids);
+
 struct ProviderConfig {
     // Stable slug used by routes, logs and the management API. Unique.
     std::string id;
