@@ -80,7 +80,12 @@ std::expected<HarnessPlan, std::string_view> prepareHarness(
         const auto modified = std::filesystem::last_write_time(backup, ec);
         std::string label = gale::pathToUtf8(backup.filename());
         if (!ec) {
+            // MSVC's file_clock converts through UTC; libc++ exposes to_sys.
+#if defined(_MSC_VER)
+            const auto time = std::chrono::clock_cast<std::chrono::system_clock>(modified);
+#else
             const auto time = std::chrono::file_clock::to_sys(modified);
+#endif
             label = std::format("{:%F %T} UTC   ·   {}", std::chrono::floor<std::chrono::seconds>(time), label);
         }
         labels.push_back(std::move(label));
