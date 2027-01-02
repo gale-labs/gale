@@ -390,6 +390,17 @@ gale harness opencode --all-models --dry-run
 gale harness opencode --all-models
 ```
 
+**Autofill from models.dev** is optional for Pi and OpenCode (including v1). Turn it on before **Check file** to preview the match count and the fields to add. In the CLI, remove `--dry-run` after checking the preview:
+
+```bash
+gale harness pi --model gpt-4o --models-dev --dry-run
+gale harness opencode --all-models --models-dev --dry-run
+```
+
+Gale fills supported details such as display name, context and output limits, reasoning, input modalities and reference pricing without changing the model ID. It can upgrade an untouched Gale model template. For customized entries it fills missing fields only. Unmatched new models use the normal defaults. Claude Code and Codex only set a default model and do not use the catalog.
+
+When requested, Gale downloads `https://models.dev/api.json` and matches exact IDs locally. No relay URLs, keys or model lists are sent to models.dev. Qualified IDs such as `openai/gpt-4o` work; for duplicate bare IDs Gale prefers a recognized native provider and skips unresolved ambiguities. It does not guess custom aliases. The public catalog is cached in memory for an hour. Set `GALE_MODELS_DEV_FILE` to a downloaded `api.json` for offline use. If loading fails, no file is written; retry without autofill to use defaults.
+
 For Pi and OpenCode, choose either `--all-models` or `--model`. The CLI reads enabled route names from the selected Gale configuration; the desktop reads `/v1/models`. Both skip wildcard patterns and duplicates, add missing models without removing existing entries, and write the batch once. If no concrete models are available, nothing is written. For wildcard-only routes, specify an actual matching ID with `--model`. In `--json` output, `models` lists the selected IDs. `model` remains the single ID or an empty string in batch mode.
 
 Pi preserves existing models in `models.json` and adds `gale/<model-id>`. OpenCode adds the same entry to its model picker. Codex selects Gale as its active provider and sets the requested model. Claude Code updates its gateway URL and default model and enables gateway model discovery. Use `--file` to select a different configuration or `--dry-run` to check before writing. OpenCode JSONC is supported. Existing v1 `provider` files retain that format. Pass `--legacy` to create a v1 file.

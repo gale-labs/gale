@@ -63,10 +63,11 @@ std::vector<std::string> harnessModelChoices(const std::vector<std::string> &adv
 std::expected<HarnessPlan, std::string_view> prepareHarness(
     std::string_view client, const std::string &file, const std::string &url,
     const std::vector<std::string> &models, bool authenticated, const std::filesystem::path &protected_path,
-    bool legacy_opencode = false, bool restore = false, const std::filesystem::path &source = {}) {
+    bool legacy_opencode = false, bool restore = false, const std::filesystem::path &source = {},
+    const gale::ModelCatalog *catalog = nullptr) {
     auto res = restore ? gale_harness::prepareRestore(client, file, protected_path, source)
                        : gale_harness::prepare(client, file, url, models, authenticated, protected_path,
-                                               legacy_opencode);
+                                               legacy_opencode, catalog);
     if (!res) return std::unexpected(res.error());
     std::vector<HarnessSettingSummary> summary;
     summary.reserve(res->summary.size());

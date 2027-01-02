@@ -18,6 +18,18 @@ export struct Options {
 
 export Options options;
 
+// Only public catalog data crosses the network. Keep both the download and
+// the multi-megabyte JSON parse off the UI thread, even for offline snapshots.
+export Task<std::optional<gale::ModelCatalog>> lookupModelsDevAsync(std::vector<std::string> ids) {
+    try {
+        auto result = co_await RunWorker(gale::lookupModelsDev, std::move(ids));
+        if (result) co_return std::move(*result);
+    } catch (const std::exception &) {
+        // An unavailable worker is reported like an unavailable catalog.
+    }
+    co_return std::nullopt;
+}
+
 namespace {
 std::string utf8(const Bytes &bytes) {
     return bytes.empty() ? std::string{}

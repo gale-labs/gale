@@ -627,6 +627,8 @@ View HarnessConfigCard(const Overview &overview, State<std::string> key, State<b
     auto selected = UseState<std::size_t>(0);
     auto model = UseState(TextEditingValue::FromText(""));
     auto all_models = UseState(false);
+    auto use_catalog = UseState(false);
+    auto matched = UseState<std::size_t>(0);
     auto file = UseState(TextEditingValue::FromText(gale::pathToUtf8(
         defaultHarnessPath(ids.front()))));
     auto legacy = UseState(false);
@@ -648,6 +650,7 @@ View HarnessConfigCard(const Overview &overview, State<std::string> key, State<b
     const auto client_id = std::string{ids[client.Get()]};
     const bool multi = client_id == "pi" || client_id == "opencode";
     const bool batch = multi && all_models.Get();
+    const bool enrich = multi && use_catalog.Get();
     const bool manual = selected.Get() >= choices->size();
     const auto current = manual ? gale::trim(model->text) : choices.Get()[selected.Get()];
     auto labels = choices.Get();
@@ -664,15 +667,28 @@ View HarnessConfigCard(const Overview &overview, State<std::string> key, State<b
         busy = true;
         tasks.Launch([=]() -> Task<void> {
             const auto reply = co_await send(*http, credential, HttpMethod::Get, "/config");
-            busy = false;
             const std::string config_path = parseConfigPath(reply.status, reply.body);
             if (!reply.ok() || config_path.empty()) {
+                busy = false;
                 error = std::string{tr({"Could not confirm the gateway configuration path.",
                                        "无法确认网关配置文件路径。"})};
                 co_return;
             }
+            std::optional<gale::ModelCatalog> catalog;
+            if (enrich && !restore) {
+                catalog = co_await lookupModelsDevAsync(requested);
+                if (!catalog) {
+                    busy = false;
+                    error = std::string{tr({"Cannot load models.dev. Retry or turn off autofill.",
+                                            "无法加载 models.dev，请重试或关闭自动填充。"})};
+                    co_return;
+                }
+                matched = catalog->size();
+            }
             const auto next = prepareHarness(client_id, destination, url, requested,
-                !credential.empty(), gale::pathFromUtf8(config_path), legacy_format, restore, source);
+                !credential.empty(), gale::pathFromUtf8(config_path), legacy_format, restore, source,
+                catalog ? &*catalog : nullptr);
+            busy = false;
             if (!next) {
                 error = std::string{tr(harnessConfigError(next.error()))};
                 co_return;
@@ -693,7 +709,14 @@ View HarnessConfigCard(const Overview &overview, State<std::string> key, State<b
             all_models = false;
             clear();
         }),
-        restoring ? View{} : Caption(description),
+        restoring ? View{} : !multi ? Caption(description) : View{Row {
+            Caption(!enrich ? description : prepared
+                ? std::format("{} {}/{} · {}", tr({"Matched", "已匹配"}), matched.Get(), batch ? choices->size() : 1,
+                              tr({"Unmatched IDs use defaults.", "未匹配的模型沿用默认值。"}))
+                : tr({"Download the public catalog and match IDs locally.", "下载公开目录，在本机匹配模型 ID。"})).With(Grow()),
+            Switch(tr({"Autofill from models.dev", "从 models.dev 自动填充"}), enrich)
+                .With(Enabled(!busy.Get())).OnChanged([=](bool on) { use_catalog = on; clear(); }),
+        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center))},
         restoring || choices->empty() ? View{} : View{Row {
             batch ? Caption(tr({"All listed models, excluding wildcard routes", "导入全部具体模型，跳过通配路由"})).With(Grow())
                   : LabeledSelect(tr({"Gale model", "Gale 模型"}),

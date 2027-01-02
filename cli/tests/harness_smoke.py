@@ -25,6 +25,8 @@ def main():
                    XDG_CONFIG_HOME=str(root / "xdg"), PI_CODING_AGENT_DIR=str(root / "pi"),
                    CODEX_HOME=str(root / "codex"), CLAUDE_CONFIG_DIR=str(root / "claude"))
         env.pop("OPENCODE_CONFIG", None)
+        catalog = root / "models-dev.json"
+        env["GALE_MODELS_DEV_FILE"] = str(catalog)
 
         def run(client, model="deepseek-flash", extra=(), expected=0):
             selection = ("--model", model) if model is not None else ()
@@ -99,6 +101,55 @@ def main():
                 assert "deepseek-flash" in provider["models"]
             again = run(client)
             assert not again["changed"] and not again["backup"], again
+
+        # With an explicit offline override a missing file fails closed. A
+        # normal import, including all the cases above, never needs a catalog.
+        enriched = root / "enriched.json"
+        flags = ("--models-dev", "--file", str(enriched))
+        run("pi", extra=flags, expected=3)
+        assert not enriched.exists()
+        run("pi", None, ("--restore", *flags), expected=None)
+        for client in ("claude", "codex"):
+            run(client, extra=flags, expected=None)
+        catalog.write_text(json.dumps({"openai": {"models": {"gpt-4o": {
+            "name": "GPT-4o", "limit": {"context": 128000, "output": 16384},
+            "modalities": {"input": ["text", "image", "pdf"], "output": ["text"]},
+            "reasoning": False, "tool_call": True,
+            "cost": {"input": 2.5, "output": 10, "cache_read": 1.25},
+            "headers": {"Authorization": "must-not-be-written"}}}}}))
+        for fmt in ("pi", "opencode", "legacy"):
+            client = "pi" if fmt == "pi" else "opencode"
+            path = root / (fmt + "-catalog.json")
+            plain = ("--file", str(path)) + (("--legacy",) if fmt == "legacy" else ())
+            run(client, "gpt-4o", plain)  # upgrade a previous Gale default
+            original = path.read_bytes()
+            opts = (*plain, "--models-dev")
+            preview = run(client, "gpt-4o", (*opts, "--dry-run"))
+            assert preview["models_dev_matches"] == 1 and preview["would_change"]
+            assert "128000" in str(preview["settings"]) and path.read_bytes() == original
+            saved = run(client, "gpt-4o", opts)
+            assert Path(saved["backup"]).read_bytes() == original
+            assert "must-not-be-written" not in path.read_text()
+            doc = json.loads(path.read_text())
+            models = doc["provider" if fmt == "legacy" else "providers"]["gale"]["models"]
+            model = models[0] if client == "pi" else models["gpt-4o"]
+            assert model["name"] == "GPT-4o" and model["cost"]["input"] == 2.5
+            if fmt == "pi":
+                assert model["contextWindow"] == 128000 and model["maxTokens"] == 16384
+                assert model["input"] == ["text", "image"] and model["cost"]["cacheRead"] == 1.25
+            elif fmt == "legacy":
+                assert model["tool_call"] and not model["reasoning"] and model["cost"]["cache_read"] == 1.25
+            else:
+                assert model["limit"]["output"] == 16384 and model["cost"]["cache"]["read"] == 1.25
+                assert model["capabilities"]["tools"] and model["capabilities"]["reasoning"] == {"supported": False}
+            assert not run(client, "gpt-4o", opts)["changed"]
+            model["name"] = "Custom"
+            model["cost"] = {"input": 0}
+            path.write_text(json.dumps(doc))
+            again = run(client, "gpt-4o", opts)
+            assert "Custom" not in str(again["settings"])
+            assert '"Custom"' in path.read_text() and '"input": 0' in path.read_text() and '"output": 10' in path.read_text()
+            assert run(client, "unlisted", opts)["models_dev_matches"] == 0
 
         legacy = root / "legacy.json"
         run("opencode", extra=("--file", str(legacy), "--legacy"))

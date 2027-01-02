@@ -105,11 +105,73 @@ struct SettingSummary {
     bool operator==(const SettingSummary &) const = default;
 };
 
+inline json piDefaults(const std::string &model) {
+    return {{"type", "chat"}, {"id", model}, {"name", model}, {"reasoning", false},
+            {"input", {"text"}}, {"contextWindow", 32000}, {"maxTokens", 4096},
+            {"cost", {{"input", 0}, {"output", 0}, {"cacheRead", 0}, {"cacheWrite", 0}}}};
+}
+
+// Project only supported fields. OpenCode's current schema and its legacy
+// provider schema use different shapes for capabilities and cache pricing.
+inline json catalogFields(const gale::CatalogModel &info, bool pi, bool legacy) {
+    json fields = json::object();
+    if (!info.name.empty()) fields["name"] = info.name;
+    if (pi) {
+        if (info.context) fields["contextWindow"] = *info.context;
+        if (info.output) fields["maxTokens"] = *info.output;
+        if (info.reasoning) fields["reasoning"] = *info.reasoning;
+        for (const auto &input : info.inputs) {
+            if (input == "text" || input == "image") fields["input"].push_back(input);
+        }
+    } else {
+        if (info.context && info.output) fields["limit"] = {{"context", *info.context}, {"output", *info.output}};
+        const auto capabilities = legacy ? "modalities" : "capabilities";
+        if (!info.inputs.empty()) fields[capabilities]["input"] = info.inputs;
+        if (!info.outputs.empty()) fields[capabilities]["output"] = info.outputs;
+        if (legacy) {
+            if (info.reasoning) fields["reasoning"] = *info.reasoning;
+            if (info.tool_call) fields["tool_call"] = *info.tool_call;
+        } else {
+            if (info.reasoning) fields["capabilities"]["reasoning"]["supported"] = *info.reasoning;
+            if (info.tool_call) fields["capabilities"]["tools"] = *info.tool_call;
+        }
+    }
+    if (info.price_in && info.price_out) {
+        auto &cost = fields["cost"];
+        cost = {{"input", *info.price_in}, {"output", *info.price_out}};
+        if (pi || legacy) {
+            if (info.cache_read) cost[pi ? "cacheRead" : "cache_read"] = *info.cache_read;
+            if (info.cache_write) cost[pi ? "cacheWrite" : "cache_write"] = *info.cache_write;
+        } else {
+            if (info.cache_read) cost["cache"]["read"] = *info.cache_read;
+            if (info.cache_write) cost["cache"]["write"] = *info.cache_write;
+        }
+    }
+    return fields;
+}
+
+// Only values from the public catalog enter the preview, never the contents
+// of an existing client file (which may include secrets and custom headers).
+inline void fillMissing(json &target, const json &fields, const std::string &scope,
+                        std::vector<SettingSummary> &entries) {
+    for (auto it = fields.begin(); it != fields.end(); ++it) {
+        if (it->is_object()) {
+            if (!target.contains(it.key())) target[it.key()] = json::object();
+            if (target[it.key()].is_object())
+                fillMissing(target[it.key()], *it, scope + "." + it.key(), entries);
+        } else if (!target.contains(it.key())) {
+            target[it.key()] = *it;
+            entries.push_back({scope, it.key(), it->dump()});
+        }
+    }
+}
+
 // Build the redacted preview alongside the merge. A batch parses and serializes
 // the file only once, and never includes client-owned values in the preview.
 inline std::string mergeJson(std::string_view client, std::string_view original, const std::string &url,
                              const std::vector<std::string> &requested, bool authenticated,
-                             bool legacy_opencode, std::vector<SettingSummary> &entries) {
+                             bool legacy_opencode, std::vector<SettingSummary> &entries,
+                             const gale::ModelCatalog *catalog) {
     auto doc = original.empty() ? json::object() : client == "opencode"
         ? json::parse(normalizeJsonc(original), nullptr, false, true)
         : json::parse(original, nullptr, false);
@@ -148,17 +210,27 @@ inline std::string mergeJson(std::string_view client, std::string_view original,
         entries.push_back({"providers.gale", "baseUrl", url + "/v1"});
         entries.push_back({"providers.gale", "api", "openai-completions"});
         entries.push_back({"providers.gale", "apiKey", authenticated ? "$GALE_API_KEY" : "gale-local"});
-        std::unordered_set<std::string> ids;
-        for (const auto &entry : models) {
-            if (entry.contains("id") && entry["id"].is_string()) ids.insert(entry["id"].get<std::string>());
+        std::unordered_map<std::string, std::size_t> ids;
+        for (std::size_t i = 0; i < models.size(); ++i) {
+            const auto &entry = models.at(i);
+            if (entry.contains("id") && entry["id"].is_string()) ids.emplace(entry["id"].get<std::string>(), i);
         }
         for (const auto &model : requested) {
-            const bool added = ids.insert(model).second;
+            const auto [pos, added] = ids.emplace(model, models.size());
             entries.push_back({"providers.gale", "models", model + (added ? " (<added>)" : " (<preserved>)")});
-            if (!added) continue;
-            models.push_back({{"type", "chat"}, {"id", model}, {"name", model},
-                {"reasoning", false}, {"input", {"text"}}, {"contextWindow", 32000}, {"maxTokens", 4096},
-                {"cost", {{"input", 0}, {"output", 0}, {"cacheRead", 0}, {"cacheWrite", 0}}}});
+            if (added) models.push_back(piDefaults(model));
+            if (!catalog || !catalog->contains(model)) continue;
+            auto &entry = models.at(pos->second);
+            const auto fields = catalogFields(catalog->at(model), true, false);
+            // An unmodified Gale template can be upgraded on a second import.
+            // For edited entries, retain every supplied field, even zero prices.
+            if (added || entry == piDefaults(model)) {
+                json enriched = json::object();
+                fillMissing(enriched, fields, "models.dev." + model, entries);
+                entry.update(enriched, true);
+            } else {
+                fillMissing(entry, fields, "models.dev." + model, entries);
+            }
         }
     } else {
         const bool legacy = legacy_opencode || (doc.contains("provider") && !doc.contains("providers"));
@@ -193,6 +265,12 @@ inline std::string mergeJson(std::string_view client, std::string_view original,
         for (const auto &model : requested) {
             entries.push_back({prefix + ".models", model, models.contains(model) ? "<preserved>" : "<added>"});
             auto &model_config = objectField(models, model.c_str());
+            if (catalog && catalog->contains(model)) {
+                if (model_config.size() == 1 && model_config.contains("name") && model_config["name"] == model)
+                    model_config.erase("name");
+                fillMissing(model_config, catalogFields(catalog->at(model), false, legacy),
+                            "models.dev." + model, entries);
+            }
             if (!model_config.contains("name")) model_config["name"] = model;
         }
     }
@@ -469,7 +547,7 @@ inline std::expected<Plan, std::string_view> readTarget(
 inline std::expected<Plan, std::string_view> prepare(
     std::string_view client, const std::string &file, const std::string &url,
     const std::vector<std::string> &models, bool authenticated, const fs::path &protected_path,
-    bool legacy_opencode = false) {
+    bool legacy_opencode = false, const gale::ModelCatalog *catalog = nullptr) {
     if (models.empty() || !std::ranges::all_of(models, concreteModel) ||
         (models.size() > 1 && client != "pi" && client != "opencode")) {
         return std::unexpected("Choose a concrete Gale model ID");
@@ -478,7 +556,7 @@ inline std::expected<Plan, std::string_view> prepare(
     if (!plan) return plan;
     try {
         plan->updated = client == "codex" ? mergeCodex(plan->original, url, models.front(), authenticated, plan->summary)
-            : mergeJson(client, plan->original, url, models, authenticated, legacy_opencode, plan->summary);
+            : mergeJson(client, plan->original, url, models, authenticated, legacy_opencode, plan->summary, catalog);
     } catch (const std::exception &) {
         return std::unexpected("Invalid harness configuration. The file was left untouched.");
     }

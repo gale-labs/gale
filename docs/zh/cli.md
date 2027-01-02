@@ -384,6 +384,19 @@ Pi 在 `models.json` 中保留已有模型并加入 `gale/<模型 ID>`，OpenCod
 
 如果只想临时接入，可在桌面端的**客户端接入**卡片切换 OpenAI、Claude Code 或 cURL，复制地址或示例，不改客户端文件。启用鉴权时，先在当前终端设置 `GALE_API_KEY`；Claude Code 示例会用它设置 `ANTHROPIC_AUTH_TOKEN`。没有具体路由时，将示例中的 `MODEL_ID` 换成实际模型名。
 
+### 从 models.dev 补全模型信息
+
+配置 Pi 或 OpenCode 时，打开**从 models.dev 自动填充**，再点**检查文件**。预览会显示匹配数量和将要补充的字段。CLI 使用 `--models-dev`：
+
+```bash
+gale harness pi --model gpt-4o --models-dev --dry-run
+gale harness opencode --all-models --models-dev --dry-run
+```
+
+核对后去掉 `--dry-run` 写入。Gale 按客户端格式补充显示名、上下文窗口、最大输出、推理与输入能力、参考价格等，不改变模型 ID。完全未改动的 Gale 默认模型模板可直接升级；已有自定义条目只补缺失字段。未匹配的新模型沿用普通导入的默认值。OpenCode v1 也支持；Claude Code 和 Codex 只设置默认模型，不使用目录。
+
+此功能默认关闭。开启后从 `https://models.dev/api.json` 下载公开目录，在本机按 ID 精确匹配，不向 models.dev 发送中转站地址、密钥或模型列表。支持 `openai/gpt-4o` 等带厂商前缀的 ID；同名模型优先采用可识别的原厂条目，无法区分时跳过，不猜测自定义别名。进程内缓存一小时。离线使用可把 `GALE_MODELS_DEV_FILE` 指向已下载的 `api.json`。目录加载失败时不会写入文件，可关闭自动填充后重试。
+
 ### 恢复客户端配置
 
 在同一个窗口选择客户端和配置文件，点**恢复备份…**，从列表里选备份（按修改时间从新到旧），核对目标路径后点**确认恢复**。恢复会替换整个文件，包括接入后手动编辑的部分；Gale 会先备份当前版本，便于撤销。多次接入后，最近的备份不一定是最初的版本。
