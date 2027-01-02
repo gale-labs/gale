@@ -212,6 +212,8 @@ Public CA certificates use the system trust store. For a private CA, set `GALE_C
 
 gale supports both provider-level default pricing and **per-model pricing overrides** (`model_prices`).
 
+In the relay editor, enter model IDs under **Models & pricing** and select **Fill missing from models.dev**. Only models with both input and output prices are added to the draft. Existing rows are preserved. Review the reference prices (USD per million tokens) before saving: your relay may charge different rates. See the [CLI guide](cli.md) for offline catalog and matching rules.
+
 `price_in_per_million` / `price_out_per_million` specify the default per-million-token input and output prices (USD) for a provider. Because different models hosted on the same relay often carry drastically different rates (e.g. `gpt-4o` vs `gpt-4o-mini`, or `claude-3-5-sonnet` vs `claude-3-5-haiku`), you can specify per-model price overrides using the `model_prices` object:
 
 ```jsonc

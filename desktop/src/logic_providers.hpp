@@ -2,6 +2,7 @@
 
 #ifndef GALE_DESKTOP_MODULE_BUILD
 #include "logic_routes.hpp"
+#include <unordered_set>
 #endif
 
 #ifndef LRDESKTOP_EXPORT
@@ -236,6 +237,56 @@ inline std::vector<ModelPriceRow> modelPriceRows(std::string_view text) {
         out.push_back(std::move(row));
     }
     return out;
+}
+
+struct MissingModelPrices {
+    std::vector<std::string> ids;
+    std::size_t existing = 0;
+};
+
+// Work from the live rows, not the saved config: even a half-typed price or a
+// deliberate zero reserves its ID. Preserve draft order and exact spelling.
+inline MissingModelPrices missingModelPrices(std::string_view models,
+                                             const std::vector<ModelPriceRow> &rows) {
+    std::unordered_set<std::string> reserved, seen;
+    for (const auto &row : rows) {
+        reserved.insert(trim(row.fields[0]));
+    }
+    MissingModelPrices request;
+    for (const auto &id : lines(models)) {
+        // A comma cannot round-trip through the editor's `model, in, out` format.
+        if (id.contains('*') || id.contains(',') ||
+            std::ranges::any_of(id, [](unsigned char c) { return c < 0x20 || c == 0x7f; }) ||
+            !seen.insert(id).second) {
+            continue;
+        }
+        if (reserved.contains(id)) {
+            ++request.existing;
+        } else {
+            request.ids.push_back(id);
+        }
+    }
+    return request;
+}
+
+// The headless editor tests don't import gale.core. Only the catalog's two
+// optional USD-per-million prices are needed here; missing is not zero.
+inline std::vector<ModelPriceRow> modelPriceAdditions(const std::vector<std::string> &ids,
+                                                     const auto &catalog) {
+    std::vector<ModelPriceRow> additions;
+    const auto valid = [](const std::optional<double> &price) {
+        return price && std::isfinite(*price) && *price >= 0.0;
+    };
+    for (const auto &id : ids) {
+        const auto found = catalog.find(id);
+        if (found == catalog.end()) continue;
+        const auto &model = found->second;
+        if (!valid(model.price_in) || !valid(model.price_out)) continue;
+        additions.push_back({.id = nextRowId(),
+                             .fields = {id, std::format("{}", *model.price_in),
+                                        std::format("{}", *model.price_out)}});
+    }
+    return additions;
 }
 
 // A row with no model is dropped: an empty row is what "+ Add model price"
@@ -1254,8 +1305,8 @@ inline ProviderDraft draftOf(const Provider &provider) {
     draft.connect_timeout_sec = std::to_string(provider.connect_timeout_sec);
     draft.max_concurrent = std::to_string(provider.max_concurrent);
     draft.requests_per_minute = std::to_string(provider.requests_per_minute);
-    draft.price_in = std::format("{:.6g}", provider.price_in);
-    draft.price_out = std::format("{:.6g}", provider.price_out);
+    draft.price_in = std::format("{}", provider.price_in);
+    draft.price_out = std::format("{}", provider.price_out);
     draft.supports_stream = provider.supports_stream;
     for (const auto &model : provider.models) {
         draft.models += (draft.models.empty() ? "" : "\n") + model;
@@ -1268,8 +1319,7 @@ inline ProviderDraft draftOf(const Provider &provider) {
     }
     for (const auto &price : provider.model_prices) {
         draft.model_prices += (draft.model_prices.empty() ? "" : "\n") +
-                              std::format("{}, {:.6g}, {:.6g}", price.model, price.price_in,
-                                          price.price_out);
+                              std::format("{}, {}, {}", price.model, price.price_in, price.price_out);
     }
     return draft;
 }

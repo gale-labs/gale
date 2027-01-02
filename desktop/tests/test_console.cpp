@@ -18,6 +18,7 @@
 #include <format>
 #include <limits>
 #include <string>
+#include <unordered_map>
 
 #include "lr_test_check.h"
 
@@ -478,6 +479,60 @@ void testProvidersAndParsing() {
                     std::string{"Primary"});
         LR_CHECK_MSG(after["config"]["providers"][0].is_string(),
                      "the malformed entry is carried through untouched");
+    }
+
+    LR_GROUP("models.dev requests only missing concrete IDs and never replaces a draft row");
+    {
+        auto rows = detail::modelPriceRows("kept, 0, 0\nnew, , 1\nother, 2, 3");
+        rows.at(1).fields[0] = " new\t";
+        rows.push_back({.id = detail::nextRowId(), .fields = {"", "4", ""}});
+        const auto original = rows;
+        const std::string models = "\n *\ngpt-*\nkept\n kept \nnew\n New \r\norg/model\nNew\n"
+                                   "unknown\npartial\nnegative\ninfinite\nbad,id\nbad\tid\n";
+        const auto request = detail::missingModelPrices(models, rows);
+        LR_CHECK_EQ(request.existing, std::size_t{2});
+        LR_CHECK_EQ(joinStringList(request.ids),
+                    std::string{"New\norg/model\nunknown\npartial\nnegative\ninfinite"});
+        LR_CHECK_MSG(detail::missingModelPrices(" \nfoo-*\n", rows).ids.empty(),
+                     "wildcards alone must not trigger a lookup");
+
+        struct Prices {
+            std::optional<double> price_in, price_out;
+        };
+        const std::unordered_map<std::string, Prices> catalog{
+            {"kept", {1, 2}}, {"new", {3, 4}}, {"org/model", {1.23456789, 3}}, {"New", {0, 0}},
+            {"partial", {1, std::nullopt}}, {"negative", {-1, 2}},
+            {"infinite", {3, std::numeric_limits<double>::infinity()}}, {"extra", {5, 6}}};
+        const auto additions = detail::modelPriceAdditions(request.ids, catalog);
+        LR_CHECK_EQ(detail::joinModelPriceRows(additions), std::string{"New, 0, 0\norg/model, 1.23456789, 3"});
+        LR_CHECK_EQ(request.ids.size() - additions.size(), std::size_t{4});
+        rows.insert(rows.end(), additions.begin(), additions.end());
+        LR_CHECK_MSG(std::ranges::starts_with(rows, original), detail::joinModelPriceRows(rows));
+        const auto retry = detail::missingModelPrices(models, rows);
+        LR_CHECK_EQ(retry.existing, std::size_t{4});
+        LR_CHECK_MSG(detail::modelPriceAdditions(retry.ids, catalog).empty(), joinStringList(retry.ids));
+        const auto complete = detail::missingModelPrices("New\nkept\norg/model", rows);
+        LR_CHECK_MSG(complete.ids.empty(), joinStringList(complete.ids));
+        LR_CHECK_EQ(complete.existing, std::size_t{3});
+    }
+
+    LR_GROUP("adding prices to a draft preserves precise relay defaults and overrides on save");
+    {
+        auto provider = parsePage(1, 200, providerDocument()).providers.at(0);
+        provider.price_in = 0.123456789;
+        provider.price_out = 1.987654321;
+        provider.model_prices = {{"gpt-4o", 2.123456789, 5.987654321}};
+        auto draft = draftOf(provider);
+        draft.model_prices += "\nother, 0, 2.5";
+        std::string error;
+        const auto entry = providerEntryFromDraft(draft, false, Json::object(), error);
+        LR_CHECK_MSG(error.empty(), error);
+        LR_CHECK_MSG(entry.at("price_in_per_million") == provider.price_in, entry.dump());
+        LR_CHECK_MSG(entry.at("price_out_per_million") == provider.price_out, entry.dump());
+        const auto &prices = entry.at("model_prices");
+        LR_CHECK_MSG(prices.at("gpt-4o").at("price_in_per_million") == 2.123456789, prices.dump());
+        LR_CHECK_MSG(prices.at("gpt-4o").at("price_out_per_million") == 5.987654321, prices.dump());
+        LR_CHECK_MSG(prices.at("other").at("price_out_per_million") == 2.5, prices.dump());
     }
 
     LR_GROUP("editor rows keep a stable id so deleting one does not shift widget state");

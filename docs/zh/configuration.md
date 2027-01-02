@@ -212,6 +212,8 @@
 
 gale 支持为每个中转站设置全局默认单价，同时也支持**按模型单独配置差异化单价**（`model_prices`）。
 
+在中转站编辑器的**模型与价格**页填写模型 ID，点击**从 models.dev 补全价格**，可把同时具有输入和输出参考价的模型加入草稿。已有价格行不会被覆盖。目录价格以美元/百万 token 计，不一定等于中转站实际收费，核对后再保存。目录下载与离线匹配规则见[客户端自动填充](cli.md#从-modelsdev-补全模型信息)。
+
 `price_in_per_million` / `price_out_per_million` 是该中转站的全局输入/输出每百万 token 单价（美元）。而在同一个中转站下，不同模型的调用成本往往天差地别（例如 `gpt-4o` 与 `gpt-4o-mini`，或 `claude-3-5-sonnet` 与 `claude-3-5-haiku`）。通过 `model_prices` 字典，可以为特定模型覆盖单独的价格：
 
 ```jsonc

@@ -370,6 +370,19 @@ struct ProviderDiscovery {
     std::string summary;
     std::vector<std::string> models;
 };
+
+struct PriceLookup {
+    bool busy = false;
+    std::string summary;
+    std::string error;
+};
+
+std::string priceSummary(std::size_t added, std::size_t existing, std::size_t unavailable) {
+    return std::format("{} {}  ·  {} {}  ·  {} {}",
+                       tr({"Added to draft:", "草稿新增："}), added,
+                       tr({"Existing rows kept:", "保留已有行："}), existing,
+                       tr({"No complete price:", "未找到完整价格："}), unavailable);
+}
 } // namespace
 
 export [[huxerui::composable]]
@@ -382,6 +395,8 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
     auto error = UseState(std::string{});
     auto tab = UseState<std::size_t>(0);
     auto discovery = UseState(ProviderDiscovery{});
+    auto price_lookup = UseState(PriceLookup{});
+    const auto locked = [=] { return busy.Get() || discovery->busy || price_lookup->busy; };
     auto picked = UseState(std::vector<std::string>{});
     auto create_routes = UseState(true);
     auto reveal_key = UseState(false);
@@ -473,8 +488,17 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
         std::ranges::find(choices, current_protocol) - choices.begin());
     const std::string active_protocol = choices.empty() ? std::string{} : choices[selected_protocol];
 
+    const auto clear_lookup = [price_lookup] {
+        if (!price_lookup->summary.empty() || !price_lookup->error.empty()) {
+            price_lookup = PriceLookup{};
+        }
+    };
+    const auto set_models = [=](const TextEditingValue &value) {
+        models = value;
+        clear_lookup();
+    };
     const auto close = [=] {
-        if (!busy && !discovery->busy) {
+        if (!locked()) {
             editor.Update([](ProviderEditor &state) { state.open = false; });
         }
     };
@@ -547,7 +571,7 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                         manual_protocol = true;
                         stream = choice.supports_stream;
                         if (!choice.models.empty()) {
-                            models = TextEditingValue::FromText(joinStringList(choice.models));
+                            set_models(TextEditingValue::FromText(joinStringList(choice.models)));
                         }
                         discovery = ProviderDiscovery{};
                         picked = std::vector<std::string>{};
@@ -584,7 +608,7 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                        .Placeholder(tr({"https://relay.example.com/v1", "https://relay.example.com/v1"}))
                        .OnChanged([=](const TextEditingValue &value) {
                            base_url = value;
-                           if (!discovery->models.empty()) models = TextEditingValue::FromText(initial.models);
+                           if (!discovery->models.empty()) set_models(TextEditingValue::FromText(initial.models));
                            discovery = ProviderDiscovery{};
                            picked = std::vector<std::string>{};
                        }));
@@ -600,7 +624,7 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                                              : tr({"unchanged", "保持不变"}))
                        .OnChanged([=](const TextEditingValue &value) {
                            api_key = value;
-                           if (!discovery->models.empty()) models = TextEditingValue::FromText(initial.models);
+                           if (!discovery->models.empty()) set_models(TextEditingValue::FromText(initial.models));
                            discovery = ProviderDiscovery{};
                            picked = std::vector<std::string>{};
                        }));
@@ -627,7 +651,7 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                 manual_protocol = true;
                 protocol = TextEditingValue::FromText(choices[creating ? position - 1 : position]);
             }
-            if (!discovery->models.empty()) models = TextEditingValue::FromText(initial.models);
+            if (!discovery->models.empty()) set_models(TextEditingValue::FromText(initial.models));
             discovery = ProviderDiscovery{};
             picked = std::vector<std::string>{};
         })));
@@ -745,15 +769,15 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
     pricing.Add(TextField(models)
                     .Label(tr({"Models, one per line", "模型，每行一个"}))
                     .LineLimits(TextFieldLineLimits::MultiLine(3, 8))
-                    .OnChanged([models](const TextEditingValue &value) { models = value; }));
+                    .OnChanged(set_models));
     auto &discovery_section = compact ? connection : pricing;
     discovery_section.Add(Column {
         TonalBtn(
             Button(discovery->busy ? tr({"Discovering...", "发现中…"})
                                    : tr({"Detect connection & models", "检测连接与模型"}))
-                .With(Enabled(!discovery->busy && !busy && !normalized_url.empty()))
+                .With(Enabled(!locked() && !normalized_url.empty()))
                 .OnClick([=] {
-                    if (discovery->busy) {
+                    if (locked()) {
                         return;
                     }
                     discovery = ProviderDiscovery{.busy = true};
@@ -784,7 +808,7 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                         }
                         if (compact && !found.models.empty()) {
                             picked = found.models;
-                            models = TextEditingValue::FromText(joinStringList(found.models));
+                            set_models(TextEditingValue::FromText(joinStringList(found.models)));
                         }
                         discovery = std::move(found);
                     });
@@ -806,7 +830,7 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                     next.erase(found);
                 }
                 picked = std::move(next);
-                if (compact) models = TextEditingValue::FromText(joinStringList(picked.Get()));
+                if (compact) set_models(TextEditingValue::FromText(joinStringList(picked.Get())));
             }));
         }
         discovery_section.Add(InsetSurface(Column {
@@ -816,11 +840,11 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                     .With(Grow()),
                 TextBtn(Button(tr({"Select all", "全选"})).OnClick([=] {
                     picked = discovery->models;
-                    if (compact) models = TextEditingValue::FromText(joinStringList(picked.Get()));
+                    if (compact) set_models(TextEditingValue::FromText(joinStringList(picked.Get())));
                 })),
                 TextBtn(Button(tr({"Clear selection", "清空选择"})).OnClick([=] {
                     picked = std::vector<std::string>{};
-                    if (compact) models = TextEditingValue::FromText("");
+                    if (compact) set_models(TextEditingValue::FromText(""));
                 }), true),
             }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
             StyledScroll(
@@ -836,7 +860,7 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                     .OnClick([=] {
                         const std::vector<std::string> merged = mergeDiscoveredModels(
                             parseStringList(models->text), picked.Get());
-                        models = TextEditingValue::FromText(joinStringList(merged));
+                        set_models(TextEditingValue::FromText(joinStringList(merged)));
                         discovery.Update([](ProviderDiscovery &state) { state.models.clear(); });
                         picked = std::vector<std::string>{};
                     }),
@@ -857,15 +881,61 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
             .With(Grow())
             .OnChanged([price_out](const TextEditingValue &value) { price_out = value; }),
     }.With(Spacing(10.0F)));
+    const auto fill_prices = [=] {
+        if (locked()) return;
+        const std::string model_text = models->text;
+        const auto request = detail::missingModelPrices(model_text, price_rows.Get());
+        if (request.ids.empty()) {
+            price_lookup = PriceLookup{.summary = request.existing
+                ? priceSummary(0, request.existing, 0)
+                : tr({"Enter concrete model IDs above, one per line.", "请在上方填写具体模型 ID，每行一个。"})};
+            return;
+        }
+        const auto original = price_rows.Get();
+        price_lookup = PriceLookup{.busy = true};
+        tasks.Launch([=]() -> Task<void> {
+            const auto result = co_await lookupModelsDevAsync(request.ids);
+            // A late reply must never apply to a reopened editor, a different
+            // model list or a price the operator has started entering.
+            if (!editor->open || editor->creating != creating || editor->id != editing_id ||
+                models->text != model_text || price_rows.Get() != original) {
+                price_lookup = PriceLookup{.error = tr({"Draft changed. Retry to fill missing prices.",
+                                                        "草稿已更改，请重新补全价格。"})};
+                co_return;
+            }
+            if (!result) {
+                price_lookup = PriceLookup{.error = tr({"Could not load models.dev. Prices unchanged. Try again.",
+                                                        "无法加载 models.dev。价格未变，请重试。"})};
+                co_return;
+            }
+            const auto additions = detail::modelPriceAdditions(request.ids, *result);
+            if (!additions.empty()) {
+                price_rows.Update([&](ModelPriceRows &rows) {
+                    rows.insert(rows.end(), additions.begin(), additions.end());
+                });
+            }
+            price_lookup = PriceLookup{
+                .summary = priceSummary(additions.size(), request.existing, request.ids.size() - additions.size())};
+        });
+    };
     pricing.Add(Column {
-        SectionTitle(tr({"Per-model prices", "按模型定价"}),
-                     tr({"Only the models that differ from the relay default",
-                         "只填与中转站默认价不同的模型"})),
+        Row {
+            SectionTitle(tr({"Per-model prices", "按模型定价"}),
+                         tr({"Reference prices in USD per 1M tokens. Review before saving.",
+                             "参考价为每百万 token 的美元价格，请核对后保存。"})).With(Grow()),
+            TonalBtn(Button(price_lookup->busy ? tr({"Loading prices…", "加载价格中…"})
+                                              : tr({"Fill missing from models.dev", "从 models.dev 补全价格"}))
+                         .With(Enabled(!locked() && !target_missing))
+                         .OnClick(fill_prices), true),
+        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
+        price_lookup->error.empty() ? View{} : ErrorText(price_lookup->error),
+        price_lookup->summary.empty() ? View{} : Caption(price_lookup->summary),
         ForEach(std::views::iota(std::size_t{0}, price_rows->size()), [=](std::size_t row) {
-            return ModelPriceRowWidget(row, price_rows, [=] {}).Key(price_rows->at(row).id);
+            return ModelPriceRowWidget(row, price_rows, clear_lookup).Key(price_rows->at(row).id);
         }),
         Row {
             TonalBtn(Button(tr({"Add model price", "新增模型价格"})).OnClick([=] {
+                clear_lookup();
                 price_rows.Update([](ModelPriceRows &state) {
                     state.push_back({.id = detail::nextRowId(), .fields = {}});
                 });
@@ -944,7 +1014,7 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                 : names.empty() ? std::string{tr({"No new routes to add.", "没有可新增的路由。"})}
                                 : std::format("{} {}", tr({"Client model IDs:", "客户端可用模型："}), modelSummary(names))),
         }.With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Stretch),
-               Enabled(!busy && !discovery->busy));
+               Enabled(!locked()));
     }
 
     Views body;
@@ -971,15 +1041,16 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
             Tabs({tr({"Connection", "连接"}), tr({"Models & pricing", "模型与价格"}),
                   tr({"Traffic", "流量"}), tr({"Advanced", "高级"})},
                  tab)
+                .With(Enabled(!locked()))
                 .OnChanged([tab](std::size_t position) { tab = position; })
         },
         compact ? View{StyledScroll(Column { std::move(body) }.With(Spacing(10.0F),
                                                                   CrossAlign(CrossAxisAlignment::Stretch)))
-                         .With(Frame{.max_height = 420.0F}, Enabled(!busy && !discovery->busy))}
+                         .With(Frame{.max_height = 420.0F}, Enabled(!locked()))}
                 : View{StyledScroll(
                            Column { std::move(body) }.With(Spacing(10.0F),
                                                            CrossAlign(CrossAxisAlignment::Stretch)))
-                           .With(Frame{.height = 420.0F}, Enabled(!busy && !discovery->busy))},
+                           .With(Frame{.height = 420.0F}, Enabled(!locked()))},
         std::move(route_controls),
         target_missing
             ? View{ErrorText(tr({"This relay was deleted elsewhere; cancel or reload.",
@@ -993,14 +1064,14 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
             compact ? View{TextBtn(Button(tr({"More options", "更多选项"})).OnClick([=] {
                 tab = 3;
                 show_advanced = true;
-            }).With(Enabled(!busy && !discovery->busy)), true)}
+            }).With(Enabled(!locked())), true)}
                     : creating ? View{TextBtn(Button(tr({"Simple view", "简洁模式"})).OnClick([=] {
                           tab = 0;
                           show_advanced = false;
-                      }).With(Enabled(!busy && !discovery->busy)), true)} : View{},
+                      }).With(Enabled(!locked())), true)} : View{},
             stale_revision
                 ? View{OutlinedBtn(Button(tr({"Reload latest", "重新加载最新配置"}))
-                                       .With(Enabled(!busy && !discovery->busy))
+                                       .With(Enabled(!locked()))
                                        .OnClick([=] {
                                            if (!creating && seed_index < data.providers.size()) {
                                                const ProviderDraft next = draftOf(data.providers[seed_index]);
@@ -1027,7 +1098,7 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                                                project = TextEditingValue::FromText(next.project);
                                                credentials_file = TextEditingValue::FromText(next.credentials_file);
                                                note = TextEditingValue::FromText(next.note);
-                                               models = TextEditingValue::FromText(next.models);
+                                               set_models(TextEditingValue::FromText(next.models));
                                                groups = TextEditingValue::FromText(next.groups);
                                                headers = TextEditingValue::FromText(next.headers);
                                                price_rows = detail::modelPriceRows(next.model_prices);
@@ -1049,12 +1120,12 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
                                            base_revision = server_revision;
                                        }))}
                 : View{},
-            OutlinedBtn(Button(tr({"Cancel", "取消"})).OnClick(close)),
+            OutlinedBtn(Button(tr({"Cancel", "取消"})).With(Enabled(!locked())).OnClick(close)),
             Button(busy ? tr({"Saving...", "保存中…"})
                         : creating ? tr({"Add relay", "添加中转站"}) : tr({"Save relay", "保存中转站"}))
-                .With(Enabled(!busy && !discovery->busy && !normalized_url.empty() && !target_missing))
+                .With(Enabled(!locked() && !normalized_url.empty() && !target_missing))
                 .OnClick([=] {
-                    if (busy) {
+                    if (locked()) {
                         return;
                     }
                     const ProviderDraft pending = draft();
