@@ -485,7 +485,7 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                     visible_routes.push_back(i);
                 }
             }
-            const std::string policy = routingPolicyOf(data->config_json);
+            const std::string policy = data->routing_policy;
             Views wall;
             for (const std::size_t position : visible_routes) {
                 const Route &route = data->routes[position];
@@ -512,7 +512,7 @@ View PageView(std::size_t index, State<std::string> key, State<std::array<std::s
                                                          : std::string{};
                         }),
                     TonalBtn(
-                        Button(tr({"Auto-map models", "自动映射模型"}))
+                        Button(tr({"Auto-route", "自动路由"}))
                             .With(Enabled(!data->providers.empty()))
                             .OnClick([=] {
                                 mapping = buildMappingPreview(data->providers, data->routes);

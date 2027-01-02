@@ -819,6 +819,62 @@ def verify_relay_login_status(x11, display, mock, shots):
         screenshot(display, os.path.join(shots, "relay-login-status.png"))
 
 
+def verify_mapping(x11, display, mock, shots, expected_name):
+    navigate(x11, display, mock, 218, "/__gale/config")
+    settle(display)
+    before = frame_value(display, region=TITLE_REGION)
+    x11.click(785, 108)  # Auto-route
+    deadline = time.monotonic() + 20
+    while frame_value(display, region=TITLE_REGION) > before - 2000:
+        if time.monotonic() >= deadline:
+            raise AssertionError("automatic route preview did not open")
+        time.sleep(0.2)
+    settle(display)
+    if shots:
+        screenshot(display, os.path.join(shots, "08-mapping-preview.png"))
+    # Wait for the changed rows, not a hover ripple on the clicked button.
+    def click_and_wait(x, y, region):
+        previous = frame_value(display, region=region)
+        x11.click(x, y)
+        wait_frame_change(display, previous, region=region)
+        settle(display)
+
+    click_and_wait(861, 275, (60, 318, 580, 150))  # Expand the first candidate chain.
+    if shots:
+        screenshot(display, os.path.join(shots, "08-mapping-details.png"))
+    click_and_wait(861, 275, (60, 318, 580, 150))
+    click_and_wait(58, 355, (725, 342, 70, 26))  # The row changes from single relay to skipped.
+    if shots:
+        screenshot(display, os.path.join(shots, "08-mapping-selection.png"))
+    applied = press(x11, display, mock, 836, 587, lambda r: r["method"] == "PUT", "mapping save")
+    mapped = json.loads(applied["body"])["config"]
+    routes = mapped["routes"]
+    assert [route["model"] for route in routes] == ["claude-sonnet-4", "gpt-4o"], routes
+    by_model = {route["model"]: route for route in routes}
+    assert by_model["claude-sonnet-4"]["targets"] == [
+        {"provider": "primary", "model": "anthropic/claude_sonnet_4"},
+        {"provider": "backup", "model": "claude-sonnet-4"},
+    ], by_model["claude-sonnet-4"]["targets"]
+    assert by_model["gpt-4o"]["targets"] == [
+        {"provider": "primary", "model": "gpt-4o"},
+        {"provider": "backup", "model": "gpt-4o"},
+    ], by_model["gpt-4o"]["targets"]
+    assert "gpt-4.1" not in by_model, "an unchecked proposal is not applied"
+    assert mapped["providers"][0]["api_key"] == "", "applying a mapping keeps the stored key"
+    assert "api_key_clear" not in mapped["providers"][0]
+    assert mapped["providers"][1]["api_key"] == "${BACKUP_KEY}"
+    assert mapped["providers"][0]["name"] == expected_name, "the relay name survives"
+    deadline = time.monotonic() + 20
+    while frame_value(display, region=TITLE_REGION) < before - 2000:
+        if time.monotonic() >= deadline:
+            raise AssertionError("automatic route preview did not close after save")
+        time.sleep(0.2)
+    settle(display)
+    if shots:
+        screenshot(display, os.path.join(shots, "09-mapping-applied.png"))
+    return mapped
+
+
 def verify_relay_creation(x11, display, mock, shots):
     """Detect models from an unsaved draft and save the relay with collision-safe routes."""
     CONFIG["config"]["routes"].append({"model": "already-routed", "enabled": True,
@@ -1066,6 +1122,7 @@ def main():
     parser.add_argument("binary")
     parser.add_argument("--shots", default="")
     parser.add_argument("--add-relay-only", action="store_true")
+    parser.add_argument("--mapping-only", action="store_true")
     parser.add_argument("--accounts-only", action="store_true")
     parser.add_argument("--plugin-login-only", action="store_true")
     parser.add_argument("--plugin-market-only", action="store_true")
@@ -1299,6 +1356,10 @@ def main():
         if args.add_relay_only:
             verify_relay_creation(x11, display, mock, shots)
             return
+        if args.mapping_only:
+            verify_mapping(x11, display, mock, shots, "Primary")
+            print("PASS: automatic route preview, selection and save")
+            return
         scroll_base = frame_value(display)
         x11.mouse_wheel(500, 450, 20)
         wait_frame_change(display, scroll_base)
@@ -1414,47 +1475,7 @@ def main():
         # 5. The automatic mapping: preview, drop one proposal, apply. The
         #    routes that reach the gateway must name the relay's own model id,
         #    and the secrets must be exactly what the read returned.
-        navigate(x11, display, mock, 218, "/__gale/config")
-        before_mapping = frame_value(display)
-        x11.click(755, 112)      # Auto-map models
-        deadline = time.monotonic() + 20
-        while abs(frame_value(display) - before_mapping) < 1000:
-            if time.monotonic() >= deadline:
-                raise AssertionError("Auto-map did not paint its modal")
-            time.sleep(0.3)
-        settle(display)
-        if shots:
-            screenshot(display, os.path.join(shots, "08-mapping-preview.png"))
-        # Each proposal now carries an editable route name and a checkbox per
-        # target, so the rows are taller and gpt-4.1's "include" box sits well
-        # below the first proposal's targets.
-        x11.click(58, 464)           # uncheck gpt-4.1: one spelling, one target
-        time.sleep(0.4)
-        x11.click(145, 598)          # Apply
-        # Past the rename's save: the first PUT is step 3's, and matching it
-        # again would assert against the wrong body.
-        applied = mock.wait_for(lambda r: r["method"] == "PUT", what="mapping save",
-                                after=saved_index + 1)
-
-        mapped = json.loads(applied["body"])["config"]
-        routes = mapped["routes"]
-        assert [route["model"] for route in routes] == ["claude-sonnet-4", "gpt-4o"], routes
-        by_model = {route["model"]: route for route in routes}
-        assert by_model["claude-sonnet-4"]["targets"] == [
-            {"provider": "primary", "model": "anthropic/claude_sonnet_4"},
-            {"provider": "backup", "model": "claude-sonnet-4"},
-        ], by_model["claude-sonnet-4"]["targets"]
-        assert by_model["gpt-4o"]["targets"] == [
-            {"provider": "primary", "model": "gpt-4o"},
-            {"provider": "backup", "model": "gpt-4o"},
-        ], by_model["gpt-4o"]["targets"]
-        assert "gpt-4.1" not in by_model, "an unchecked proposal is not applied"
-        assert mapped["providers"][0]["api_key"] == "", "applying a mapping keeps the stored key"
-        assert "api_key_clear" not in mapped["providers"][0]
-        assert mapped["providers"][1]["api_key"] == "${BACKUP_KEY}"
-        assert mapped["providers"][0]["name"] == "Renamed", "the rename from step 3 survives"
-        if shots:
-            screenshot(display, os.path.join(shots, "09-mapping-applied.png"))
+        mapped = verify_mapping(x11, display, mock, shots, "Renamed")
 
         # 6. Logs: the page asks for a window of entries, and typing a query
         #    filters what is on screen. A filter is a view concern, so the only

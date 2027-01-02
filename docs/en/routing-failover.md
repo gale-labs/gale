@@ -35,11 +35,11 @@ In `gale`, **decision logic is strictly decoupled from network I/O**:
 
 ## Automatic Model Mapping
 
-The desktop console's **Routes → Automatic model mapping** action generates explicit routes in bulk:
+The desktop console's **Routes → Auto-route** action generates explicit routes in bulk:
 
-1. Open it to preview mappings from enabled providers' configured models. **Discover and match models** supplements these with model lists fetched using saved connections.
-2. Review public names and targets; rename or deselect entries as needed. For example, `openai/gpt-4o` and `gpt-4o` become a public `gpt-4o` route, while each target retains its original upstream model ID.
-3. Keep the entries you want and choose **Apply** to write and save them in one request.
+1. Preview the configured models of enabled relays. **Fetch models** supplements these using saved connections. **Reset** returns to the configured list.
+2. Read each row left to right. With the priority policy, `gpt-4o → A → B` means the client requests `gpt-4o`, Gale tries A first and can fall back to B. Other policies show candidates rather than a fixed order. Choose **Edit** to rename the client model, inspect upstream IDs such as `openai/gpt-4o`, or exclude a target.
+3. Select the routes to create. During a search, **Select results** and **Deselect results** affect only matching rows. The total includes hidden selections. Review the count and choose **Create N routes** to save them in one request.
 
 Matching recognizes known vendor namespaces, case, underscores/hyphens, and dots/hyphens. Unknown namespaces require exact names. Dates, versions, and suffixes such as `thinking`, `preview`, `mini`, or quantization labels are retained. These are name-based suggestions, not verification that capabilities or actual model versions are identical; review them before applying.
 

@@ -718,6 +718,30 @@ void testSavesAndMappings() {
         LR_CHECK_EQ(preview.skipped, std::size_t{1});
     }
 
+    LR_GROUP("mapping preview shows selected targets and scopes bulk selection to visible results");
+    {
+        MappingPreview preview;
+        preview.proposals = {{"one", "chat", true, {{"a", "chat", true}, {"a", "v/chat", true},
+                                                   {"b", "chat", false}}},
+                             {"two", "image", true, {{"c", "img", true}}}};
+        auto &chat = preview.proposals.front();
+        LR_CHECK_MSG(!mappingChain(chat, true).multiple_relays, "two aliases of a single relay");
+        chat.targets[1].selected = false;
+        chat.targets[2].selected = true;
+        LR_CHECK_EQ(mappingChain(chat, true).relays, std::string{"a  →  b"});
+        LR_CHECK_EQ(mappingChain(chat, false).relays, std::string{"a  ·  b"});
+        LR_CHECK_MSG(mappingChain(chat, true).multiple_relays, "second relay hidden");
+        selectMappingResults(preview, "IMG", false);
+        LR_CHECK_MSG(chat.selected && !preview.proposals.back().selected, "hidden route was deselected");
+        selectMappingResults(preview, "", false);
+        LR_CHECK_EQ(mappingRoutes(preview.proposals).size(), std::size_t{0});
+        selectMappingResults(preview, "chat", true);
+        LR_CHECK_EQ(mappingRoutes(preview.proposals).size(), std::size_t{1});
+        const auto fast = parsePage(2, 200, R"({"config":{"server":{"routing_policy":"fastest"},"routes":[]}})");
+        LR_CHECK_EQ(fast.routing_policy, std::string{"fastest"});
+        LR_CHECK_EQ(parsePage(2, 200, R"({"routes":[]})").routing_policy, std::string{"priority"});
+    }
+
     // ── 13. automatic mapping: validation ──────────────────────────────────
     LR_GROUP("the whole selection is validated before anything is written");
     {

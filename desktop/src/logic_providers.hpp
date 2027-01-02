@@ -1099,6 +1099,32 @@ inline bool mappingMatches(const MappingProposal &proposal, std::string_view que
     });
 }
 
+inline void selectMappingResults(MappingPreview &preview, std::string_view query, bool selected) {
+    for (auto &proposal : preview.proposals) {
+        if (mappingMatches(proposal, query)) proposal.selected = selected;
+    }
+}
+
+// Use the same selected order as mappingRoutes. Several upstream spellings
+// from the same relay do not count as redundancy across relays.
+struct MappingChain {
+    std::string relays;
+    bool multiple_relays = false;
+};
+
+inline MappingChain mappingChain(const MappingProposal &proposal, bool priority) {
+    MappingChain chain;
+    std::string_view first;
+    for (const auto &hop : proposal.targets) {
+        if (!hop.selected) continue;
+        if (first.empty()) first = hop.provider;
+        else chain.relays += priority ? "  →  " : "  ·  ";
+        if (hop.provider != first) chain.multiple_relays = true;
+        chain.relays += hop.provider;
+    }
+    return chain;
+}
+
 inline std::vector<Route> mappingRoutes(const std::vector<MappingProposal> &proposals) {
     std::vector<Route> routes;
     for (const auto &proposal : proposals) {

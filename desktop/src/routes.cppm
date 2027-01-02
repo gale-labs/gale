@@ -64,7 +64,7 @@ View EditRouteCard(std::size_t index, bool creating, PageData data, State<std::s
     auto hop_kinds = UseStateList(std::move(initial_kinds));
 
     const std::vector<std::string> policies = routePolicyChoices(data.config_json);
-    const std::string server_policy = routingPolicyOf(data.config_json);
+    const std::string server_policy = data.routing_policy;
     const std::vector<std::string> groups = allGroupNames(data.providers);
     std::vector<std::string> provider_ids;
     for (const auto &provider : data.providers) {
@@ -494,7 +494,7 @@ View RouteCard(const Route &route, std::size_t index, PageData data, State<std::
     };
 
     const std::string effective_policy =
-        route.policy.empty() ? routingPolicyOf(data.config_json) : route.policy;
+        route.policy.empty() ? data.routing_policy : route.policy;
     std::string route_meta = std::format(
         "{} {}  {} {}", tr({"policy", "策略"}), effective_policy, route.targets.size(),
         tr({"targets", "个目标"}));

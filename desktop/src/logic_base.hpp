@@ -514,6 +514,7 @@ struct PageData {
     Overview overview;
     std::vector<Provider> providers;
     std::vector<Route> routes;
+    std::string routing_policy = "priority";
     std::vector<LogLine> logs;
     std::vector<Plugin> plugins;
     std::vector<Setting> settings;

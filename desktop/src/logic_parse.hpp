@@ -43,6 +43,7 @@ inline PageData parsePage(std::size_t page, int status, std::string_view body) {
     if (page == 1 || page == 2 || page == 5) {
         out.config_json = root.dump(2);
         out.config_path = detail::text(root, "path");
+        out.routing_policy = routingPolicyOf(root);
     }
     detail::readConfigExtras(root, out);
     if (page == 5) {

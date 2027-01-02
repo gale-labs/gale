@@ -929,12 +929,20 @@ View EditProviderCard(bool creating, PageData data, State<std::string> key,
     const auto route_preview = routesForNewProvider(data.config_json, pending_draft);
     View route_controls;
     if (creating && !pending_draft.models.empty()) {
+        std::vector<std::string> names;
+        for (const auto &proposal : route_preview.proposals) names.push_back(proposal.model);
         route_controls = Column {
-            Checkbox(tr({"Create routes automatically", "自动创建路由"}), create_routes)
-                .OnChanged([create_routes](bool value) { create_routes = value; }),
-            Caption(std::format("{} {} · {} {}", route_preview.proposals.size(),
-                                tr({"new routes", "条新路由"}), route_preview.skipped,
-                                tr({"models already covered", "个模型已有路由"}))),
+            Row {
+                Checkbox(tr({"Create routes on save", "保存时自动创建路由"}), create_routes)
+                    .OnChanged([create_routes](bool value) { create_routes = value; }),
+                Caption(std::format("{} {}  ·  {} {}", create_routes.Get() ? names.size() : 0,
+                                    tr({"new routes", "条新路由"}), route_preview.skipped,
+                                    tr({"already routed", "个已有路由，跳过"}))),
+            }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Center)),
+            CaptionLine(!create_routes.Get() ? std::string{tr({"Save the relay only. No routes will be added.",
+                                                                 "仅保存中转站，不添加路由。"})}
+                : names.empty() ? std::string{tr({"No new routes to add.", "没有可新增的路由。"})}
+                                : std::format("{} {}", tr({"Client model IDs:", "客户端可用模型："}), modelSummary(names))),
         }.With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Stretch),
                Enabled(!busy && !discovery->busy));
     }
@@ -1176,35 +1184,44 @@ namespace {
 // targets are individually tickable because a proposal is a fallback chain, and
 // an operator may want the primary without the standby.
 [[huxerui::composable]]
-View MappingProposalRow(const MappingProposal &proposal, State<MappingPreview> mapping) {
+View MappingProposalRow(const MappingProposal &proposal, State<MappingPreview> mapping,
+                        State<std::string> expanded, bool priority) {
     const std::string key = proposal.key;
+    const auto &theme = UseTheme();
+    const bool editing = expanded.Get() == key;
+    const auto chain = mappingChain(proposal, priority);
+    const auto label = proposal.model.empty() ? std::string{tr({"Unnamed model", "未命名模型"})} : proposal.model;
     auto name = UseState(TextEditingValue::FromText(proposal.model));
 
     Views targets;
+    std::size_t rank = 0;
     for (const auto &target : proposal.targets) {
-        targets.Add(Checkbox(std::format("{} / {}", target.provider, target.model),
-                             target.selected)
-                        .OnChanged([=](bool value) {
-                            mapping.Update([&](MappingPreview &state) {
-                                for (auto &entry : state.proposals) {
-                                    if (entry.key != key) {
-                                        continue;
-                                    }
-                                    for (auto &hop : entry.targets) {
-                                        if (hop.provider == target.provider &&
-                                            hop.model == target.model) {
-                                            hop.selected = value;
-                                        }
-                                    }
-                                }
-                            });
-                        }));
+        if (!editing) break;
+        if (target.selected) ++rank;
+        const std::string role = !target.selected ? tr({"Excluded", "未选"})
+            : !priority ? std::format("{} {}", tr({"Target", "候选"}), rank)
+            : rank == 1 ? tr({"Primary", "首选"}) : std::format("{} {}", tr({"Fallback", "备用"}), rank - 1);
+        targets.Add(Row {
+            Checkbox(role, target.selected).With(Frame{.width = 132.0F}).OnChanged([=](bool value) {
+                mapping.Update([&](MappingPreview &state) {
+                    for (auto &entry : state.proposals) {
+                        if (entry.key != key) continue;
+                        for (auto &hop : entry.targets) {
+                            if (hop.provider == target.provider && hop.model == target.model)
+                                hop.selected = value;
+                        }
+                    }
+                });
+            }),
+            BodyStrongLine(target.provider).With(Grow()),
+            MonoLine(target.model).With(Grow(2)),
+        }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)));
     }
 
     return InsetSurface(
         Column {
             Row {
-                Checkbox(tr({"Include", "包含"}), proposal.selected).OnChanged([=](bool value) {
+                Checkbox(label, proposal.selected).With(Grow(3)).OnChanged([=](bool value) {
                     mapping.Update([&](MappingPreview &state) {
                         for (auto &entry : state.proposals) {
                             if (entry.key == key) {
@@ -1213,9 +1230,22 @@ View MappingProposalRow(const MappingProposal &proposal, State<MappingPreview> m
                         }
                     });
                 }),
+                glyph(Ico::ArrowRight, 16.0F, theme.colors.primary),
+                chain.relays.empty() ? ErrorText(tr({"Choose a relay", "请选择中转站"})).With(Grow(4))
+                    : BodyStrongLine(chain.relays, proposal.selected ? theme.colors.on_surface
+                                                                    : theme.colors.on_surface_variant).With(Grow(4)),
+                CaptionLine(!proposal.selected ? tr({"Skipped", "不创建"})
+                    : chain.relays.empty() ? tr({"Incomplete", "待补充"})
+                    : chain.multiple_relays ? tr({"Multi-relay", "多站"}) : tr({"Single relay", "单站"}))
+                    .With(Frame{.width = 88.0F}),
+                TextBtn(Button(editing ? tr({"Collapse", "收起"}) : tr({"Edit", "调整"})).OnClick([=] {
+                    name = TextEditingValue::FromText(proposal.model);
+                    expanded = editing ? std::string{} : key;
+                })),
+            }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
+            editing ? View{Column {
                 TextField(name)
-                    .Label(tr({"Route name", "路由名称"}))
-                    .With(Grow())
+                    .Label(tr({"Model ID used by clients", "客户端请求的模型名"}))
                     .OnChanged([=](const TextEditingValue &next) {
                         name = next;
                         mapping.Update([&](MappingPreview &state) {
@@ -1226,9 +1256,14 @@ View MappingProposalRow(const MappingProposal &proposal, State<MappingPreview> m
                             }
                         });
                     }),
-            }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
-            Column { std::move(targets) }.With(Spacing(2.0F), CrossAlign(CrossAxisAlignment::Stretch)),
-        }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch)));
+                Row {
+                    Caption(tr({"Use", "参与路由"})).With(Frame{.width = 132.0F}),
+                    Caption(tr({"Relay", "中转站"})).With(Grow()),
+                    Caption(tr({"Upstream model ID", "实际发给上游的模型名"})).With(Grow(2)),
+                }.With(Spacing(10.0F)),
+                Column { std::move(targets) }.With(Spacing(2.0F), CrossAlign(CrossAxisAlignment::Stretch)),
+            }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch))} : View{},
+        }.With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Stretch)));
 }
 } // namespace
 
@@ -1242,6 +1277,7 @@ View MappingCard(PageData data, State<std::string> key, State<MappingPreview> ma
     auto tasks = UseTaskScope();
     auto probing = UseState(false);
     auto probe_note = UseState(std::string{});
+    auto expanded = UseState(std::string{});
     auto query = UseState(std::string{});
     auto search = UseState(TextEditingValue::FromText(std::string{}));
     const std::string credential = key;
@@ -1249,12 +1285,19 @@ View MappingCard(PageData data, State<std::string> key, State<MappingPreview> ma
     // Re-derived every frame rather than stored: renaming a route changes what
     // the check says, and the check is the only thing that can be wrong here.
     const std::string issue = mappingIssue(mapping->proposals, data.routes);
+    const auto &policy = data.routing_policy;
+    const bool priority = policy == "priority";
+    const auto selected = std::ranges::count_if(mapping->proposals, &MappingProposal::selected);
+    const bool locked = busy.Get() || probing.Get();
     std::vector<MappingProposal> visible;
     for (const auto &proposal : mapping->proposals) {
         if (mappingMatches(proposal, query.Get())) {
             visible.push_back(proposal);
         }
     }
+    const auto select_visible = [=](bool value) {
+        mapping.Update([&](MappingPreview &state) { selectMappingResults(state, query.Get(), value); });
+    };
 
     // One probe per enabled relay, all in flight at once; a relay that refuses
     // contributes nothing instead of blocking the rest. The batch rebuilds the
@@ -1276,8 +1319,11 @@ View MappingCard(PageData data, State<std::string> key, State<MappingPreview> ma
             return;
         }
         const std::size_t total = *remaining;
+        auto empty = std::make_shared<std::size_t>(0);
         probing = true;
         probe_note = std::string{};
+        error = std::string{};
+        expanded = std::string{};
         for (std::size_t i = 0; i < collected->size(); ++i) {
             if (!(*collected)[i].enabled || (*collected)[i].id.empty()) {
                 continue;
@@ -1288,6 +1334,7 @@ View MappingCard(PageData data, State<std::string> key, State<MappingPreview> ma
                 const std::vector<std::string> found =
                     reply.reachable() && reply.status == 200 ? probeModels(reply.body)
                                                              : std::vector<std::string>{};
+                if (found.empty()) ++*empty;
                 for (auto &provider : *collected) {
                     if (provider.id == id) {
                         provider.models = mergeDiscoveredModels(provider.models, found);
@@ -1299,79 +1346,75 @@ View MappingCard(PageData data, State<std::string> key, State<MappingPreview> ma
                 }
                 mapping = buildMappingPreview(*collected, data.routes);
                 probing = false;
-                probe_note = std::format("{} {} {}", tr({"Discovered from", "已探测"}),
-                                         total, tr({"relays", "个中转站"}));
+                probe_note = std::format("{} {}/{}", tr({"Relays returning models:", "已返回模型的中转站："}),
+                                         total - *empty, total);
+                if (*empty) probe_note = probe_note.Get() + tr({" · Others kept their configured models.",
+                                                               " · 其余站点保留已配置的模型。"});
             });
         }
     };
 
     return DialogCard(Column {
         Row {
-            SectionTitle(tr({"Automatic model mapping", "自动模型映射"}),
-                         tr({"Group matching models across relays into failover chains.",
-                             "按同名模型自动归类，生成跨中转站主备切换链。"}))
+            SectionTitle(tr({"Create routes from models", "自动创建路由"}),
+                         priority ? tr({"Client model → first relay → fallbacks. Edit to see upstream IDs.",
+                                        "客户端模型 → 首选中转站 → 备用中转站。点「调整」查看实际模型名。"})
+                                  : std::format("{} {}", tr({"Client model → candidate relays. Policy:",
+                                                             "客户端模型 → 候选中转站。实际选站策略："}), policy))
                 .With(Grow()),
             TonalBtn(
                 Button(probing.Get() ? tr({"Discovering...", "探测中…"})
-                                     : tr({"Discover from relays", "从中转站探测"}))
+                                     : tr({"Fetch models", "从中转站获取模型"}))
                     .With(Enabled(!probing.Get() && !busy.Get()))
                     .OnClick(discover),
                 true),
             TextBtn(
-                Button(tr({"Use configured models", "用已配置模型"}))
+                Button(tr({"Reset", "重置"}))
                     .With(Enabled(!probing.Get() && !busy.Get()))
                     .OnClick([=] {
                         mapping = buildMappingPreview(data.providers, data.routes);
                         probe_note = std::string{};
+                        expanded = std::string{};
+                        error = std::string{};
+                        search = TextEditingValue::FromText("");
+                        query = std::string{};
                     }),
                 true),
         }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
-        SearchField(search,
-                    tr({"Search route name, relay or model...", "搜索路由名、中转站或模型…"}),
+        Row {
+            SearchField(search,
+                    tr({"Search client models, relays or upstream IDs…", "搜索客户端模型、中转站或上游模型…"}),
                     [=](const TextEditingValue &value) {
                         search = value;
                         query = value.text;
-                    }),
+                    }).With(Grow()),
+            TextBtn(Button(query->empty() ? tr({"Select all", "全选"}) : tr({"Select results", "全选结果"}))
+                .With(Enabled(!locked && !visible.empty())).OnClick([=] { select_visible(true); })),
+            TextBtn(Button(query->empty() ? tr({"Deselect all", "全不选"}) : tr({"Deselect results", "取消选中结果"}))
+                .With(Enabled(!locked && !visible.empty())).OnClick([=] { select_visible(false); }), true),
+        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
         probe_note->empty() ? View{} : Caption(probe_note.Get()),
-        StyledScroll(
+        visible.empty() ? InsetSurface(Caption(!query->empty() ? tr({"No matches. Try another search.", "没有匹配项，请更换关键词。"})
+            : mapping->skipped ? tr({"All listed models already have routes. Existing routes will not change.",
+                                     "这些模型已有路由，无需新建。已有路由不会被修改。"})
+                                : tr({"No models yet. Fetch models or configure an enabled relay.",
+                                      "暂无模型。请从中转站获取模型，或先配置并启用中转站。"}))) : StyledScroll(
             Column {
                 ForEach(visible, [=](const MappingProposal &proposal) {
-                    return MappingProposalRow(proposal, mapping).Key(proposal.key);
+                    return MappingProposalRow(proposal, mapping, expanded, priority).Key(proposal.key);
                 }),
             }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)))
-            .With(Frame{.max_height = 300.0F}),
+            .With(Frame{.height = 320.0F}, Enabled(!locked)),
         Row {
-            issue.empty()
-                ? Caption(mapping->skipped == 0
-                              ? std::string{tr({"Nothing skipped", "没有跳过"})}
-                              : std::format("{} {}", mapping->skipped,
-                                            tr({"already routed", "已存在路由"})))
-                      .With(Grow())
-                : Row {
-                      glyph(Ico::Alert, 13.0F, toneOf(theme, ToneRole::Warn).fg),
-                      Caption(issue).With(Grow()),
-                  }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)),
-            TextBtn(Button(tr({"Select all", "全选"})).OnClick([=] {
-                mapping.Update([](MappingPreview &state) {
-                    for (auto &entry : state.proposals) {
-                        entry.selected = true;
-                    }
-                });
-            })),
-            TextBtn(Button(tr({"Select none", "全不选"})).OnClick([=] {
-                mapping.Update([](MappingPreview &state) {
-                    for (auto &entry : state.proposals) {
-                        entry.selected = false;
-                    }
-                });
-            }), true),
-        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
-        Row {
+            Caption(std::format("{} {}/{}   ·   {}", tr({"Selected", "共选中"}), selected, mapping->proposals.size(),
+                mapping->skipped ? std::format("{} {}", mapping->skipped, tr({"already routed, skipped", "个模型已有路由，已跳过"}))
+                                 : tr({"Existing routes stay unchanged", "不修改已有路由"}))).With(Grow()),
             OutlinedBtn(Button(tr({"Cancel", "取消"})).OnClick([=] { mapping_open = false; })),
-            Button(busy ? tr({"Applying...", "应用中…"}) : tr({"Apply mapping", "应用映射"}))
-                .With(Enabled(!busy && issue.empty()))
+            Button(busy.Get() ? std::string{tr({"Applying...", "应用中…"})}
+                              : std::format("{} {} {}", tr({"Create", "创建"}), selected, tr({"routes", "条路由"})))
+                .With(Enabled(!locked && selected > 0 && issue.empty()))
                 .OnClick([=] {
-                    if (busy || !issue.empty()) {
+                    if (busy.Get() || probing.Get() || selected == 0 || !issue.empty()) {
                         return;
                     }
                     busy = true;
@@ -1399,7 +1442,8 @@ View MappingCard(PageData data, State<std::string> key, State<MappingPreview> ma
                         on_saved();
                     });
                 }),
-        }.With(Spacing(10.0F)),
+        }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
+        issue.empty() ? View{} : Caption(issue, toneOf(theme, ToneRole::Warn).fg),
         error->empty() ? View{} : ErrorText(error.Get()),
     }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch)));
 }
